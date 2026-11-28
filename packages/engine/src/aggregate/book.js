@@ -27,12 +27,16 @@ const COVERAGE_TTL_MS = 15_000
 // A strike is one disagreement > 3% with a contemporaneous local read. A data mute needs a pattern: within the last
 // hour at least MUTE_STRIKES disagreements that are at least MUTE_SHARE of the peer's checks. Lifetime strikes muted every
 // honest peer of a 39k-market node within a day (volatile pairs) and cut the node off the network (11-20, v0.1.9).
-// A peer row more than MAGNITUDE times away from the market's recent price is a unit or decimals error, not a move: one
-// peer read a Base FLUX pool at 1e10 times its price (11-28) and lifted FLUX above Bitcoin for minutes. The 3% spot check
-// needs a local read within 30 s, which a quiet pool rarely has, so such rows went in unchecked. They are now dropped and
-// cost the peer at most one strike per market per hour (a peer broken on one market keeps its other data).
+// A peer row more than MAGNITUDE times away from the market's recent price is held back: one peer read a Base FLUX pool
+// at 1e10 times its price (11-28) and lifted FLUX above Bitcoin for minutes, because the 3% spot check needs a local read
+// within 30 s, which a quiet pool rarely has. The reference is this node's own read within the hour (then no number of
+// peers can outvote it), else the other reporters' recent median. A real move still gets through: without a recent own
+// read, a level that a second, different reporter confirms within MAGNITUDE_CONFIRM of each other inside
+// MAGNITUDE_PENDING_MS is accepted. Held rows never cost a strike (honest peers in a real 10x move must not be punished).
 const MAGNITUDE = 10
 const MAGNITUDE_REFERENCE_MS = 3_600_000
+const MAGNITUDE_CONFIRM = 2
+const MAGNITUDE_PENDING_MS = 600_000
 const STRIKE_WINDOW_MS = 3_600_000
 const MUTE_STRIKES = 5
 const MUTE_SHARE = 0.5
@@ -148,7 +152,7 @@ export class MarketBook {
     // rebuild was ~60% of a 1.1-1.7 s rebuild at 179k rows (owner node 11-20) and blocked every request meanwhile.
     // Every writer mirrors into it: ingest (after its transaction commits), the 24 h prune, a re-mapped market.
     this.latest = null
-    this.magnitudeStrikes = new Map()
+    this.magnitudePending = new Map()
     this.latestChecked = -Infinity
     this.latestReloads = 0
     this.latestAll = db.prepare(`SELECT l.market,l.reporter,l.srcTs,l.obsId,o.price,o.bid,o.ask,o.baseVol24h,o.quoteVol24hUsd
@@ -320,33 +324,39 @@ export class MarketBook {
           this.agree.run(row.reporter, now, row.seq, PROVEN).changes) this.standingChanged(row.reporter)
     }
   }
-  /** False (and one strike per market per hour) for a peer price over MAGNITUDE times away from the recent price. */
-  plausible(reporter, market, price, now) {
+  /** False for a peer price over MAGNITUDE times from the recent price, unless a second reporter confirms the level. */
+  plausible(reporter, market, price, srcTs, now) {
     if (!this.latest) this.checkLatest(now)
     const rows = this.latest.get(market)
     if (!rows) return true
     const since = now - MAGNITUDE_REFERENCE_MS
     const own = rows.get(this.ownKey)
-    let reference = own && own.srcTs >= since ? Number(own.price) : null
+    // A contemporaneous own read: the 3% spot check in compare() judges the row (and strikes) as before.
+    if (own && Math.abs(own.srcTs - srcTs) <= 30_000) return true
+    const ownFresh = own && own.srcTs >= since
+    let reference = ownFresh ? Number(own.price) : null
     if (reference == null) {
       const others = [...rows].filter(([key, row]) => key !== reporter && row.srcTs >= since && !this.muted(key))
         .map(([, row]) => Number(row.price)).filter(value => value > 0).sort((a, b) => a - b)
       if (!others.length) return true
       reference = others[others.length >> 1]
     }
-    const ratio = Number(price) / reference
+    const value = Number(price), ratio = value / reference
     if (!(reference > 0) || (ratio <= MAGNITUDE && ratio >= 1 / MAGNITUDE)) return true
-    const key = reporter + '|' + market
-    if ((this.magnitudeStrikes.get(key) ?? -Infinity) < since) {
-      if (this.magnitudeStrikes.size > 10_000) {
-        for (const [entry, at] of this.magnitudeStrikes) if (at < since) this.magnitudeStrikes.delete(entry)
+    if (ownFresh || !(value > 0)) return false
+    const pending = (this.magnitudePending.get(market) ?? []).filter(entry => entry.at >= now - MAGNITUDE_PENDING_MS)
+    const confirmed = pending.some(entry => entry.reporter !== reporter &&
+      value / entry.price <= MAGNITUDE_CONFIRM && entry.price / value <= MAGNITUDE_CONFIRM)
+    if (confirmed) {
+      this.magnitudePending.delete(market)
+      return true
+    }
+    pending.push({ reporter, price: value, at: now })
+    this.magnitudePending.set(market, pending.slice(-16))
+    if (this.magnitudePending.size > 10_000) {
+      for (const [key, entries] of this.magnitudePending) {
+        if (!entries.some(entry => entry.at >= now - MAGNITUDE_PENDING_MS)) this.magnitudePending.delete(key)
       }
-      this.magnitudeStrikes.set(key, now)
-      const mute = this.noteCheck(reporter, true, now)
-      this.recordStrike.run({ key: reporter, mute: mute ? now + DAY : 0, now })
-      if (mute) this.resetStanding.run(now, reporter)
-      else this.loseStanding.run(now, reporter)
-      this.covered.clear()
     }
     return false
   }
@@ -376,7 +386,7 @@ export class MarketBook {
       return !this.halted.has(id) && !(market?.kind === 'cex' &&
         zeroTickerBook(this.registry.venues.get(market.exchange), bid, ask))
     })
-    if (!own) wireRows = wireRows.filter(([market, price]) => this.plausible(reporter, market, price, now))
+    if (!own) wireRows = wireRows.filter(([market, price, , , , , srcTs]) => this.plausible(reporter, market, price, srcTs, now))
     if (!wireRows.length) return
     this.store.maintainObservations(now)
     const rows = wireRows.map(row => {

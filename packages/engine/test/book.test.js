@@ -537,38 +537,40 @@ test('the update clears strikes and mutes left by the lifetime rule once', t => 
   assert.deepEqual([after.getReporter(peer).strikes, after.getReporter(peer).mutedUntil], [0, 0])
 })
 
-test('a peer price ten times away from the recent price is dropped with one strike per market per hour', (t) => {
+test('a peer price ten times off is held back without a strike; a real move needs a second reporter, own reads win', (t) => {
   const store = openStore({ file: ':memory:', migrations })
   t.after(() => store.close())
   let now = 1740000000000
   const registry = new Registry(store, {
-    assets: [{ id: 'a:native', symbol: 'A', name: 'A' }],
+    assets: [{ id: 'a:native', symbol: 'A', name: 'A' }, { id: 'b:native', symbol: 'B', name: 'B' }],
     chains: [],
     exchanges: [{ id: 's' }],
   })
-  const market = registry.cex('s', 'A', 'USD').id,
-    ownKey = 'a'.repeat(64),
-    peer = 'b'.repeat(64),
-    other = 'c'.repeat(64)
+  const flux = registry.cex('s', 'A', 'USD').id, pump = registry.cex('s', 'B', 'USD').id
+  const ownKey = 'a'.repeat(64), broken = 'b'.repeat(64), sameBug = 'c'.repeat(64), honest = 'd'.repeat(64), second = 'e'.repeat(64)
   const book = new MarketBook({ store, registry, ownKey, clock: () => now })
-  // 11-28: the own read was minutes old, so the 3% spot check never compared the 1e10 times row.
-  book.ingest(ownKey, [[market, '0.0495', 0, null, null, null, now]], true)
+  const strikes = key => store.getReporter(key)?.strikes ?? 0
+  // 11-28: the own read was minutes old, so the 3% spot check never compared the 1e10 times rows.
+  book.ingest(ownKey, [[flux, '0.0495', 0, null, null, null, now]], true)
   now += 5 * 60_000
-  for (let i = 0; i < 3; i++) {
-    now += 10_000
-    book.ingest(peer, [[market, '495126186.0156', 0, null, null, null, now]], false)
-  }
-  assert.equal(store.getReporter(peer).strikes, 1)
-  assert.equal(book.latest.get(market).has(peer), false)
-  // A plausible move from the same peer still counts, and an unrelated peer is untouched.
-  book.ingest(peer, [[market, '0.06', 0, null, null, null, now]], false)
-  assert.equal(book.latest.get(market).get(peer).price, '0.06')
-  book.ingest(other, [[market, '0.05', 0, null, null, null, now]], false)
-  assert.equal(store.getReporter(other)?.strikes ?? 0, 0)
-  // Without a recent own read the other reporters' recent median is the reference.
-  now += 2 * 3_600_000
-  book.ingest(other, [[market, '0.05', 0, null, null, null, now]], false)
-  book.ingest(peer, [[market, '0.0000001', 0, null, null, null, now]], false)
-  assert.equal(store.getReporter(peer).strikes, 2)
-  assert.equal(book.muted(peer), false)
+  book.ingest(broken, [[flux, '495126186.0156', 0, null, null, null, now]], false)
+  now += 10_000
+  book.ingest(sameBug, [[flux, '495126186.0156', 0, null, null, null, now]], false)
+  assert.equal(book.latest.get(flux).has(broken), false)
+  assert.equal(book.latest.get(flux).has(sameBug), false, 'a fresh own read cannot be outvoted')
+  book.ingest(broken, [[flux, '0.06', 0, null, null, null, now]], false)
+  assert.equal(book.latest.get(flux).get(broken).price, '0.06')
+  // A real 12x move on a market this node does not read: the first report waits, a second reporter confirms it.
+  book.ingest(honest, [[pump, '0.05', 0, null, null, null, now]], false)
+  now += 60_000
+  book.ingest(broken, [[pump, '0.6', 0, null, null, null, now]], false)
+  assert.equal(book.latest.get(pump).has(broken), false)
+  now += 60_000
+  book.ingest(second, [[pump, '0.58', 0, null, null, null, now]], false)
+  assert.equal(book.latest.get(pump).get(second).price, '0.58')
+  now += 10_000
+  book.ingest(broken, [[pump, '0.61', 0, null, null, null, now]], false)
+  assert.equal(book.latest.get(pump).get(broken).price, '0.61')
+  for (const key of [broken, sameBug, honest, second]) assert.equal(strikes(key), 0)
+  assert.equal(book.muted(broken), false)
 })
