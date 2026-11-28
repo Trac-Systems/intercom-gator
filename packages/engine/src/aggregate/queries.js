@@ -5,6 +5,8 @@ import { marketUsdVolume } from './collisions.js'
 import { volumeOrder } from './volume-guard.js'
 import { bestState, chainLabel, contractRole, explorerUrl, linkGroups, representativeOrder, rowOrder } from './coins.js'
 
+const MEMBER_PRICE_FACTOR = 2
+
 const DAY = 86400_000
 const page = (rows, { limit = 100, offset = 0 } = {}) => rows.slice(offset, offset + limit)
 const value = (n) => (n == null ? null : Number(n))
@@ -134,10 +136,19 @@ export class Queries {
       if (cap != null) return cap
     }
     const { snapshots } = this.engine.book
+    // A member priced far from its group is a broken read, not the coin's value: a Base FLUX row at 1e10 times the
+    // price gave the linked group a $2e17 cap and rank 1 (11-28). Only members within MEMBER_PRICE_FACTOR of the group's
+    // reference price count: the median member price, or with two members the one with more 24 h volume.
+    const priced = group.members.map(t => snapshots.get(t.id)).filter(p => p?.price > 0)
+    const price = priced.length >= 3
+      ? priced.map(p => p.price).sort((a, b) => a - b)[priced.length >> 1]
+      : priced.sort((a, b) => (b.volume24h ?? 0) - (a.volume24h ?? 0))[0]?.price
     let best = null
     for (const t of group.members) {
       if (t.coinSupply === 'escrow-backed') continue
-      const cap = snapshots.get(t.id)?.marketCap
+      const snapshot = snapshots.get(t.id)
+      const cap = snapshot?.marketCap
+      if (price > 0 && !(snapshot?.price / price <= MEMBER_PRICE_FACTOR && snapshot?.price / price >= 1 / MEMBER_PRICE_FACTOR)) continue
       if (cap != null && (best == null || cap > best)) best = cap
     }
     return best

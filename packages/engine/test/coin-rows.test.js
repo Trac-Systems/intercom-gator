@@ -279,3 +279,17 @@ test('categories count a coin once with its group cap, like the list and the Sta
   const global = await request('GET', '/global')
   assert.equal(stable.marketCap, global.stablecoins)
 })
+
+test('a linked group cap ignores a member priced far from the group (Base FLUX at 1e10 times, 11-28)', async () => {
+  const { Queries } = await import('../src/aggregate/queries.js')
+  const snapshots = new Map([
+    ['ethereum:flux', { price: 0.0495, marketCap: 21.0e6, volume24h: 1.6e6 }],
+    ['base:flux', { price: 495126186, marketCap: 2.18e17, volume24h: 0 }],
+    ['bsc:flux', { price: 0.0513, marketCap: null, volume24h: 10 }],
+  ])
+  const group = { kind: 'linked', members: [...snapshots.keys()].map(id => ({ id })) }
+  const queries = Object.assign(Object.create(Queries.prototype), { engine: { book: { snapshots } } })
+  assert.equal(queries.groupCap(group), 21.0e6)
+  // Two members: the one with more 24 h volume sets the reference.
+  assert.equal(queries.groupCap({ kind: 'linked', members: [{ id: 'ethereum:flux' }, { id: 'base:flux' }] }), 21.0e6)
+})
