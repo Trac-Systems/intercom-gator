@@ -37,6 +37,11 @@ export function registerSupplyJobs(engine) {
     records[row.kind === 'supply' ? 'circulating' : 'total'] = { ...JSON.parse(row.proof), value: row.value, checkedAt: row.at }
     local.set(row.asset, records)
   }
+  for (const [id, records] of local) {
+    const asset = registry.assets.get(id)
+    if (asset && records.circulating?.method === 'total-minus-burn' && asset.supply === Number(records.circulating.value))
+      asset.supplyUpperBound = true
+  }
 
   const validity = supplyValidity(engine, local)
   const claims = new SupplyClaims(engine, id => {
@@ -64,6 +69,7 @@ export function registerSupplyJobs(engine) {
         continue
       }
       values[quantity === 'total' ? 'totalSupply' : 'circulatingSupply'] = Number(value)
+      if (quantity === 'circulating') values.upperBound = method === 'total-minus-burn'
       records[quantity] = { value, ...proof, checkedAt }
       if (old?.value !== value || old.at !== at || old.source !== source) changed.push(quantity)
     }

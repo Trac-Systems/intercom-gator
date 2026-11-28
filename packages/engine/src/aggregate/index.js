@@ -17,10 +17,12 @@ export function capSupply(asset) {
   if ((asset?.chain ?? String(asset?.id).split(':')[0]) === 'hyperevm' && !HYPEREVM_FULL_SUPPLY.has(asset.id)) return null
   return asset?.totalSupply ?? null
 }
-/** The cap, or null when it rests on the total supply and exceeds what the 24 h volume can carry. */
+/** The cap, or null when it rests on the total supply (or on total minus burn, only an upper bound on circulation)
+ * and exceeds what the 24 h volume can carry. 11-29: a BSC ACE contract with 3.9e22 minted tokens ranked above BTC. */
 export function totalCapCheck(asset, cap, volume24h) {
   if (!(cap > 0)) return null
-  if (asset?.supply != null) return cap
+  // A stablecoin's cap is its supply at about $1, so an upper bound cannot inflate it through the price.
+  if (asset?.supply != null && (!asset.supplyUpperBound || asset.stable)) return cap
   return volume24h > 0 && cap <= TOTAL_CAP_VOLUME_MULTIPLE * volume24h ? cap : null
 }
 

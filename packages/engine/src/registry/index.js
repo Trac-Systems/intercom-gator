@@ -570,12 +570,17 @@ export class Registry {
     const main = this.main.get(market.base)
     return main && rank > 0 && rank <= 50 && main.id !== market.id ? 51 : rank
   }
-  setSupply(id, { circulatingSupply, totalSupply }) {
+  setSupply(id, { circulatingSupply, totalSupply, upperBound }) {
     const a = this.assets.get(id)
     if (!a) throw new RangeError('Unknown asset')
     for (const n of [circulatingSupply, totalSupply])
       if (n != null && (!Number.isFinite(n) || n < 0)) throw new RangeError('Invalid supply')
-    if (circulatingSupply != null) a.supply = circulatingSupply
+    if (circulatingSupply != null) {
+      a.supply = circulatingSupply
+      // Total minus burn addresses is only an upper bound on circulation (not persisted; supply.js restores it).
+      if (upperBound) a.supplyUpperBound = true
+      else delete a.supplyUpperBound
+    }
     if (totalSupply != null) a.totalSupply = totalSupply
     this.saveAsset(a)
   }
