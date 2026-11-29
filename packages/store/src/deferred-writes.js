@@ -73,6 +73,12 @@ export function sourceTransactions(transaction, enabled) {
     const jobs = queued;
     queued = [];
     if (!jobs.length) return;
+    if (jobs.length === 1) {
+      const job = jobs[0];
+      try { job.resolve(transaction(job.write)); }
+      catch (error) { job.reject(error); }
+      return;
+    }
     const results = [];
     try {
       transaction(() => {
