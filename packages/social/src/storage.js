@@ -75,7 +75,8 @@ export class FeedStore {
     return row && JSON.parse(row.value);
   }
   setState(name, value) {
-    this.sql('INSERT OR REPLACE INTO social_state (name,value) VALUES (?,?)').run(name, JSON.stringify(value));
+    this.sql(`INSERT INTO social_state(name,value) VALUES (?,?) ON CONFLICT(name)
+      DO UPDATE SET value=excluded.value WHERE value IS NOT excluded.value`).run(name, JSON.stringify(value));
   }
   arrival() {
     const next = (this.state('arrival') ?? 0) + 1;
@@ -168,13 +169,16 @@ export class FeedStore {
     const ts = Math.min(now, e.ts);
     this.upsertCard(e.from, card, ts, e.id, 'directory', now);
     if (current && (current.id === e.id || current.ts > ts || (current.ts === ts && current.id >= e.id))) {
-      if (e.id === current.id) this.sql('UPDATE directory SET last_seen=? WHERE key=?').run(now, e.from);
+      if (e.id === current.id) this.refreshAnnounce(e, now);
       return;
     }
     this.sql(`INSERT INTO directory(key,topics,ts,id,arrival,last_seen) VALUES(?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE
       SET topics=excluded.topics, ts=excluded.ts, id=excluded.id, arrival=excluded.arrival, last_seen=excluded.last_seen`)
       .run(e.from, JSON.stringify(topics), ts, e.id, this.arrival(), now);
     this.trimDirectory();
+  }
+  refreshAnnounce(e, now) {
+    this.sql('UPDATE directory SET last_seen=?1 WHERE key=?2 AND id=?3 AND last_seen<?1').run(now, e.from, e.id);
   }
   trimDirectory() {
     const excess = this.sql('SELECT count(*) AS n FROM directory').get().n - this.limits.directoryCap;
@@ -277,7 +281,7 @@ export class FeedStore {
     if (!control && (this.hidden(e.from) || [m.target, m.parent, m.quote].some(ref => ref && this.hidden(ref.key)))) return;
     const dup = this.sql('SELECT first_at,post_id FROM social_seen WHERE key=? AND id=?').get(e.from, e.id);
     if (dup && dup.first_at > now - DAY) {
-      if (m.t === 'announce') this.sql('UPDATE directory SET last_seen=? WHERE key=? AND id=?').run(now, e.from, e.id);
+      if (m.t === 'announce') this.refreshAnnounce(e, now);
       this.sql('UPDATE social_seen SET copies=copies+1 WHERE key=? AND id=?').run(e.from, e.id);
       if (dup.post_id) this.sql('UPDATE posts SET copies=copies+1 WHERE key=? AND id=?').run(e.from, dup.post_id);
       return;
