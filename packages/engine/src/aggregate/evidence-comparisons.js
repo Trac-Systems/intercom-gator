@@ -176,7 +176,8 @@ function comparisonJournal(store, writers, pack) {
   const tables = Object.fromEntries(Object.entries(writers).map(([name, write]) =>
     [name, { current: new Map(), dirty: new Map(), write }]));
   let size = 0, batches = 0, started = performance.now(), compacted = false;
-  for (const { data } of writer.prepare('SELECT data FROM engine_evidence_batches ORDER BY id').iterate()) {
+  const loadBatches = writer.prepare('SELECT data FROM engine_evidence_batches ORDER BY id');
+  for (const { data } of loadBatches.iterate()) {
     const frame = JSON.parse(gunzipSync(data, { maxOutputLength: 32 * 1024 ** 2 }));
     for (const [name, entries] of Object.entries(frame)) {
       const { current } = tables[name];

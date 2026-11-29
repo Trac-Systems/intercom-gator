@@ -93,11 +93,11 @@ export function socialViews(app) {
     const token = app.store.getAsset(asset);
     if (!token) return [];
     // Explicit asset references outrank ticker labels, which can be ambiguous.
-    const rows = reader.prepare(`SELECT * FROM social_visible_posts WHERE instr(upper(text),?)>0 OR EXISTS (
+    const matching = reader.prepare(`SELECT * FROM social_visible_posts WHERE instr(upper(text),?)>0 OR EXISTS (
       SELECT 1 FROM json_each(envelope,'$.message.tickers') WHERE json_extract(value,'$.asset')=?
-        OR json_extract(value,'$.sym')=?) ORDER BY ts DESC`).iterate('$' + token.symbol.toUpperCase(), asset, token.symbol);
+        OR json_extract(value,'$.sym')=?) ORDER BY ts DESC`);
     const result = [];
-    for (const row of rows) {
+    for (const row of matching.iterate('$' + token.symbol.toUpperCase(), asset, token.symbol)) {
       const post = fromRow(row);
       if (post.tickers.some(t => t.asset === asset)) result.push(post);
       if (result.length === limit) break;
@@ -106,9 +106,8 @@ export function socialViews(app) {
   }
   function trending() {
     const counts = new Map();
-    const rows = reader.prepare("SELECT text,envelope FROM social_visible_posts WHERE ts>=? AND t IN ('post','reply')")
-      .iterate(app.clock() - 86_400_000);
-    for (const r of rows) {
+    const recent = reader.prepare("SELECT text,envelope FROM social_visible_posts WHERE ts>=? AND t IN ('post','reply')");
+    for (const r of recent.iterate(app.clock() - 86_400_000)) {
       const m = JSON.parse(r.envelope).message, parsed = extractText(r.text);
       const tags = [...(m.tags ?? []), ...parsed.tags].map(t => '#' + t.toLowerCase());
       for (const t of [...(m.tickers ?? []), ...parsed.tickers]) tags.push('$' + t.sym);

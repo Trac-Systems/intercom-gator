@@ -15,6 +15,33 @@ const bundle = {
   tokens: { tokens: [] }, dex: { evm: [], solana: [], events: [], kinds: [] }, exchanges: [], apis: [],
 }
 
+test('startup restores multiple measured names while the SQLite iterator is active', async t => {
+  const store = openStore({ file: ':memory:', migrations })
+  const transport = new MemoryTransport({ skipPow: true })
+  t.after(async () => { await transport.close(); store.close() })
+  const ids = [id, 'sui:0x43::coin::GEM']
+  const save = store.writer.prepare(`INSERT INTO engine_names(asset,chain,publicOnly,priority,name,symbol,decimals)
+    VALUES (?,'sui',1,0,'Measured name','MEASURED',9)`)
+  for (const asset of ids) {
+    store.upsertAsset({ id: asset, name: 'Placeholder', symbol: 'OLD' })
+    save.run(asset)
+  }
+  const prepare = store.writer.prepare.bind(store.writer)
+  t.mock.method(store.writer, 'prepare', sql => {
+    const stmt = prepare(sql)
+    if (sql.startsWith('UPDATE assets SET name=?')) {
+      const run = stmt.run.bind(stmt)
+      stmt.run = (...args) => { globalThis.gc?.(); return run(...args) }
+    }
+    return stmt
+  })
+  const engine = new Engine({ store, bundle, transport, clock: () => start, backgroundJobs: ['names'] })
+  for (const asset of ids) {
+    assert.equal(store.getAsset(asset).symbol, 'MEASURED')
+    assert.equal(engine.registry.assets.get(asset).decimals, 9)
+  }
+})
+
 async function fixture(t, { seeds = [], legacy, respond }) {
   const dir = mkdtempSync(join(tmpdir(), 'engine-names-')), file = join(dir, 'test.db')
   let now = start, engine, store

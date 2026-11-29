@@ -69,11 +69,14 @@ export function registerNamesJob(engine) {
     independent.add(m.base)
     independent.add(m.quote)
   }
+  const savedRoutes = db.prepare('SELECT DISTINCT chain,publicOnly,priority FROM engine_names')
+  // Node 23 iterators do not keep the prepared statement alive through GC.
+  const savedNames = db.prepare('SELECT * FROM engine_names WHERE name IS NOT NULL OR decimals IS NOT NULL')
   store.transaction(() => {
     for (const a of registry.assets.values()) enqueue(a.id, !independent.has(a.id))
-    for (const r of db.prepare('SELECT DISTINCT chain,publicOnly,priority FROM engine_names').all()) routeFor(r.chain, r.publicOnly, r.priority)
+    for (const r of savedRoutes.all()) routeFor(r.chain, r.publicOnly, r.priority)
     // Registry seeds are reapplied at construction. Restore locally measured labels/units over that seed.
-    for (const r of db.prepare('SELECT * FROM engine_names WHERE name IS NOT NULL OR decimals IS NOT NULL').iterate()) {
+    for (const r of savedNames.iterate()) {
       const a = registry.assets.get(r.asset)
       if (!a) continue
       if (r.name && r.symbol) {

@@ -42,8 +42,9 @@ export function dexEvidence(engine) {
     add(prices, p.base, { quote: p.quote, price: p.price, weight })
     add(prices, p.quote, { quote: p.base, price: 1 / p.price, weight })
   }
-  for (const r of engine.store.writer.prepare(
-    "SELECT asset,price FROM engine_references WHERE provider='dexscreener' AND at>=? AND price>0").iterate(now - HOUR))
+  const references = engine.store.writer.prepare(
+    "SELECT asset,price FROM engine_references WHERE provider='dexscreener' AND at>=? AND price>0")
+  for (const r of references.iterate(now - HOUR))
     add(prices, r.asset, { quote: 'fiat:USD', price: r.price, weight: 1 })
   for (const { base, quote, liquidity } of book.poolDepths.iterate()) {
     depths.set(base, Math.max(depths.get(base) ?? 0, liquidity))

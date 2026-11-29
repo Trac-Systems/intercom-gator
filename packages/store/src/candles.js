@@ -160,7 +160,8 @@ function stagedCandles({ transaction, inTransaction, writer, reader, deferred, o
     }
   }
 
-  for (const { clearAsset, data } of reader.prepare('SELECT clearAsset,data FROM store_candle_batches ORDER BY id').iterate()) {
+  const loadBatches = reader.prepare('SELECT clearAsset,data FROM store_candle_batches ORDER BY id');
+  for (const { clearAsset, data } of loadBatches.iterate()) {
     if (clearAsset !== null) remove(clearAsset, false);
     else {
       for (const delta of JSON.parse(gunzipSync(data, { maxOutputLength: 32 * 1024 ** 2 }))) project(delta, false);

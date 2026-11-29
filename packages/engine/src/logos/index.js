@@ -113,8 +113,9 @@ export class Logos {
     // (reason 'evicted'; current eviction records 'logo cap'). Those references are due again at startup; the job's
     // request-budget share and per-host buckets pace the refetch. Rewritten rows end up in the past, so this is one-time.
     const now = clock(), repaired = []
-    for (const row of store.reader.prepare(`SELECT l.ref,l.url,l.sha,l.failures,l.nextRetry,l.reason,i.ext
-      FROM engine_logos l LEFT JOIN engine_logo_images i ON i.sha=l.sha`).iterate()) {
+    const savedLogos = store.reader.prepare(`SELECT l.ref,l.url,l.sha,l.failures,l.nextRetry,l.reason,i.ext
+      FROM engine_logos l LEFT JOIN engine_logo_images i ON i.sha=l.sha`)
+    for (const row of savedLogos.iterate()) {
       const parked = row.reason === 'evicted' && !row.ext && row.nextRetry > now
       if (parked) repaired.push(row.ref)
       this.entries.set(row.ref, { url: row.url, sha: row.ext ? row.sha : null, ext: row.ext ?? null,

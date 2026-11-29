@@ -41,7 +41,8 @@ export function priceProjection({ writer, reader, deferred, onRollback, transact
   const dirty = new Set();
   let count = 0, batches = 0, started = performance.now(), compacted = false;
 
-  for (const { data } of writer.prepare('SELECT data FROM store_price_batches ORDER BY id').iterate()) {
+  const loadBatches = writer.prepare('SELECT data FROM store_price_batches ORDER BY id');
+  for (const { data } of loadBatches.iterate()) {
     for (const values of JSON.parse(gunzipSync(data, { maxOutputLength: 16 * 1024 ** 2 }))) {
       if (!get.get(values[0])) count++;
       show.run(...decode(values));
@@ -51,7 +52,8 @@ export function priceProjection({ writer, reader, deferred, onRollback, transact
 
   function values(row) { return PRICE_FIELDS.map(field => row[field] ?? null); }
   function compact() {
-    for (const row of reader.prepare('SELECT * FROM price_deltas ORDER BY asset').iterate()) {
+    const deltas = reader.prepare('SELECT * FROM price_deltas ORDER BY asset');
+    for (const row of deltas.iterate()) {
       if (row.at === null) erase.run(row.asset);
       else if (registered.get(row.asset)) save.run(...values(row));
     }

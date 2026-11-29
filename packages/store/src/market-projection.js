@@ -16,7 +16,8 @@ export function marketProjection({ writer, reader, transaction, inTransaction, o
   const current = new Map(), dirty = new Map();
   let batches = 0, started = performance.now(), compacted = false;
 
-  for (const { data } of reader.prepare('SELECT data FROM store_market_batches ORDER BY id').iterate()) {
+  const loadBatches = reader.prepare('SELECT data FROM store_market_batches ORDER BY id');
+  for (const { data } of loadBatches.iterate()) {
     for (const row of JSON.parse(gunzipSync(data, { maxOutputLength: 16 * 1024 ** 2 }))) current.set(row.asset, row);
     batches++;
   }

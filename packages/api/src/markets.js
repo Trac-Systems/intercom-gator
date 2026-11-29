@@ -193,12 +193,13 @@ export function marketViews(app, people) {
   }
   function* extraCandidates(slot) {
     if (!slot || slot === 'pinned-news') {
-      const rows = store.reader.prepare("SELECT key,id FROM social_visible_posts WHERE t='post' AND channel LIKE 'soc/u/%' ORDER BY ts DESC").iterate();
-      for (const r of rows) yield { slot: 'pinned-news', authorKey: r.key, envelopeId: r.id };
+      const posts = store.reader.prepare("SELECT key,id FROM social_visible_posts WHERE t='post' AND channel LIKE 'soc/u/%' ORDER BY ts DESC");
+      for (const r of posts.iterate()) yield { slot: 'pinned-news', authorKey: r.key, envelopeId: r.id };
     }
     for (const kind of ['spotlight','promoted-token']) {
       if (slot && slot !== kind) continue;
-      for (const t of store.reader.prepare('SELECT id FROM assets').iterate()) yield { slot: kind, assetId: t.id };
+      const assets = store.reader.prepare('SELECT id FROM assets');
+      for (const t of assets.iterate()) yield { slot: kind, assetId: t.id };
     }
   }
   /** The live item of each slot (or of one slot): a pinned post and a promoted token can run at the same time. */

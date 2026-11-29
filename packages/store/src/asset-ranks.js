@@ -18,7 +18,8 @@ export function assetRanks({ writer, reader, transaction, inTransaction, onRollb
   const rankOf = writer.prepare('SELECT rank FROM assets WHERE id=?');
   const current = new Map(), staged = new Map();
   let batches = 0, started = performance.now(), compacted = false;
-  for (const { data } of reader.prepare('SELECT data FROM store_rank_batches ORDER BY id').iterate()) {
+  const loadBatches = reader.prepare('SELECT data FROM store_rank_batches ORDER BY id');
+  for (const { data } of loadBatches.iterate()) {
     for (const [asset, rank] of JSON.parse(gunzipSync(data, { maxOutputLength: 12 * 1024 ** 2 }))) current.set(asset, rank);
     batches++;
   }

@@ -46,7 +46,8 @@ export function seedMemo(store) {
     if (!list) all.set(frame.chain, list = [])
     list.push(frame)
   }
-  for (const row of writer.prepare('SELECT id,chain,keepUntil,firstRetry,lastRetry,filter FROM engine_seed_memo_frames ORDER BY id').iterate())
+  const loadFrames = writer.prepare('SELECT id,chain,keepUntil,firstRetry,lastRetry,filter FROM engine_seed_memo_frames ORDER BY id')
+  for (const row of loadFrames.iterate())
     add({ ...row, filter: Buffer.from(row.filter) })
 
   function remember(chain, key, retryAt) {

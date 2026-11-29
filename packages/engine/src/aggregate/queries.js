@@ -658,7 +658,8 @@ export class Queries {
     for (const a of registry.assets.values())
       if (a.chain && ids.has(a.id) && book.snapshots.has(a.id)) tokens.set(a.chain, (tokens.get(a.chain) ?? 0) + 1)
     const pools = new Map()
-    for (const p of store.reader.prepare('SELECT chain,pool,firstSeen FROM pools').iterate()) {
+    const savedPools = store.reader.prepare('SELECT chain,pool,firstSeen FROM pools');
+    for (const p of savedPools.iterate()) {
       const market = registry.markets.get('dex:' + p.chain + ':' + p.pool)
       if (market ? !ids.has(market.base) : include !== 'hidden') continue
       if (!pools.has(p.chain)) pools.set(p.chain, { pools: 0, newPools24h: 0 })

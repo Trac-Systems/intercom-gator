@@ -40,7 +40,8 @@ export function derivativeSnapshots(store) {
   const dirty = new Map()
   let size = 0, batches = 0, compaction = false, started = performance.now()
   const values = ({ exchange, symbol, funding, openInterest, at }) => [exchange, symbol, funding, openInterest, at]
-  for (const { data } of writer.prepare('SELECT data FROM engine_derivative_batches ORDER BY id').iterate()) {
+  const loadBatches = writer.prepare('SELECT data FROM engine_derivative_batches ORDER BY id');
+  for (const { data } of loadBatches.iterate()) {
     for (const row of JSON.parse(gunzipSync(data, { maxOutputLength: 8 * 1024 ** 2 }))) {
       if (!get.get(row[0], row[1])) size++
       put.run(...row)
