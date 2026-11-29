@@ -2,6 +2,7 @@ import { gzipSync, gunzipSync } from 'node:zlib';
 import { MINUTE } from './candles.js';
 
 const MAX_ASSETS = 32_768;
+const COMPACT_MS = 3 * MINUTE;
 
 /** Asset visibility and activity share one durable stream. Keep recent values
  * immediately visible and coalesce updates across price rebuilds. */
@@ -36,7 +37,7 @@ export function marketProjection({ writer, reader, transaction, inTransaction, o
   }
   const pending = deferred.group('market list', () => {
     if (!dirty.size) return;
-    compacted = batches >= 11 || performance.now() - started >= MINUTE || current.size >= MAX_ASSETS / 2;
+    compacted = batches >= 35 || performance.now() - started >= COMPACT_MS || current.size >= MAX_ASSETS / 2;
     if (compacted) compact();
     else append.run(gzipSync(JSON.stringify([...dirty.values()]), { level: 1 }));
     onRollback(() => { compacted = false; });

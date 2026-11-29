@@ -8,7 +8,7 @@ const FRAMES = { '1m': MINUTE, '5m': 5 * MINUTE, '1h': 60 * MINUTE, '1d': DAY };
 const bucket = (ts, width) => ts - ts % width;
 const barKey = ({ asset, tf, ts }) => asset + ':' + tf + ':' + ts;
 const MAX_BARS = 65_536;
-const COMPACT_MS = 2 * MINUTE;
+const COMPACT_MS = 3 * MINUTE;
 const MAX_JOURNAL_ROWS = 512;
 
 // A stable sample order breaks ties and preserves high/low at full decimal precision.
@@ -238,10 +238,9 @@ function stagedCandles({ transaction, inTransaction, writer, reader, deferred, o
     if (!deltas.size) return;
     const pressure = views.size >= MAX_BARS * 0.75;
     const crowded = countBatches.get().n >= MAX_JOURNAL_ROWS;
-    if (pressure || crowded || batches >= 23 || performance.now() - started >= COMPACT_MS) {
+    if (pressure || crowded || batches >= 35 || performance.now() - started >= COMPACT_MS) {
       compacted = compact(pressure, crowded);
-    }
-    else appendActive();
+    } else appendActive();
     onRollback(() => { compacted = undefined; });
   }, () => {
     if (compacted) { finish(compacted); compacted = undefined; }

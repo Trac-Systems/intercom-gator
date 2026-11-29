@@ -2,6 +2,7 @@ import { gzipSync, gunzipSync } from 'node:zlib';
 import { MINUTE } from './candles.js';
 
 const MAX_RANKS = 32_768;
+const COMPACT_MS = 3 * MINUTE;
 
 /** Current rankings remain visible while their compact durable changes are
  * folded into the asset indexes on a slower cadence. */
@@ -38,7 +39,7 @@ export function assetRanks({ writer, reader, transaction, inTransaction, onRollb
   }
   const queued = deferred.group('asset ranks', () => {
     if (!staged.size) return;
-    compacted = batches >= 11 || performance.now() - started >= MINUTE || current.size >= MAX_RANKS / 2;
+    compacted = batches >= 35 || performance.now() - started >= COMPACT_MS || current.size >= MAX_RANKS / 2;
     if (compacted) compact();
     else append.run(gzipSync(JSON.stringify([...staged]), { level: 1 }));
     onRollback(() => { compacted = false; });

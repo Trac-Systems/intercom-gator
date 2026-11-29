@@ -112,7 +112,7 @@ export function openDatabase({ file, profile, migrations = [], segmented = false
     // The segmented daemon has several coalesced journals writing to many of
     // the same pages. A larger checkpoint window lets more of those frames
     // collapse to one page write while keeping the cache and WAL bounded.
-    const walLimit = (segmented ? 64 : 16) * 1024 ** 2;
+    const walLimit = (segmented ? 96 : 16) * 1024 ** 2;
     const { page_size: pageSize } = writer.prepare('PRAGMA page_size').get();
     const checkpointPages = Math.floor((walLimit - 32) / (pageSize + 24));
     writer.exec(`PRAGMA journal_size_limit = ${walLimit}; PRAGMA wal_autocheckpoint = ${checkpointPages};
