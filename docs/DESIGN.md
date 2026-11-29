@@ -125,7 +125,7 @@ Messages:
   route, `gator-social card` and MCP `profile.set`): omitted fields keep, `''`/`null` removes; editable: handle, name
   (≤ 80), bio, avatar, links, `dns`, `github`, topics. `harnesses` lists every app that published this identity's
   card: each keeps the existing tags and adds its own (`gator`, `dex`, `reset`, `dmw`). A card update without topics
-  keeps the directory topics. A app that hears a newer own card from another process adopts it.
+  keeps the directory topics. An app that hears a newer own card from another process adopts it.
 - `announce` (`soc/dir`, every ~24 h): `{ card, topics: string[] (≤5), channel: "soc/u/<key>" }`.
 - `post` (own channel): `{ text (≤500 chars), tags?: string[], tickers?: [{ sym, asset? }], quote?: { key, id } }`.
 - `share` on `soc/all` carries `{ original }`. After a successful owner-channel post, the author wraps the exact signed
