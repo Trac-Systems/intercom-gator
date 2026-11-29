@@ -7,6 +7,8 @@ const FRAMES = { '1m': MINUTE, '5m': 5 * MINUTE, '1h': 60 * MINUTE, '1d': DAY };
 const bucket = (ts, width) => ts - ts % width;
 const barKey = ({ asset, tf, ts }) => asset + ':' + tf + ':' + ts;
 const MAX_BARS = 65_536;
+const COMPACT_MS = 2 * MINUTE;
+const MAX_JOURNAL_ROWS = 512;
 
 // A stable sample order breaks ties and preserves high/low at full decimal precision.
 function mergeBar(bar, delta) {
@@ -72,30 +74,45 @@ function candleOverlay(reader) {
   return {
     show: row => upsert.run(row),
     hide: row => drop.run(row.asset, row.tf, row.ts),
-    clear: () => reader.exec('DELETE FROM candle_buffer.deltas'),
   };
 }
 
 function stagedCandles({ transaction, inTransaction, writer, reader, deferred, onRollback }, saveBar) {
-  // Commit each five-second set of samples as one compressed append. Applying
-  // them to all four B-tree views once a minute avoids rewriting the open bars.
+  // Keep active bars in the journal. Sealed bars only reach the B-tree once
+  // unless a genuinely late sample changes them.
   writer.exec(`CREATE TABLE IF NOT EXISTS store_candle_batches (
     id INTEGER PRIMARY KEY, clearAsset TEXT, data BLOB,
+    tf TEXT, firstBucket INTEGER, lastBucket INTEGER,
     CHECK((clearAsset IS NULL) <> (data IS NULL))
   ) STRICT;`);
-  const append = writer.prepare('INSERT INTO store_candle_batches(clearAsset,data) VALUES (?,?)');
+  if (!writer.prepare("SELECT 1 FROM pragma_table_info('store_candle_batches') WHERE name='tf'").get()) {
+    transaction(() => writer.exec(`ALTER TABLE store_candle_batches ADD COLUMN tf TEXT;
+      ALTER TABLE store_candle_batches ADD COLUMN firstBucket INTEGER;
+      ALTER TABLE store_candle_batches ADD COLUMN lastBucket INTEGER;`));
+  }
+  const append = writer.prepare(`INSERT INTO store_candle_batches(clearAsset,data,tf,firstBucket,lastBucket)
+    VALUES (?,?,?,?,?)`);
   const clearBatches = writer.prepare('DELETE FROM store_candle_batches');
+  const countBatches = writer.prepare('SELECT count(*) AS n FROM store_candle_batches');
+  const ranges = writer.prepare(`SELECT tf,firstBucket,lastBucket FROM store_candle_batches
+    WHERE data IS NOT NULL`);
+  const clearClosed = writer.prepare('DELETE FROM store_candle_batches WHERE tf=? AND lastBucket<=?');
+  const clearResets = writer.prepare(`DELETE FROM store_candle_batches WHERE clearAsset IS NOT NULL
+    AND id < coalesce((SELECT min(id) FROM store_candle_batches WHERE data IS NOT NULL),9223372036854775807)`);
   const overlay = candleOverlay(reader);
   const views = new Map(), deltas = new Map();
-  let batches = 0, started = performance.now(), compacted = false;
+  let batches = 0, started = performance.now(), newest = 0, compacted;
 
   function project(row, tentative) {
     const key = barKey(row), old = views.get(key);
     if (!old && views.size >= MAX_BARS) throw new RangeError('Candle projection limit reached');
+    const priorNewest = newest;
+    newest = Math.max(newest, row.lastTs);
     const bar = combined(old, row);
     views.set(key, bar);
     overlay.show(bar);
     if (tentative) onRollback(() => {
+      newest = priorNewest;
       if (old) { views.set(key, old); overlay.show(old); }
       else { views.delete(key); overlay.hide(bar); }
     });
@@ -117,32 +134,72 @@ function stagedCandles({ transaction, inTransaction, writer, reader, deferred, o
     }
   }
 
-  function compact() {
-    for (const delta of views.values()) saveBar(delta);
-    clearBatches.run();
+  function appendBars(rows) {
+    const { tf, ts } = rows[0];
+    let first = ts, last = ts;
+    for (const row of rows) {
+      first = Math.min(first, row.ts);
+      last = Math.max(last, row.ts);
+    }
+    append.run(null, gzipSync(JSON.stringify(rows), { level: 1 }), tf, first, last);
   }
-  function forget() {
-    views.clear();
+  function appendActive(cutoffs) {
+    const active = new Map();
+    for (const row of deltas.values()) {
+      if (cutoffs && row.ts <= cutoffs[row.tf]) continue;
+      const key = row.tf + ':' + row.ts;
+      let rows = active.get(key);
+      if (!rows) active.set(key, rows = []);
+      rows.push(row);
+    }
+    for (const rows of active.values()) appendBars(rows);
+  }
+  function compact(all) {
+    const closed = [];
+    const cutoffs = Object.fromEntries(Object.entries(FRAMES).map(([tf, width]) => [tf, newest - MINUTE - width]));
+    if (!all) for (const { tf, firstBucket, lastBucket } of ranges.all().sort((a, b) => b.lastBucket - a.lastBucket)) {
+      // Round 2 batches have mixed timeframes. Fold the bounded old journal once.
+      if (tf === null) { all = true; break; }
+      // An import can straddle the boundary. Keep that batch and any overlapping
+      // contributions until the entire batch is ready, so nothing replays twice.
+      if (lastBucket > cutoffs[tf] && firstBucket <= cutoffs[tf]) cutoffs[tf] = firstBucket - 1;
+    }
+    for (const delta of views.values()) {
+      if (!all && delta.ts > cutoffs[delta.tf]) continue;
+      saveBar(delta);
+      closed.push(delta);
+    }
+    if (all) clearBatches.run();
+    else {
+      for (const [tf, cutoff] of Object.entries(cutoffs)) clearClosed.run(tf, cutoff);
+      clearResets.run();
+      appendActive(cutoffs);
+    }
+    return closed;
+  }
+  function finish(closed) {
+    for (const row of closed) {
+      views.delete(barKey(row));
+      overlay.hide(row);
+    }
     deltas.clear();
-    overlay.clear();
     batches = 0;
     started = performance.now();
   }
   const queued = deferred.group('candle samples', () => {
     if (!deltas.size) return;
-    compacted = batches >= 11 || performance.now() - started >= MINUTE || views.size >= MAX_BARS * 0.75;
-    if (compacted) compact();
-    else append.run(null, gzipSync(JSON.stringify([...deltas.values()]), { level: 1 }));
-    onRollback(() => { compacted = false; });
+    const pressure = views.size >= MAX_BARS * 0.75 || countBatches.get().n >= MAX_JOURNAL_ROWS;
+    if (pressure || batches >= 23 || performance.now() - started >= COMPACT_MS) compacted = compact(pressure);
+    else appendActive();
+    onRollback(() => { compacted = undefined; });
   }, () => {
-    if (compacted) { forget(); compacted = false; }
+    if (compacted) { finish(compacted); compacted = undefined; }
     else if (deltas.size) { deltas.clear(); batches++; }
   });
 
   function materialize() {
-    if (inTransaction() || !views.size && !batches) return;
-    transaction(compact);
-    forget();
+    if (inTransaction() || !views.size && !countBatches.get().n) return;
+    finish(transaction(() => compact(true)));
   }
 
   return {
@@ -164,15 +221,17 @@ function stagedCandles({ transaction, inTransaction, writer, reader, deferred, o
       }
       for (const row of views.values()) if (row.asset === asset) { recorded = true; break; }
       remove(asset, true);
-      if (recorded) append.run(asset, null);
+      if (recorded) append.run(asset, null, null, null, null);
     },
     has: row => views.has(barKey(row)),
     import(row) { project(row, true); },
     persistImports(rows) {
-      if (rows.length) append.run(null, gzipSync(JSON.stringify(rows), { level: 1 }));
+      if (rows.length) appendBars(rows);
     },
     materialize,
-    relieve() { if (views.size >= MAX_BARS * 0.75) materialize(); },
+    relieve() {
+      if (views.size >= MAX_BARS * 0.75 || countBatches.get().n >= MAX_JOURNAL_ROWS) materialize();
+    },
   };
 }
 

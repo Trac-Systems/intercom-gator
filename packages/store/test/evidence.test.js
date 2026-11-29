@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
+import { gzipSync } from 'node:zlib';
 import { RAW_AGE } from '../src/prune.js';
 import { storeOpener } from './fixture.js';
 
@@ -173,6 +174,51 @@ test('staged candles retain exact values and history resets across restart', t =
   assert.equal(s.writer.prepare('SELECT count(*) AS n FROM candles').get().n, 4);
   assert.equal(s.writer.prepare('SELECT count(*) AS n FROM store_candle_batches').get().n, 0);
   assert.equal(query()[0].close, '3');
+});
+
+test('active candles stay in the compressed journal during scheduled compaction', t => {
+  const open = storeOpener(t), now = 200_000, options = { segmented: true, clock: () => now };
+  let s = open(options);
+  const assets = Array.from({ length: 512 }, (_, i) => 'gw:active-' + i);
+  s.transaction(() => {
+    for (const id of assets) s.upsertAsset({ id, name: id, symbol: id });
+  });
+  s.writer.exec('PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE)');
+  for (let i = 0; i < 24; i++) {
+    s.recordPrices(assets.map(asset => ({ asset, at: now + i, price: String(i + 1) })));
+    s.flushObservations();
+  }
+  assert.equal(s.writer.prepare('SELECT count(*) AS n FROM candles').get().n, 0);
+  assert.equal(s.writer.prepare('SELECT count(*) AS n FROM store_candle_batches WHERE id=1').get().n, 1);
+  assert.ok(statSync(s.file + '-wal').size < 768 * 1024);
+  const query = () => s.candles({ asset: assets[0], tf: '1m' })[0];
+  assert.equal(query().samples, 24);
+  s.close();
+  s = open(options);
+  assert.equal(query().samples, 24);
+  assert.equal(query().close, '24');
+});
+
+test('Round 2 candle batches stay readable and can be folded with new batches', t => {
+  const open = storeOpener(t), asset = 'gw:legacy-candle';
+  let s = open();
+  s.upsertAsset({ id: asset, name: 'Legacy', symbol: 'LEGACY' });
+  s.writer.exec(`CREATE TABLE store_candle_batches (id INTEGER PRIMARY KEY,clearAsset TEXT,data BLOB,
+    CHECK((clearAsset IS NULL) <> (data IS NULL))) STRICT`);
+  const first = { asset, tf: '1m', ts: 60_000, open: '1', high: '1', low: '1', close: '1', samples: 1,
+    firstTs: 61_000, firstId: 0, lastTs: 61_000, lastId: 0 };
+  s.writer.prepare('INSERT INTO store_candle_batches(data) VALUES (?)').run(gzipSync(JSON.stringify([first])));
+  s.close();
+  s = open({ segmented: true });
+  const quote = () => s.candles({ asset })[0];
+  assert.equal(quote().samples, 1);
+  assert.equal(s.writer.prepare('SELECT count(*) AS n FROM candles').get().n, 0);
+  s.recordPrices([{ asset, at: 61_001, price: '2' }]);
+  s.flushCandleProjection();
+  assert.deepEqual([quote().open, quote().close, quote().samples], ['1', '2', 2]);
+  s.close();
+  s = open({ segmented: true });
+  assert.deepEqual([quote().open, quote().close, quote().samples], ['1', '2', 2]);
 });
 
 test('durable pending ranks sort the live list before the asset indexes are updated', t => {
