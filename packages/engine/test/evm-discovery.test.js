@@ -40,8 +40,8 @@ function aggregate(input, answer) {
   return data(32, count) + tuples.map(t => { const start = offset; offset += t.length / 2; return word(start) }).join('') + tuples.join('')
 }
 
-function fixture(t, overrides = {}) {
-  const store = openStore({ file: ':memory:', migrations, profile: 'small' })
+function fixture(t, overrides = {}, segmented = false) {
+  const store = openStore({ file: ':memory:', migrations, profile: 'small', segmented })
   t.after(() => store.close())
   const chain = { id: 'eth', family: 'evm', range: 20, quotes: [quote], events,
     multicall: addr(90), deployments: [
@@ -110,8 +110,8 @@ test('small profile rotates bounded address chunks and includes a low-depth watc
   assert.equal(f.requests.at(-1).arg.fromBlock, '0x63')
 })
 
-test('manager trade scans filter by pool ID and reject other IDs and emitters in RPC responses', async t => {
-  const f = fixture(t), source = f.open(), id = data(500)
+async function managerTradeScan(t, segmented) {
+  const f = fixture(t, {}, segmented), source = f.open(), id = data(500)
   f.register(id, { dex: 'v4', kind: 'v4' })
   f.rpc.logs = filter => {
     assert.deepEqual(filter.topics, [[trade], [id]])
@@ -124,7 +124,18 @@ test('manager trade scans filter by pool ID and reject other IDs and emitters in
   assert.equal(source.queueSize.get('eth').n, 1)
   await source.state()
   assert.deepEqual(f.rows, [['dex:eth:' + id, '1', '4', null, null, null, initial]])
-})
+  assert.equal(source.queueSize.get('eth').n, 0)
+  if (segmented) {
+    assert.equal(f.store.reader.prepare('SELECT count(*) AS n FROM main.engine_trades').get().n, 0)
+    f.store.flushObservations()
+    assert.equal(f.store.reader.prepare('SELECT count(*) AS n FROM main.engine_trades').get().n, 1)
+  }
+}
+
+test('manager trade scans filter by pool ID and reject other IDs and emitters in RPC responses',
+  t => managerTradeScan(t, false))
+test('segmented sources decode packed manager logs and publish the same price and trade volume',
+  t => managerTradeScan(t, true))
 
 test('V4 no-hook native/USDC key agrees with the Uniswap Ethereum subgraph example', () => {
   assert.equal(v4PoolId(ZERO, '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48', 500, 10),

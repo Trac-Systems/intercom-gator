@@ -29,11 +29,12 @@ export function packedLogQueue(store, chain) {
       if (batch.remaining) mark.run(batch.id, batch.ack)
       else forget.run(batch.id)
     })
-    database = { append, load, pending, onRollback }
+    database = { append, load, pending, onRollback, chains: new Map() }
     queues.set(writer, database)
   }
 
-  const { append, load, pending, onRollback } = database
+  const { append, load, pending, onRollback, chains } = database
+  if (chains.has(chain)) return chains.get(chain)
   const entries = new Map()
   const sizes = [0, 0]
   let chars = 0
@@ -55,7 +56,7 @@ export function packedLogQueue(store, chain) {
     addBatch(id, JSON.parse(gunzipSync(data, { maxOutputLength: 16 * 1024 ** 2 })), ack)
   }
 
-  return {
+  const queue = {
     size: creation => creation === undefined ? entries.size : sizes[creation] ?? 0,
     has: (block, idx) => entries.has(logKey(block, idx)),
     append(rows) {
@@ -97,4 +98,6 @@ export function packedLogQueue(store, chain) {
       pending.set(batch.id, batch)
     },
   }
+  chains.set(chain, queue)
+  return queue
 }

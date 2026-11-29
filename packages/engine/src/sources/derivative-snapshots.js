@@ -2,9 +2,12 @@ import { gzipSync, gunzipSync } from 'node:zlib'
 
 const MAX_ROWS = 32_768
 const COMPACT_MS = 180_000
+const projections = new WeakMap()
 
 export function derivativeSnapshots(store) {
   const { writer, reader, deferred, onRollback } = store
+  const existing = projections.get(writer)
+  if (existing) return existing
   const save = writer.prepare(`INSERT INTO engine_derivatives VALUES (?,?,?,?,?)
     ON CONFLICT(exchange,symbol) DO UPDATE SET funding=coalesce(excluded.funding,funding),
     openInterest=coalesce(excluded.openInterest,openInterest),at=excluded.at
@@ -80,7 +83,7 @@ export function derivativeSnapshots(store) {
     })
     if (persistLater && !queue.get(1)) queue.set(1, true)
   }
-  return {
+  const projection = {
     save(exchange, symbol, funding, openInterest, at) {
       if (at == null) return save.run(exchange, symbol, funding, openInterest, at)
       const pending = get.get(exchange, symbol), old = pending ?? stored.get(exchange, symbol)
@@ -99,4 +102,6 @@ export function derivativeSnapshots(store) {
       if (tombstones.length) append.run(gzipSync(JSON.stringify(tombstones), { level: 1 }))
     },
   }
+  projections.set(writer, projection)
+  return projection
 }

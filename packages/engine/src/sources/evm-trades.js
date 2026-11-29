@@ -28,7 +28,7 @@ export function evmTrades(store) {
   const saveBatch = writer.prepare(`INSERT OR IGNORE INTO main.engine_trades
     SELECT * FROM trade_buffer.pending_trades ORDER BY market,block,idx`)
   const clearWriter = writer.prepare('DELETE FROM trade_buffer.pending_trades')
-  let size = 0, nextPurge = 0
+  let size = 0
   const batch = deferred.group('EVM trades', () => {
     saveBatch.run()
     clearWriter.run()
@@ -60,15 +60,7 @@ export function evmTrades(store) {
         if (!batch.get(1)) batch.set(1, true)
       },
     },
-    purge: {
-      run(before) {
-        if (before < nextPurge) return
-        purge.run(before)
-        const previous = nextPurge
-        nextPurge = before + 60_000
-        onRollback(() => { nextPurge = previous })
-      },
-    },
+    purge,
     expire(before) {
       purge.run(before)
       clearExpired(before)
