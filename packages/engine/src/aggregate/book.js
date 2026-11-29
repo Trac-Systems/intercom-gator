@@ -542,12 +542,17 @@ export class MarketBook {
       }
     }
   }
-  classify(snapshots, now, priorStale, depthRows = this.poolDepths.all(), prices = this.marketPrices) {
-    const depths = new Map(), dexAssets = new Set(), tradedOnDex = new Set(), supportedCex = new Set()
-    const supported = new Set(), zeroTurnover = new Map(), lastMarketExpiry = new Map(), turnoverChains = new Set()
-    for (const { base, quote, liquidity } of depthRows) {
-      for (const id of [base, quote]) depths.set(id, Math.max(depths.get(id) ?? 0, liquidity))
+  poolDepthMap() {
+    const depths = new Map()
+    for (const { base, quote, liquidity } of this.poolDepths.iterate()) {
+      depths.set(base, Math.max(depths.get(base) ?? 0, liquidity))
+      depths.set(quote, Math.max(depths.get(quote) ?? 0, liquidity))
     }
+    return depths
+  }
+  classify(snapshots, now, priorStale, depths = this.poolDepthMap(), prices = this.marketPrices) {
+    const dexAssets = new Set(), tradedOnDex = new Set(), supportedCex = new Set()
+    const supported = new Set(), zeroTurnover = new Map(), lastMarketExpiry = new Map(), turnoverChains = new Set()
     for (const m of this.registry.markets.values()) {
       if (m.kind === 'dex') { dexAssets.add(m.base); dexAssets.add(m.quote) }
     }
@@ -689,7 +694,7 @@ export class MarketBook {
     this.haltRevision = this.registry.haltRevision
     const referencePrices = this.registry.referencePrices(now)
     const review = this.registry.reviewSplits(now, referencePrices)
-    const grouped = new Map()
+    const prices = new Map()
     const followed = new Map()
     const observed = new Set(), haltedBases = new Set()
     if (!this.latest || now - this.latestChecked >= LATEST_CHECK_MS) this.checkLatest(now)
@@ -698,6 +703,7 @@ export class MarketBook {
       const market = this.registry.markets.get(id)
       if (!market) continue
       if (late()) { busy += performance.now() - mark; yield; mark = performance.now() }
+      const eligible = []
       for (const [reporter, l] of rows) {
         let s = standing.get(reporter)
         if (!s) {
@@ -714,22 +720,16 @@ export class MarketBook {
         }
         observed.add(market.base)
         if (s.mutedUntil > now || s.weight <= 0) continue
-        if (!grouped.has(id)) grouped.set(id, [])
         if (!followed.has(reporter)) followed.set(reporter, this.followed(reporter))
         const own = reporter === this.ownKey
-        grouped.get(id).push({ market: id, reporter, srcTs: l.srcTs, price: l.price, bid: l.bid, ask: l.ask,
+        eligible.push({ market: id, reporter, srcTs: l.srcTs, price: l.price, bid: l.bid, ask: l.ask,
           baseVol24h: l.baseVol24h, quoteVol24hUsd: l.quoteVol24hUsd,
           weight: s.weight * ((followed.get(reporter) ? 1.25 : 1) / (1 + s.strikes)), strikes: s.strikes,
           agreements: s.agreements, mutedUntil: s.mutedUntil, own,
           proven: own || (s.agreements >= PROVEN && !this.localOnly(id)) })
       }
-    }
-    const prices = new Map()
-    for (const [id, rows] of grouped) {
-      if (late()) { busy += performance.now() - mark; yield; mark = performance.now() }
-      const market = this.registry.markets.get(id)
-      if (!market) continue
-      const median = marketMedian({ ...market, rank: this.registry.marketRank(market) }, rows, now)
+      if (!eligible.length) continue
+      const median = marketMedian({ ...market, rank: this.registry.marketRank(market) }, eligible, now)
       if (median) prices.set(id, median)
     }
     if (late()) { busy += performance.now() - mark; yield; mark = performance.now() }
@@ -802,13 +802,13 @@ export class MarketBook {
       if (late()) { busy += performance.now() - mark; yield; mark = performance.now() }
       looked.set(asset, history(asset))
     }
-    // Reads for the last slices (prices persisted by earlier rebuilds, pool depths).
-    const persisted = this.persistedPrices.all(), depthRows = this.poolDepths.all()
+    const depths = this.poolDepthMap()
     if (late()) { busy += performance.now() - mark; yield; mark = performance.now() }
     // Retain a last-known value after raw-history pruning. If raw evidence still exists
     // but is now ineligible (mute, missing FX), remove its cached valuation on restart too.
-    const retired = []
-    for (const row of persisted) {
+    const retired = [], priorStale = new Map()
+    for (const row of this.persistedPrices.iterate()) {
+      if (row.staleSince != null) priorStale.set(row.asset, row.staleSince)
       if (next.has(row.asset)) continue
       // A remaining fiat-only market may still trade without a live USD conversion.
       if (observed.has(row.asset) && !haltedBases.has(row.asset)) {
@@ -881,15 +881,14 @@ export class MarketBook {
     // Visibility depends on the medians' base and quote, which applySplits can rebind: classified ahead of the last
     // slice unless a split is pending (rare), then after it as before.
     const splitting = this.registry.splitsPending(collisions, review)
-    const priorStale = new Map(persisted.filter(p => p.staleSince != null).map(p => [p.asset, p.staleSince]))
-    if (!splitting) this.classify(next, now, priorStale, depthRows, prices)
+    if (!splitting) this.classify(next, now, priorStale, depths, prices)
     if (late()) { busy += performance.now() - mark; yield; mark = performance.now() }
     // The last slice: everything shared changes together.
     this.marketPrices = prices
     this.volumeSuspects = suspects
     this.registry.applySplits(collisions, this.marketPrices, now, review)
     this.collisions = collisions
-    if (splitting) this.classify(next, now, priorStale, depthRows, prices)
+    if (splitting) this.classify(next, now, priorStale, depths, prices)
     this.registry.rankMarkets(next, this.marketPrices, now, this.volumeSuspects)
     // Stored prices are collected here and written after the swap (next slice).
     const changed = [], writes = []
@@ -931,6 +930,7 @@ export class MarketBook {
       const byAsset = (a, b) => a.asset < b.asset ? -1 : Number(a.asset !== b.asset)
       writes.sort(byAsset)
       samples.sort(byAsset)
+      retired.sort()
     }
     for (const asset of drops) ops.push(() => this.store.clearCandles(asset))
     // A mute or source expiry can make the newest eligible source timestamp move backwards.

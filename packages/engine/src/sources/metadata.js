@@ -79,7 +79,7 @@ export function registerNamesJob(engine) {
     for (const r of savedNames.iterate()) {
       const a = registry.assets.get(r.asset)
       if (!a) continue
-      if (r.name && r.symbol) {
+      if (r.name && r.symbol && (r.name !== a.name || r.symbol !== a.symbol)) {
         setLabels.run(r.name, r.symbol, a.id, r.name, r.symbol)
         Object.assign(a, { name: r.name, symbol: r.symbol })
       }

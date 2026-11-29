@@ -161,20 +161,12 @@ export class Registry {
       }
     })
     this.marketOrigin = this.db.prepare('UPDATE engine_market_data SET fromHint=? WHERE market=? AND fromHint<>?')
-    for (const asset of this.db
-      .prepare(
-        'SELECT a.*,d.decimals,d.supply,d.totalSupply,d.stable FROM assets a LEFT JOIN engine_asset_data d ON d.asset=a.id'
-      )
-      .all()) {
-      this.indexAsset(asset)
-    }
-    for (const m of this.db
-      .prepare(
-        'SELECT m.*,d.symbol,d.inverse,d.fromHint FROM markets m LEFT JOIN engine_market_data d ON d.market=m.id ORDER BY m.id'
-      )
-      .all()) {
-      this.markets.set(m.id, m)
-    }
+    const savedAssets = this.db.prepare(`SELECT a.*,d.decimals,d.supply,d.totalSupply,d.stable
+      FROM assets a LEFT JOIN engine_asset_data d ON d.asset=a.id`)
+    for (const asset of savedAssets.iterate()) this.indexAsset(asset)
+    const savedMarkets = this.db.prepare(`SELECT m.*,d.symbol,d.inverse,d.fromHint
+      FROM markets m LEFT JOIN engine_market_data d ON d.market=m.id ORDER BY m.id`)
+    for (const market of savedMarkets.iterate()) this.markets.set(market.id, market)
     /** venue:label → { venue, label, asset, price, keptPrice, ratio, at, checkedAt } (see aggregate/collisions.js) */
     this.splits = new Map()
     for (const row of this.db.prepare("SELECT key,value FROM settings WHERE key LIKE 'engine-split/%'").all()) {
