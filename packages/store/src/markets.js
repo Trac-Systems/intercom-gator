@@ -291,7 +291,7 @@ export function marketAccessors(db) {
       if (deferred) ranks.set(id, rank);
       if (tracking) register.run(id, clock());
     },
-    getAsset: id => asset.get(clock(), id),
+    getAsset: (id, now = clock()) => asset.get(now, id),
     recordView: id => view.run(id).changes,
     setAssetRank: ranks.set,
     flushAssetRanks: ranks.materialize,

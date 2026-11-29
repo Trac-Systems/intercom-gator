@@ -2,6 +2,7 @@ import { COMPARISON_GRACE_MS, comparisonHistory } from './comparison-history.js'
 import { archiveWriter } from './observation-archive.js';
 import { DAY, MINUTE } from './candles.js';
 import { candlePacksFor } from './candle-packs.js';
+import { boundedCandleDelete, CANDLE_PRUNE_ROWS, candleRetention } from './candle-retention.js';
 import { MARKET_POLICY } from './markets.js';
 import { limitsFor } from './profile.js';
 import { integer } from './values.js';
@@ -140,12 +141,15 @@ export function fitBudget(db, targetBytes, now, limit = PRESSURE_BATCH, tierByte
       AND (EXISTS (SELECT 1 FROM candles WHERE asset=a.id)
         ${packs ? 'OR EXISTS (SELECT 1 FROM store_candle_packs WHERE asset=a.id)' : ''})
       ORDER BY a.views, a.rank DESC NULLS FIRST, a.id DESC`).all(now - MARKET_POLICY.maxPriceAge);
-    const evict = db.prepare('DELETE FROM candles WHERE asset=?');
+    const evict = packs ? boundedCandleDelete(db) : db.prepare('DELETE FROM candles WHERE asset=?');
+    let remaining = CANDLE_PRUNE_ROWS;
     for (const { id } of candidates) {
       candles += packs?.remove(id) ?? 0;
-      candles += evict.run(id).changes;
+      const removed = packs ? evict.run(id, remaining).changes : evict.run(id).changes;
+      candles += removed;
+      remaining -= removed;
       bytes = liveBytes(db);
-      if (bytes <= tierTarget) break;
+      if (bytes <= tierTarget || packs && remaining === 0) break;
     }
   }
   return { obs, candles, liveBytes: bytes, overBudgetBytes: Math.max(0, bytes - targetBytes) };
@@ -153,18 +157,22 @@ export function fitBudget(db, targetBytes, now, limit = PRESSURE_BATCH, tierByte
 
 /** @param {import('./database.js').StoreDatabase} db */
 export function pruneAccessors({ writer, transaction, profile: defaultProfile, close, evidence, deferred,
-  flushAssetRanks, flushCandleProjection, flushMarketProjection, flushPriceProjection }) {
+  flushAssetRanks, flushCandleProjection, flushMarketProjection, flushPriceProjection, getAsset }) {
   const hooks = new Set();
   const archive = archiveWriter(writer);
   const packs = candlePacksFor(writer);
   // The (asset,tf,ts) primary key can expire each asset's time range directly. A second
   // time index would also store the full asset ID alongside every candle at every resolution.
   const expire = writer.prepare('DELETE FROM candles WHERE asset IN (SELECT id FROM assets) AND tf=? AND ts<?');
-  const kept = `WITH kept(asset) AS (
-    SELECT id FROM (SELECT id FROM assets ORDER BY views DESC, rank NULLS LAST, id LIMIT ?)
-    UNION SELECT asset FROM watchlist UNION SELECT asset FROM portfolio UNION ${liveAssets}
-  )`;
+  const highestRanked = 'SELECT id FROM assets ORDER BY views DESC, rank NULLS LAST, id LIMIT ?';
+  const kept = `WITH kept(asset) AS (SELECT id FROM (${highestRanked})
+    UNION SELECT asset FROM watchlist UNION SELECT asset FROM portfolio UNION ${liveAssets})`;
   const cap = writer.prepare(kept + ' DELETE FROM candles WHERE asset NOT IN (SELECT asset FROM kept)');
+  const pinned = evidence && writer.prepare(`SELECT 1 FROM watchlist WHERE asset=?1
+    UNION ALL SELECT 1 FROM portfolio WHERE asset=?1 LIMIT 1`);
+  const retainedCandles = evidence && candleRetention({ writer, transaction, lifetime, highestRanked,
+    protectedAsset: (asset, at) => !!pinned.get(asset) || getAsset(asset, at)?.visibility === 'live',
+  });
   const evictedPacks = packs && writer.prepare(kept +
     ' SELECT DISTINCT asset FROM store_candle_packs WHERE asset NOT IN (SELECT asset FROM kept)');
   const hasPosts = writer.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='posts'");
@@ -279,7 +287,7 @@ export function pruneAccessors({ writer, transaction, profile: defaultProfile, c
     return fitBudget(writer, Math.max(0, targetBytes - evidence.bytes), now, 16);
   }
   return {
-    close() { clearTimeout(continuation); close(); },
+    close() { clearTimeout(continuation); retainedCandles?.stop(); close(); },
     flushObservations() { deferred?.flush(); },
     observationFileBytes() { return evidence?.bytes ?? 0; },
     fitStorageBudget(targetBytes, now) {
@@ -344,13 +352,13 @@ export function pruneAccessors({ writer, transaction, profile: defaultProfile, c
           const cutoff = Math.max(0, now - age);
           const before = cutoff - cutoff % width;
           if (tf === '1h') candles += packs?.expire(before) ?? 0;
-          candles += expire.run(tf, before).changes;
+          if (!retainedCandles) candles += expire.run(tf, before).changes;
         }
         const floor = now - MARKET_POLICY.maxPriceAge;
         if (evictedPacks) {
           for (const { asset } of evictedPacks.all(limits.keptAssets, floor)) candles += packs.remove(asset);
         }
-        candles += cap.run(limits.keptAssets, floor).changes;
+        candles += retainedCandles ? retainedCandles.prune(now, profile) : cap.run(limits.keptAssets, floor).changes;
         const postsBefore = Math.max(0, now - 30 * DAY);
         const posts = hasPosts.get() ? writer.prepare(
           "DELETE FROM posts WHERE ts < ? AND channel <> 'soc/official'").run(postsBefore).changes : 0;
