@@ -253,6 +253,60 @@ test('hourly imports are durable and an in-flight local candle wins over a venue
   assert.deepEqual(s.candles({ asset, tf: '1h' }).map(bar => bar.close), ['4', '7']);
 });
 
+test('packed venue candle history merges late samples and expires partial packs exactly', t => {
+  const open = storeOpener(t), options = { segmented: true };
+  const asset = 'gw:packed-hours', hour = 3_600_000, start = 1000 * hour;
+  let s = open(options);
+  s.upsertAsset({ id: asset, symbol: 'PACK', name: 'Packed' });
+  const input = Array.from({ length: 96 }, (_, i) => ({
+    ts: start + i * hour, open: '4', high: '6', low: '2', close: String(i + 3), source: 'fixture',
+  }));
+  assert.equal(s.importHourlyCandles(asset, input), input.length);
+  s.flushCandleProjection();
+  assert.equal(s.writer.prepare('SELECT count(*) AS n FROM candles').get().n, 0);
+  assert.equal(s.writer.prepare('SELECT count(*) AS n FROM store_candle_packs').get().n, 2);
+  assert.equal(s.importHourlyCandles(asset, input), 0);
+  assert.equal(s.candles({ asset, tf: '1h', limit: 3, offset: 5 })[0].close, '8');
+
+  const ts = start + 12 * hour;
+  const get = () => s.candles({ asset, tf: '1h', from: ts, to: ts + hour })[0];
+  s.recordPrices([{ asset, price: '99', at: ts + 5 }]);
+  const merged = get();
+  assert.deepEqual([merged.open, merged.high, merged.low, merged.close, merged.samples], ['4', '99', '2', '15', 2]);
+  s.flushCandleProjection();
+  assert.deepEqual(get(), merged);
+  s.close();
+  s = open(options);
+  assert.deepEqual(get(), merged);
+  s.prune({ now: start + (90 * 24 + 35) * hour });
+  const visible = s.candles({ asset, tf: '1h' });
+  assert.equal(visible.length, 61);
+  assert.equal(visible[0].ts, start + 35 * hour);
+  assert.equal(s.writer.prepare('SELECT count(*) AS n FROM store_candle_packs').get().n, 2);
+  assert.equal(s.clearCandles(asset), 62, 'the daily bar also survives the age prune');
+  assert.deepEqual(s.candles({ asset, tf: '1h' }), []);
+});
+
+test('venue candle compaction writes packed chunks for thousands of historical hours', t => {
+  const s = storeOpener(t)({ segmented: true });
+  const bars = Array.from({ length: 96 }, (_, i) => ({
+    ts: (1000 + i) * 3_600_000, open: String(i + 3), high: String(i + 4),
+    low: String(i + 2), close: String(i + 3), source: 'fixture',
+  }));
+  s.transaction(() => {
+    for (let i = 0; i < 128; i++) {
+      const id = 'gw:pack-' + i;
+      s.upsertAsset({ id, symbol: id, name: id });
+      assert.equal(s.importHourlyCandles(id, bars), bars.length);
+    }
+  });
+  s.writer.exec('PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE)');
+  s.flushCandleProjection();
+  const written = statSync(s.file + '-wal').size;
+  assert.ok(written < 300 * 1024, 'compacting 12,288 imported hours wrote ' + written + ' bytes');
+  assert.equal(s.reader.prepare('SELECT count(*) AS n FROM candles').get().n, 12_288);
+});
+
 test('market activity and same-time visibility updates remain visible through the durable batch', t => {
   const open = storeOpener(t), now = 10_000, options = { segmented: true, clock: () => now };
   let s = open(options);

@@ -1,5 +1,6 @@
 import { gzipSync, gunzipSync } from 'node:zlib';
 import { compareDecimal, decimal, integer, page, timeRange } from './values.js';
+import { candlePacks } from './candle-packs.js';
 
 export const MINUTE = 60_000;
 export const DAY = 24 * 60 * MINUTE;
@@ -42,29 +43,43 @@ function eachFrame(delta, visit) {
 
 /** The reader uses an attached, bounded memory table for candle contributions
  * waiting to be applied. Larger reader queries can still spill to disk. */
-function candleOverlay(reader) {
-  const first = '(d.firstTs,d.firstId)<(c.firstTs,c.firstId)';
-  const last = '(d.lastTs,d.lastId)>(c.lastTs,c.lastId)';
+function candleOverlay(reader, packs) {
+  const packed = "(CASE WHEN d.tf='1h' THEN segment_packed_hour(d.asset,d.ts) END)";
+  const unpack = i => `json_extract(${packed},'$[${i}]')`;
+  const imports = { ts: unpack(0), open: unpack(1), high: unpack(2), low: unpack(3), close: unpack(4),
+    firstTs: unpack(0), lastTs: unpack(0) + '+' + (FRAMES['1h'] - 1),
+    firstId: `CASE WHEN ${packed} IS NOT NULL THEN 0 END`,
+    lastId: `CASE WHEN ${packed} IS NOT NULL THEN 0 END`,
+    samples: `CASE WHEN ${packed} IS NOT NULL THEN 1 END` };
+  const base = name => `coalesce(c.${name},${imports[name]})`;
+  const absent = `${base('ts')} IS NULL`;
+  const first = `(d.firstTs,d.firstId)<(${base('firstTs')},${base('firstId')})`;
+  const last = `(d.lastTs,d.lastId)>(${base('lastTs')},${base('lastId')})`;
   const fields = {
     asset: 'd.asset', tf: 'd.tf', ts: 'd.ts',
-    open: `CASE WHEN c.asset IS NULL OR ${first} THEN d.open ELSE c.open END`,
-    high: 'CASE WHEN c.asset IS NULL OR segment_candle_compare(d.high,c.high)>0 THEN d.high ELSE c.high END',
-    low: 'CASE WHEN c.asset IS NULL OR segment_candle_compare(d.low,c.low)<0 THEN d.low ELSE c.low END',
-    close: `CASE WHEN c.asset IS NULL OR ${last} THEN d.close ELSE c.close END`,
-    samples: 'd.samples+coalesce(c.samples,0)',
-    firstTs: `CASE WHEN c.asset IS NULL OR ${first} THEN d.firstTs ELSE c.firstTs END`,
-    firstId: `CASE WHEN c.asset IS NULL OR ${first} THEN d.firstId ELSE c.firstId END`,
-    lastTs: `CASE WHEN c.asset IS NULL OR ${last} THEN d.lastTs ELSE c.lastTs END`,
-    lastId: `CASE WHEN c.asset IS NULL OR ${last} THEN d.lastId ELSE c.lastId END`,
+    open: `CASE WHEN ${absent} OR ${first} THEN d.open ELSE ${base('open')} END`,
+    high: `CASE WHEN ${absent} OR segment_candle_compare(d.high,${base('high')})>0 THEN d.high ELSE ${base('high')} END`,
+    low: `CASE WHEN ${absent} OR segment_candle_compare(d.low,${base('low')})<0 THEN d.low ELSE ${base('low')} END`,
+    close: `CASE WHEN ${absent} OR ${last} THEN d.close ELSE ${base('close')} END`,
+    samples: `d.samples+coalesce(${base('samples')},0)`,
+    firstTs: `CASE WHEN ${absent} OR ${first} THEN d.firstTs ELSE ${base('firstTs')} END`,
+    firstId: `CASE WHEN ${absent} OR ${first} THEN d.firstId ELSE ${base('firstId')} END`,
+    lastTs: `CASE WHEN ${absent} OR ${last} THEN d.lastTs ELSE ${base('lastTs')} END`,
+    lastId: `CASE WHEN ${absent} OR ${last} THEN d.lastId ELSE ${base('lastId')} END`,
   };
   const range = table => `${table}.asset=:asset AND ${table}.tf=:tf AND ${table}.ts>=:from AND ${table}.ts<:to`;
-  const combine = (columns, ranged) => `
-    SELECT ${columns.map(name => 'c.' + name)} FROM main.candles c
-    WHERE ${ranged ? range('c') + ' AND ' : ''}NOT EXISTS (
+  const unmerged = `NOT EXISTS (
       SELECT 1 FROM candle_buffer.deltas d WHERE d.asset=c.asset AND d.tf=c.tf AND d.ts=c.ts
-    ) UNION ALL SELECT ${columns.map(name => fields[name] + ' AS ' + name)}
+    )`;
+  const combine = (columns, ranged, includePacks) => `
+    SELECT ${columns.map(name => 'c.' + name)} FROM main.candles c
+    WHERE ${ranged ? range('c') + ' AND ' : ''}${unmerged}
+    UNION ALL SELECT ${columns.map(name => fields[name] + ' AS ' + name)}
     FROM candle_buffer.deltas d LEFT JOIN main.candles c USING(asset,tf,ts)
-    ${ranged ? 'WHERE ' + range('d') : ''}`;
+    ${ranged ? 'WHERE ' + range('d') : ''}
+    ${includePacks ? `UNION ALL SELECT ${columns.map(name => 'c.' + name)} FROM candle_pack_rows c
+      WHERE ${ranged ? range('c') + ' AND c.packLast>=:from AND c.packFirst<:to AND ' : ''}
+      ${packs.valid} AND ${packs.unshadowed} AND ${unmerged}` : ''}`;
   reader.function('segment_candle_compare', (a, b) => b === null ? 0 : compareDecimal(a, b));
   reader.exec(`PRAGMA query_only=OFF;
     ATTACH DATABASE ':memory:' AS candle_buffer;
@@ -74,22 +89,29 @@ function candleOverlay(reader) {
       firstTs INTEGER NOT NULL, firstId INTEGER NOT NULL, lastTs INTEGER NOT NULL, lastId INTEGER NOT NULL,
       PRIMARY KEY(asset,tf,ts)
     ) STRICT, WITHOUT ROWID;
-    CREATE TEMP VIEW candles AS ${combine(Object.keys(fields), false)};`);
+    CREATE TEMP VIEW candles AS ${combine(Object.keys(fields), false, true)};`);
   // Place the range on both ordered inputs so SQLite can merge them by
   // timestamp instead of sorting the union into a temporary B-tree.
   const publicFields = ['asset','tf','ts','open','high','low','close','samples'];
-  const list = reader.prepare(combine(publicFields, true) + ' ORDER BY ts LIMIT :limit OFFSET :offset');
+  const order = ' ORDER BY ts LIMIT :limit OFFSET :offset';
+  const list = reader.prepare(combine(publicFields, true, false) + order);
+  const hourly = reader.prepare(combine(publicFields, true, true) + order);
+  const historical = ['ts','firstTs','lastTs','open','close'];
+  const closest = includePacks => reader.prepare(`SELECT CASE WHEN lastTs<=:at THEN close ELSE open END AS close
+    FROM (${combine(historical, true, includePacks)}) WHERE firstTs<=:at ORDER BY ts DESC LIMIT 1`);
+  const nearest = closest(false), nearestHour = closest(true);
   const upsert = reader.prepare(`INSERT OR REPLACE INTO candle_buffer.deltas
     VALUES (:asset,:tf,:ts,:open,:high,:low,:close,:samples,:firstTs,:firstId,:lastTs,:lastId)`);
   const drop = reader.prepare('DELETE FROM candle_buffer.deltas WHERE asset=? AND tf=? AND ts=?');
   return {
     show: row => upsert.run(row),
     hide: row => drop.run(row.asset, row.tf, row.ts),
-    list,
+    list: args => (args.tf === '1h' ? hourly : list).all(args),
+    closeBefore: args => (args.tf === '1h' ? nearestHour : nearest).get(args),
   };
 }
 
-function stagedCandles({ transaction, inTransaction, writer, reader, deferred, onRollback }, saveBar) {
+function stagedCandles({ transaction, inTransaction, writer, reader, deferred, onRollback }, packs, saveBar) {
   // Keep active bars in the journal. Sealed bars only reach the B-tree once
   // unless a genuinely late sample changes them.
   writer.exec(`CREATE TABLE IF NOT EXISTS store_candle_batches (
@@ -111,7 +133,7 @@ function stagedCandles({ transaction, inTransaction, writer, reader, deferred, o
   const clearClosed = writer.prepare('DELETE FROM store_candle_batches WHERE tf=? AND lastBucket<=?');
   const clearResets = writer.prepare(`DELETE FROM store_candle_batches WHERE clearAsset IS NOT NULL
     AND id < coalesce((SELECT min(id) FROM store_candle_batches WHERE data IS NOT NULL),9223372036854775807)`);
-  const overlay = candleOverlay(reader);
+  const overlay = candleOverlay(reader, packs);
   const views = new Map(), deltas = new Map();
   let batches = 0, started = performance.now(), newest = 0, compacted;
 
@@ -166,21 +188,35 @@ function stagedCandles({ transaction, inTransaction, writer, reader, deferred, o
     }
     for (const rows of active.values()) appendBars(rows);
   }
-  function compact(all) {
-    const closed = [];
+  function compact(all, crowded = false) {
+    const closed = [], imports = new Map();
     const cutoffs = Object.fromEntries(Object.entries(FRAMES).map(([tf, width]) => [tf, newest - MINUTE - width]));
-    if (!all) for (const { tf, firstBucket, lastBucket } of ranges.all().sort((a, b) => b.lastBucket - a.lastBucket)) {
-      // Round 2 batches have mixed timeframes. Fold the bounded old journal once.
-      if (tf === null) { all = true; break; }
-      // An import can straddle the boundary. Keep that batch and any overlapping
-      // contributions until the entire batch is ready, so nothing replays twice.
-      if (lastBucket > cutoffs[tf] && firstBucket <= cutoffs[tf]) cutoffs[tf] = firstBucket - 1;
+    if (!all) {
+      const periods = ranges.all().sort((a, b) => b.lastBucket - a.lastBucket);
+      for (const { tf, firstBucket, lastBucket } of periods) {
+        // Round 2 batches have mixed timeframes. Fold the bounded old journal once.
+        if (tf === null) { all = true; break; }
+        // An import can straddle the boundary. Keep that batch and any overlapping
+        // contributions until the entire batch is ready, so nothing replays twice.
+        if (lastBucket > cutoffs[tf] && firstBucket <= cutoffs[tf]) cutoffs[tf] = firstBucket - 1;
+      }
+      if (!all && crowded) {
+        const active = periods.filter(period => period.lastBucket > cutoffs[period.tf]).length;
+        const resets = countBatches.get().n - periods.length;
+        all = active + resets >= MAX_JOURNAL_ROWS * 0.75;
+      }
     }
     for (const delta of views.values()) {
       if (!all && delta.ts > cutoffs[delta.tf]) continue;
-      saveBar(delta);
+      if (delta.tf === '1h' && delta.samples === 1 && delta.firstTs === delta.ts &&
+          delta.lastTs === delta.ts + FRAMES['1h'] - 1) {
+        let bars = imports.get(delta.asset);
+        if (!bars) imports.set(delta.asset, bars = []);
+        bars.push(delta);
+      } else saveBar(delta);
       closed.push(delta);
     }
+    for (const [asset, bars] of imports) packs.append(asset, bars);
     if (all) clearBatches.run();
     else {
       for (const [tf, cutoff] of Object.entries(cutoffs)) clearClosed.run(tf, cutoff);
@@ -200,8 +236,11 @@ function stagedCandles({ transaction, inTransaction, writer, reader, deferred, o
   }
   const queued = deferred.group('candle samples', () => {
     if (!deltas.size) return;
-    const pressure = views.size >= MAX_BARS * 0.75 || countBatches.get().n >= MAX_JOURNAL_ROWS;
-    if (pressure || batches >= 23 || performance.now() - started >= COMPACT_MS) compacted = compact(pressure);
+    const pressure = views.size >= MAX_BARS * 0.75;
+    const crowded = countBatches.get().n >= MAX_JOURNAL_ROWS;
+    if (pressure || crowded || batches >= 23 || performance.now() - started >= COMPACT_MS) {
+      compacted = compact(pressure, crowded);
+    }
     else appendActive();
     onRollback(() => { compacted = undefined; });
   }, () => {
@@ -237,13 +276,16 @@ function stagedCandles({ transaction, inTransaction, writer, reader, deferred, o
     },
     has: row => views.has(barKey(row)),
     list: overlay.list,
+    closeBefore: overlay.closeBefore,
     import(row) { project(row, true); },
     persistImports(rows) {
       if (rows.length) appendBars(rows);
     },
     materialize,
     relieve() {
-      if (views.size >= MAX_BARS * 0.75 || countBatches.get().n >= MAX_JOURNAL_ROWS) materialize();
+      if (inTransaction()) return;
+      if (views.size >= MAX_BARS * 0.75) materialize();
+      else if (countBatches.get().n >= MAX_JOURNAL_ROWS) finish(transaction(() => compact(false, true)));
     },
   };
 }
@@ -251,6 +293,7 @@ function stagedCandles({ transaction, inTransaction, writer, reader, deferred, o
 /** @param {import('./database.js').StoreDatabase} db */
 export function candleAccessors(db) {
   const { transaction, writer, reader, deferred } = db;
+  const packs = deferred && candlePacks(db);
   const current = writer.prepare('SELECT * FROM candles WHERE asset=? AND tf=? AND ts=?');
   const save = writer.prepare(`INSERT INTO candles(asset,tf,ts,open,high,low,close,samples,firstTs,firstId,lastTs,lastId)
     VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(asset,tf,ts) DO UPDATE SET open=excluded.open, high=excluded.high,
@@ -259,11 +302,12 @@ export function candleAccessors(db) {
   const removeAsset = writer.prepare('DELETE FROM candles WHERE asset=?');
   function saveBar(delta) {
     const { asset, tf, ts } = delta;
-    const bar = combined(current.get(asset, tf, ts), delta);
+    const old = current.get(asset, tf, ts) ?? (tf === '1h' ? packs?.get(asset, ts) : undefined);
+    const bar = combined(old, delta);
     save.run(asset, tf, ts, bar.open, bar.high, bar.low, bar.close, bar.samples,
       bar.firstTs, bar.firstId, bar.lastTs, bar.lastId);
   }
-  const staged = deferred && stagedCandles(db, saveBar);
+  const staged = deferred && stagedCandles(db, packs, saveBar);
   const candles = !staged && reader.prepare(`SELECT asset,tf,ts,open,high,low,close,samples FROM candles
     WHERE asset=? AND tf=? AND ts>=? AND ts<? ORDER BY ts LIMIT ? OFFSET ?`);
 
@@ -301,20 +345,26 @@ export function candleAccessors(db) {
 
   function importHourlyCandles(asset, bars) {
     staged?.relieve();
+    const nested = db.inTransaction();
     return transaction(() => {
-      const imported = [];
+      const imported = [], seen = new Set();
       for (const bar of bars) {
         if (!bar.source) continue;
         const ts = integer(bar.ts, 'ts');
         const delta = { asset, tf: '1h', ts, open: decimal(bar.open), high: decimal(bar.high),
           low: decimal(bar.low), close: decimal(bar.close), samples: 1,
           firstTs: ts, firstId: 0, lastTs: ts + FRAMES['1h'] - 1, lastId: 0 };
-        if (staged?.has(delta) || current.get(asset, '1h', ts)) continue;
-        if (staged) staged.import(delta);
-        else saveBar(delta);
+        if (seen.has(ts) || staged?.has(delta) || current.get(asset, '1h', ts) || packs?.has(asset, ts)) continue;
+        if (staged && imported.length >= MAX_BARS) throw new RangeError('Candle projection limit reached');
+        if (!staged) saveBar(delta);
+        seen.add(ts);
         imported.push(delta);
       }
-      staged?.persistImports(imported);
+      if (staged && !nested && imported.length >= 16) packs.append(asset, imported);
+      else if (staged) {
+        for (const row of imported) staged.import(row);
+        staged.persistImports(imported);
+      }
       return imported.length;
     });
   }
@@ -322,18 +372,20 @@ export function candleAccessors(db) {
   return {
     recordPrices,
     importHourlyCandles,
+    candleClose: staged?.closeBefore,
     flushCandleProjection() { staged?.materialize(); },
     relieveCandleProjection() { staged?.relieve(); },
     clearCandles(asset) {
       return transaction(() => {
         staged?.remove(asset);
-        return removeAsset.run(asset).changes;
+        const packed = packs?.remove(asset) ?? 0;
+        return packed + removeAsset.run(asset).changes;
       });
     },
     candles({ asset, tf = '1m', ...options }) {
       if (!Object.hasOwn(FRAMES, tf)) throw new RangeError('Unknown candle timeframe');
       const [from, to] = timeRange(options), [limit, offset] = page(options);
-      return staged ? staged.list.all({ asset, tf, from, to, limit, offset }) : candles.all(asset, tf, from, to, limit, offset);
+      return staged ? staged.list({ asset, tf, from, to, limit, offset }) : candles.all(asset, tf, from, to, limit, offset);
     },
   };
 }

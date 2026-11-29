@@ -1,6 +1,7 @@
 import { comparisonHistory } from './comparison-history.js';
 import { archiveWriter } from './observation-archive.js';
 import { DAY, MINUTE } from './candles.js';
+import { candlePacksFor } from './candle-packs.js';
 import { MARKET_POLICY } from './markets.js';
 import { limitsFor } from './profile.js';
 import { integer } from './values.js';
@@ -128,14 +129,17 @@ export function fitBudget(db, targetBytes, now, limit = PRESSURE_BATCH, tierByte
     }
   }
   if (bytes > tierTarget) {
+    const packs = candlePacksFor(db);
     const candidates = db.prepare(`SELECT id FROM assets a
       WHERE NOT EXISTS (SELECT 1 FROM watchlist WHERE asset=a.id)
       AND NOT EXISTS (SELECT 1 FROM portfolio WHERE asset=a.id)
       AND a.id NOT IN (${liveAssets})
-      AND EXISTS (SELECT 1 FROM candles WHERE asset=a.id)
+      AND (EXISTS (SELECT 1 FROM candles WHERE asset=a.id)
+        ${packs ? 'OR EXISTS (SELECT 1 FROM store_candle_packs WHERE asset=a.id)' : ''})
       ORDER BY a.views, a.rank DESC NULLS FIRST, a.id DESC`).all(now - MARKET_POLICY.maxPriceAge);
     const evict = db.prepare('DELETE FROM candles WHERE asset=?');
     for (const { id } of candidates) {
+      candles += packs?.remove(id) ?? 0;
       candles += evict.run(id).changes;
       bytes = liveBytes(db);
       if (bytes <= tierTarget) break;
@@ -149,13 +153,17 @@ export function pruneAccessors({ writer, transaction, profile: defaultProfile, c
   flushAssetRanks, flushCandleProjection, flushMarketProjection, flushPriceProjection }) {
   const hooks = new Set();
   const archive = archiveWriter(writer);
+  const packs = candlePacksFor(writer);
   // The (asset,tf,ts) primary key can expire each asset's time range directly. A second
   // time index would also store the full asset ID alongside every candle at every resolution.
   const expire = writer.prepare('DELETE FROM candles WHERE asset IN (SELECT id FROM assets) AND tf=? AND ts<?');
-  const cap = writer.prepare(`WITH kept(asset) AS (
+  const kept = `WITH kept(asset) AS (
     SELECT id FROM (SELECT id FROM assets ORDER BY views DESC, rank NULLS LAST, id LIMIT ?)
     UNION SELECT asset FROM watchlist UNION SELECT asset FROM portfolio UNION ${liveAssets}
-  ) DELETE FROM candles WHERE asset NOT IN (SELECT asset FROM kept)`);
+  )`;
+  const cap = writer.prepare(kept + ' DELETE FROM candles WHERE asset NOT IN (SELECT asset FROM kept)');
+  const evictedPacks = packs && writer.prepare(kept +
+    ' SELECT DISTINCT asset FROM store_candle_packs WHERE asset NOT IN (SELECT asset FROM kept)');
   const hasPosts = writer.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='posts'");
 
   let nextRawPass = null, nextLegacySlice = null, continuation, backlog = false;
@@ -329,9 +337,15 @@ export function pruneAccessors({ writer, transaction, profile: defaultProfile, c
         let candles = 0;
         for (const [tf, age, width] of lifetime) {
           const cutoff = Math.max(0, now - age);
-          candles += expire.run(tf, cutoff - cutoff % width).changes;
+          const before = cutoff - cutoff % width;
+          if (tf === '1h') candles += packs?.expire(before) ?? 0;
+          candles += expire.run(tf, before).changes;
         }
-        candles += cap.run(limits.keptAssets, now - MARKET_POLICY.maxPriceAge).changes;
+        const floor = now - MARKET_POLICY.maxPriceAge;
+        if (evictedPacks) {
+          for (const { asset } of evictedPacks.all(limits.keptAssets, floor)) candles += packs.remove(asset);
+        }
+        candles += cap.run(limits.keptAssets, floor).changes;
         const postsBefore = Math.max(0, now - 30 * DAY);
         const posts = hasPosts.get() ? writer.prepare(
           "DELETE FROM posts WHERE ts < ? AND channel <> 'soc/official'").run(postsBefore).changes : 0;

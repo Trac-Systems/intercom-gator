@@ -211,8 +211,9 @@ export class MarketBook {
     this.checkLog = new Map()
     this.historyBreaks = new Map()
     this.historyResets = new Map()
-    this.history = (this.evidence ? store.reader : db).prepare(`SELECT CASE WHEN lastTs<=? THEN close ELSE open END AS close FROM candles
+    const history = !store.candleClose && db.prepare(`SELECT CASE WHEN lastTs<=? THEN close ELSE open END AS close FROM candles
       WHERE asset=? AND tf=? AND firstTs<=? AND ts BETWEEN ? AND ? ORDER BY ts DESC LIMIT 1`)
+    this.history = store.candleClose ?? (({ asset, tf, at, from, to }) => history.get(at, asset, tf, at, from, to - 1))
     this.referenceRows = db.prepare('SELECT * FROM engine_references WHERE at>=? ORDER BY asset,provider')
     this.persistedPrices = (this.evidence ? store.reader : db).prepare(`SELECT p.*,${this.evidence ? 'segment_stale_since(p.asset,s.staleSince)' : 's.staleSince'} AS staleSince FROM prices p
       LEFT JOIN store_market_list s ON s.asset=p.asset`)
@@ -794,7 +795,7 @@ export class MarketBook {
       const cutoff = now - offset
       const width = frame === '1m' ? 60000 : 3600000
       const ts = Math.floor(cutoff / width) * width
-      return this.history.get(cutoff, asset, frame, cutoff, ts - tolerance, ts) ?? null
+      return this.history({ asset, tf: frame, at: cutoff, from: ts - tolerance, to: ts + 1 }) ?? null
     })
     const looked = new Map()
     for (const asset of next.keys()) {
