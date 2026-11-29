@@ -100,6 +100,10 @@ export function openDatabase({ file, profile, migrations = [], segmented = false
     // Profile-only commands do not load SQLite. On open, Node owns its warning stream.
     const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
     writer = new DatabaseSync(file);
+    // New daemons mostly write small, scattered source and projection rows.
+    // Smaller pages reduce their WAL and checkpoint cost. Keep the page size
+    // of existing stores so an upgrade never has to rewrite the database.
+    if (segmented && statSync(file).size === 0) writer.exec('PRAGMA page_size = 2048');
     writer.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA auto_vacuum = INCREMENTAL');
     const { journal_mode } = writer.prepare('PRAGMA journal_mode = WAL').get();
     if (journal_mode !== 'wal') throw new Error('SQLite WAL mode is required');

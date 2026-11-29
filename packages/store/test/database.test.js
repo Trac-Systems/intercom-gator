@@ -60,6 +60,20 @@ test('a WAL read transaction sees the same snapshot across a write commit', t =>
   assert.throws(() => reader.exec('DELETE FROM example'), /readonly/i);
 });
 
+test('new daemons use smaller pages and upgrades keep the existing page size', t => {
+  const pageSize = ({ writer }) => writer.prepare('PRAGMA page_size').get().page_size;
+  const fresh = fixture(t, { segmented: true });
+  assert.equal(pageSize(fresh), 2048);
+  const open = storeOpener(t);
+  const previous = open();
+  const size = pageSize(previous);
+  previous.setSetting('upgrade-fixture', 'preserved');
+  previous.close();
+  const upgraded = open({ segmented: true });
+  assert.equal(pageSize(upgraded), size);
+  assert.equal(upgraded.getSetting('upgrade-fixture'), 'preserved');
+});
+
 test('transactions return results and isolate nested rollbacks', t => {
   const { transaction, reader } = fixture(t, { migrations: [create] });
   assert.equal(transaction(db => {
