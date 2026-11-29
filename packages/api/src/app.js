@@ -201,5 +201,8 @@ export async function createGator(options = {}) {
       cleanups.push(() => { for (const name of ['SIGINT','SIGTERM']) process.off(name, stop); });
     }
     return app;
-  } catch (error) { await app.close(); throw error; }
+  } catch (error) {
+    await app.close().catch(e => { error.cleanup = e; });
+    throw error;
+  }
 }

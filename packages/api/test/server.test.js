@@ -4,12 +4,29 @@ import { createServer, request } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs';
-import { loadOrCreateSwarmKeyPair } from '@gator/net';
+import { loadOrCreateSwarmKeyPair, MemoryTransport } from '@gator/net';
 import { fixture } from './fixtures.js';
 import { httpClient } from '../src/client.js';
 import { CREDENTIALS, readToken, serverProof } from '../src/local.js';
 import { priceCaveat } from '../src/routes.js';
 import { createApi } from '../../dashboard/public/js/api.js';
+
+test('startup preserves the original error when closing the transport also fails', async t => {
+  const startup = new Error('Could not join the social lane');
+  const shutdown = new Error('Could not close the transport');
+  await assert.rejects(fixture(t).start('startup-error', {
+    transport(options) {
+      const transport = new MemoryTransport({ ...options, skipPow: true });
+      transport.join = async () => { throw startup; };
+      transport.close = async () => { throw shutdown; };
+      return transport;
+    },
+  }), error => {
+    assert.strictEqual(error, startup);
+    assert.deepEqual(error.cleanup.errors, [shutdown]);
+    return true;
+  });
+});
 
 test('a daemon owner can disable the GitHub patch source at startup', async t => {
   const saved = process.env.GATOR_PATCH_FEED;
