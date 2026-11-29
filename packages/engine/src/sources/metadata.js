@@ -145,11 +145,15 @@ export function registerNamesJob(engine) {
 
   function publish() {
     if (!claims.attached || !engine.active) return
+    const acknowledgements = []
     for (const r of outbox.all(clock())) {
       const { name, symbol, decimals, method, block } = r
       const sent = claims.send(r.asset, { name, symbol, decimals, method, ...(block != null && { block }) })
-      ack.run(sent ? null : clock() + 300_000, r.asset)
+      acknowledgements.push([sent ? null : clock() + 300_000, r.asset])
     }
+    if (acknowledgements.length) store.transaction(() => {
+      for (const row of acknowledgements) ack.run(...row)
+    })
   }
 
   function nextRoute(lane = ordinary) {
