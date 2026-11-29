@@ -143,7 +143,7 @@ export function registerHistorySeed(engine, { count = SEED_ASSETS[engine.profile
       running.delete(id)
     }
     let written = 0
-    store.transaction(() => {
+    await store.batchWrites(() => {
       for (const bar of bars) {
         if (!bar.source) continue
         written += insert.run(id, bar.ts, bar.open, bar.high, bar.low, bar.close, bar.ts, bar.ts + HOUR - 1).changes

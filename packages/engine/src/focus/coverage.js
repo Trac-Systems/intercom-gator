@@ -2,7 +2,7 @@ const HOUR = 3_600_000;
 
 /** Local evidence only. A reporter is a distinct signing identity seen by this node. */
 export function coverageReader(engine) {
-  const { reader } = engine.store;
+  const { reader, evidence } = engine.store;
   const related = `WITH related(id) AS (SELECT market FROM asset_markets WHERE asset=$asset
     UNION SELECT id FROM markets WHERE quote=$asset) `;
   const activity = reader.prepare(related + `SELECT count(DISTINCT o.reporter) AS day,
@@ -15,18 +15,56 @@ export function coverageReader(engine) {
     WHERE o.srcTs BETWEEN $day AND $now`);
   const latest = reader.prepare(related + `SELECT max((SELECT max(srcTs) FROM obs WHERE market=a.id AND srcTs<=$now)) AS at
     FROM related a`);
+  const relatedMarkets = evidence && reader.prepare(related +
+    'SELECT m.id,m.exchange FROM related a JOIN markets m ON m.id=a.id');
+  const legacyActivity = evidence && reader.prepare(related + `SELECT o.reporter,m.exchange,count(*) AS n,max(o.srcTs) AS at
+    FROM related a JOIN markets m ON m.id=a.id CROSS JOIN obs o ON o.market=m.id
+    WHERE o.srcTs BETWEEN $day AND $now GROUP BY o.reporter,m.exchange`);
+  const hasLegacySpan = evidence && reader.prepare('SELECT 1 FROM obs WHERE id=?');
   const markets = reader.prepare(related + `SELECT m.exchange AS venue,count(*) AS markets,
     sum(m.kind='dex') AS pools FROM related a JOIN markets m ON m.id=a.id GROUP BY m.exchange ORDER BY m.exchange`);
   const poolList = reader.prepare(related + `SELECT m.id AS market,m.exchange AS venue FROM related a
     JOIN markets m ON m.id=a.id WHERE m.kind='dex' ORDER BY m.id LIMIT 50`);
   const history = reader.prepare('SELECT min(ts) AS first,max(ts) AS last,count(*) AS bars FROM candles WHERE asset=?');
   const logo = reader.prepare('SELECT l.sha FROM engine_logos l JOIN engine_logo_images i USING(sha) WHERE l.ref=? AND l.url=?');
+  function combinedActivity(asset, own, now) {
+    const day = now - 24 * HOUR, hour = now - HOUR;
+    const dayReporters = new Set(), hourReporters = new Set(), venues = new Set();
+    let localSamples = 0, localAt = null, peerAt = null;
+    function record(reporter, exchange, n, at) {
+      dayReporters.add(reporter);
+      if (at >= hour) hourReporters.add(reporter);
+      if (exchange !== null) venues.add(exchange);
+      if (reporter === own) {
+        localSamples += n;
+        localAt = Math.max(localAt ?? 0, at);
+      } else {
+        peerAt = Math.max(peerAt ?? 0, at);
+      }
+    }
+    for (const { reporter, exchange, n, at } of legacyActivity.iterate({ asset, day, now })) {
+      record(reporter, exchange, n, at);
+    }
+    for (const { id, exchange } of relatedMarkets.iterate({ asset })) {
+      const spans = new Set();
+      function include(row) {
+        if (row.firstTs < day || row.firstTs > now || spans.has(row.span)) return;
+        spans.add(row.span);
+        if (row.span < 0 || !hasLegacySpan.get(row.span)) record(row.reporter, exchange, 1, row.firstTs);
+      }
+      for (const row of evidence.rawRows(id, day, now)) include(row);
+      for (const row of evidence.latestByMarket(id) ?? []) include(row);
+    }
+    return { day: dayReporters.size, hour: hourReporters.size, localSamples, localAt, peerAt, observedVenues: venues.size };
+  }
   return function coverage(asset) {
     const now = engine.clock(), own = engine.transport.publicKey;
     const token = engine.registry.assets.get(asset);
-    const { day, hour, localSamples, localAt, peerAt, observedVenues } =
-      activity.get({ asset, own, hour: now - HOUR, day: now - 24 * HOUR, now });
-    const lastAt = latest.get({ now, asset }).at, venues = markets.all({ asset });
+    const { day, hour, localSamples, localAt, peerAt, observedVenues } = evidence ?
+      combinedActivity(asset, own, now) : activity.get({ asset, own, hour: now - HOUR, day: now - 24 * HOUR, now });
+    let lastAt = latest.get({ now, asset }).at;
+    if (evidence && (localAt !== null || peerAt !== null)) lastAt = Math.max(lastAt ?? 0, localAt ?? 0, peerAt ?? 0);
+    const venues = markets.all({ asset });
     const { first, last, bars } = history.get(asset);
     const nameResolved = engine.names.display(asset)?.nameStatus === 'resolved';
     const ref = 'asset:' + asset, source = engine.logos.resolve(ref);

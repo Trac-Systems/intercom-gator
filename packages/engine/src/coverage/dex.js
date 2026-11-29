@@ -12,8 +12,11 @@ export class DexCoverage {
   constructor(engine) {
     this.engine = engine
     const db = engine.store.reader
-    this.reporters = db.prepare(`SELECT s.reporter FROM engine_standing s JOIN store_reporters_seen r USING(reporter)
-      LEFT JOIN reporters p ON p.key=s.reporter WHERE s.agreements>=? AND r.at>=?
+    const evidence = engine.store.evidence
+    this.reporters = db.prepare(`SELECT s.reporter FROM engine_standing s
+      ${evidence ? 'LEFT ' : ''}JOIN store_reporters_seen r USING(reporter)
+      LEFT JOIN reporters p ON p.key=s.reporter WHERE s.agreements>=? AND
+      ${evidence ? 'segment_reporter_seen(s.reporter,r.at)' : 'r.at'}>=?
       AND coalesce(p.weight,1)>0 AND coalesce(p.mutedUntil,0)<=? ORDER BY s.reporter`)
     this.known = db.prepare(`SELECT 1 FROM pools p JOIN engine_market_data d
       ON d.market='dex:'||p.chain||':'||p.pool WHERE p.chain=? LIMIT 1`)
@@ -22,7 +25,8 @@ export class DexCoverage {
         OR m.quote IN (SELECT asset FROM watchlist UNION SELECT asset FROM portfolio)) AS pinned
       FROM pools p JOIN markets m ON m.id='dex:'||p.chain||':'||p.pool JOIN engine_market_data d ON d.market=m.id
       LEFT JOIN assets a ON a.id=m.base LEFT JOIN engine_pool_parameters k USING(chain,pool)
-      WHERE p.chain=? ORDER BY (coalesce(a.rank,999999)<=50) DESC,coalesce(p.liquidity,0) DESC,m.id`)
+      WHERE p.chain=? ORDER BY (coalesce(${evidence ? 'segment_asset_rank(a.id,a.rank)' : 'a.rank'},999999)<=50) DESC,
+        coalesce(p.liquidity,0) DESC,m.id`)
     this.nextHint = db.prepare(`SELECT m.id,m.chain,m.exchange FROM engine_market_data d JOIN markets m ON m.id=d.market
       WHERE d.market>? AND d.market<'dex;' AND d.fromHint=1 ORDER BY d.market LIMIT 1`)
     this.historical = db.prepare('SELECT 1 FROM engine_history_pools WHERE chain=? AND pool=?')

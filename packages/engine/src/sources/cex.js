@@ -126,7 +126,7 @@ export async function fetchTickers({ venue, http, registry, clock, publish, disc
   // Per market: the venue's tokenized-stock marker and top-of-book value (volume-guard.js; local only).
   venue.volumeEvidence ??= new Map()
   const remember = registry.store.writer.prepare('INSERT OR IGNORE INTO engine_cex_symbols VALUES (?,?,?)')
-  registry.store.transaction(() => {
+  await registry.store.batchWrites(() => {
     for (const record of tickerRecords(venue, json)) {
       const { raw, pair, row, catalogDerivative } = record
       if (isDerivative(venue, raw, row, catalogDerivative)) {

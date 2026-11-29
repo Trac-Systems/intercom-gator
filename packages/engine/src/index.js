@@ -228,7 +228,7 @@ export class Engine extends EventEmitter {
           ready: () => !!venue.nextSymbol,
           run: () => loadNextSymbol(venue, http, clock),
         })
-      for (const job of derivativeJobs(venue, http, clock, this.saveDerivative, store.transaction)) this.scheduler.add(job)
+      for (const job of derivativeJobs(venue, http, clock, this.saveDerivative, store.batchWrites)) this.scheduler.add(job)
     }
     for (const chain of this.catalog.chains) {
       if (chain.family !== 'evm' || !chain.deployments.length) continue
@@ -507,11 +507,16 @@ export class Engine extends EventEmitter {
       muted: (k) => this.book.muted(k),
       classify: (rows) => this.registry.acceptObservations(rows),
       onUnknown: (key, rows, digest) => this.pendingDexQuotes.remember(key, rows, digest),
+      receiveTransaction: this.store.evidence && (fn => {
+        this.store.maintainObservations(this.clock())
+        this.store.evidence.prepareIngest()
+        this.store.transaction(() => fn(this.store.transaction))
+      }),
       canPublish: ([id]) => {
         const [kind, venue] = id.split(':', 2)
         return kind !== 'cex' || this.registry.venues.get(venue)?.publishMarketData
       },
-      ingest: (key, rows, own, localQuoteVolumes) => this.book.ingest(key, rows, own, localQuoteVolumes),
+      ingest: (key, rows, own, localQuoteVolumes, at) => this.book.ingest(key, rows, own, localQuoteVolumes, at),
       wireInfo: (id) => {
         const market = this.registry.markets.get(id)
         const rank = market && this.registry.marketRank(market)

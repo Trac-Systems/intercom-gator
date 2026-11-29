@@ -12,8 +12,9 @@ export function flagReader(engine, seeds) {
     if (!signed.has(symbol)) signed.set(symbol, new Set())
     signed.get(symbol).add(a.id)
   }
+  const rank = engine.store.evidence ? 'segment_asset_rank(a.id,a.rank)' : 'a.rank'
   const readTop = engine.store.writer.prepare(`SELECT a.id,n.symbol AS measured FROM assets a
-    LEFT JOIN engine_names n ON n.asset=a.id WHERE a.rank BETWEEN 1 AND 100 ORDER BY a.rank,a.id`)
+    LEFT JOIN engine_names n ON n.asset=a.id WHERE ${rank} BETWEEN 1 AND 100 ORDER BY ${rank},a.id`)
   let ranked = new Map(), refreshAt = -Infinity
   return (id, label) => {
     // The signed bundle vouches for its identities even when the contract now reports another ticker

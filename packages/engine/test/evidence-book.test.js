@@ -1,0 +1,126 @@
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+import { openStore } from '@gator/store'
+import { MarketBook } from '../src/aggregate/book.js'
+import { ObservationExchange, channelFor } from '../src/obs/index.js'
+import { Registry } from '../src/registry/index.js'
+import { migrations } from '../src/schema.js'
+
+const own = 'a'.repeat(64), peer = 'b'.repeat(64)
+const asset = 'bitcoin:native', second = 'other:native'
+const market = 'cex:spot:BTC-USD'
+const catalog = {
+  assets: [
+    { id: asset, symbol: 'BTC', name: 'Bitcoin', rank: 1 },
+    { id: second, symbol: 'OTHER', name: 'Other Bitcoin', rank: 2 },
+  ],
+  chains: [],
+  exchanges: [{ id: 'spot' }],
+}
+
+function setup(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'gator-evidence-book-'))
+  let store, book, registry
+  let now = 1_790_000_000_000
+  const clock = () => now
+  const open = () => {
+    store = openStore({ file: join(dir, 'gator.db'), migrations, segmented: true, clock })
+    registry = new Registry(store, catalog)
+    registry.cex('spot', 'BTC', 'USD')
+    book = new MarketBook({ store, registry, ownKey: own, clock })
+    return { store, registry, book }
+  }
+  const close = () => { book.stop(); store.close() }
+  t.after(() => { try { close() } finally { rmSync(dir, { force: true, recursive: true }) } })
+  return {
+    open, close, clock, advance: ms => { now += ms },
+    write(reporter, price, ts = now) {
+      book.ingest(reporter, [[market, price, '100', null, null, null, ts]], reporter === own)
+    },
+  }
+}
+
+test('segment-backed comparisons, prices and latest quotes survive retention and restart', t => {
+  const node = setup(t)
+  let { store, book } = node.open()
+  const start = node.clock()
+  node.write(peer, '10.01')
+  node.write(own, '10')
+  assert.equal(store.checkedPrices(market, peer, start, start).length, 1)
+  assert.equal(store.evidence.comparisons.latestSpot([market]).price, '10')
+  assert.equal(book.refresh().get(asset).price, 10)
+  assert.equal(store.getAsset(asset).visibility, 'live')
+  assert.equal(store.candles({ asset, tf: '1h' })[0].close, '10')
+  assert.equal(store.reader.prepare('SELECT count(*) AS n FROM obs').get().n, 0)
+  // A pending check persisted with standing must still appear as one candidate.
+  assert.equal(store.reader.prepare('SELECT agreements FROM engine_standing WHERE reporter=?').get(peer).agreements, 1)
+  assert.deepEqual(store.checkedPrices(market, peer, start, start), ['10.01'])
+  node.close()
+
+  ;({ store, book } = node.open())
+  assert.equal(book.refresh().get(asset).price, 10)
+  assert.deepEqual(store.checkedPrices(market, peer, start, start), ['10.01'])
+  assert.equal(store.evidence.comparisons.latestSpot([market]).srcTs, start)
+  node.advance(2 * 3_600_000 + 60_000)
+  store.prune({ now: node.clock() })
+  assert.equal(store.observationFileBytes(), 0)
+  node.close()
+
+  ;({ store, book } = node.open())
+  book.refresh()
+  assert.equal(book.latest.get(market).get(own).srcTs, start)
+  assert.deepEqual(store.checkedPrices(market, peer, start, start), ['10.01'])
+  assert.equal(store.evidence.comparisons.latestSpot([market]).price, '10')
+})
+
+test('a market rebind retires its latest segment quote without losing historical evidence', t => {
+  const node = setup(t)
+  let { store, registry, book } = node.open()
+  const start = node.clock()
+  node.write(own, '10')
+  assert.ok(book.latest.has(market))
+  registry.register({ ...registry.markets.get(market), base: second })
+  assert.equal(book.latest.has(market), false)
+  assert.equal(store.nearestObservation(market, own, start, 0).price, '10')
+  node.close()
+  ;({ store, book } = node.open())
+  book.refresh()
+  assert.equal(book.latest.has(market), false)
+  assert.equal(store.nearestObservation(market, own, start, 0).price, '10')
+  node.advance(1000)
+  node.write(own, '11')
+  assert.equal(book.latest.get(market).get(own).price, '11')
+})
+
+test('the live receive path commits several envelopes together in receive order', async t => {
+  const node = setup(t)
+  const { store, registry, book } = node.open()
+  const channel = channelFor(market), digest = '0123456789abcdef'
+  let transactions = 0
+  const exchange = new ObservationExchange({
+    transport: { publicKey: own, off() {} },
+    clock: node.clock, digest,
+    classify: rows => registry.acceptObservations(rows),
+    ingest: (...args) => book.ingest(...args),
+    receiveTransaction(fn) {
+      transactions++
+      store.evidence.prepareIngest()
+      store.transaction(() => fn(store.transaction))
+    },
+  })
+  const receive = price => exchange.receive(channel, {
+    channel, from: peer, message: { t: 'obs', v: 1, b: digest, at: node.clock(),
+      o: [[market, price, '100', '1000', null, null, node.clock()]] },
+  })
+  const start = node.clock()
+  receive('10')
+  node.advance(50)
+  receive('11')
+  assert.equal(store.nearestObservation(market, peer, start, 0), undefined)
+  await exchange.stop()
+  assert.equal(transactions, 1)
+  assert.deepEqual(store.observations({ market }).map(row => row.price), ['10', '11'])
+})

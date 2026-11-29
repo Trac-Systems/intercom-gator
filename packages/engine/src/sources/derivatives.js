@@ -77,11 +77,11 @@ export function derivativeJobs(venue, http, clock, save, transaction = fn => fn(
         for (const row of collect(data, fields, url.includes('{symbol}') ? symbol : null)) {
           rows.push(row)
           if (rows.length === 400) {
-            flush()
+            await flush()
             rows = []
           }
         }
-        if (rows.length) flush()
+        if (rows.length) await flush()
         cursor++
       },
     }

@@ -16,6 +16,8 @@ const marketPattern =
   /^(?:cex:[a-z0-9][a-z0-9_-]{0,39}:[A-Z0-9][A-Z0-9._]{0,31}-[A-Z0-9][A-Z0-9._]{0,31}|dex:[a-z0-9][a-z0-9_-]{0,31}:(?:0x[0-9a-f]{40}|0x[0-9a-f]{64}|[1-9A-HJ-NP-Za-km-z]{32,44})|dex:bittensor:sn[1-9][0-9]{0,4})$/
 const DAY = 86400_000
 const FUTURE = 30_000
+const INBOUND_BATCH_MS = 125
+const INBOUND_BATCH_ROWS = 1600
 export const shard = (id) => createHash('sha256').update(id).digest()[0] % 16
 export const channelFor = (id) => 'gator/px/' + shard(id)
 const bytes = (value) => Buffer.byteLength(JSON.stringify(value))
@@ -209,12 +211,16 @@ export class ObservationExchange {
     rowLimit,
     wireInfo,
     wireRate,
+    receiveTransaction,
   }) {
     if (!/^[a-f0-9]{16}$/.test(digest)) throw new TypeError('Expected 16-hex bundle digest prefix')
     Object.assign(this, { transport, digest, clock, ingest, muted, classify, canPublish, onUnknown })
     this.quota = new PeerQuota(clock, rowLimit)
     this.wire = new WireBudget({ clock, info: wireInfo, rate: wireRate })
     this.joined = []
+    this.receiveTransaction = receiveTransaction
+    this.inbound = []
+    this.inboundRows = 0
     this.listener = (channel, env) => this.receive(channel, env)
   }
   async start() {
@@ -247,6 +253,7 @@ export class ObservationExchange {
     this.started = false
     clearInterval(this.flusher)
     this.transport.off('message', this.listener)
+    this.flushReceived()
     await settleWithin(this.joined.splice(0).map((c) => this.transport.leave(c)))
   }
   /** Ingest own rows locally; the due ones go on the wire within the budget. Returns the rows broadcast. */
@@ -323,10 +330,37 @@ export class ObservationExchange {
     )
       return
     if (!msg.o.every((row) => validRow(row, now) && channelFor(row[0]) === channel)) return
+    if (!this.receiveTransaction) return this.ingestReceived(env.from, msg, now)
+    this.inbound.push({ reporter: env.from, msg, at: now })
+    this.inboundRows += msg.o.length
+    if (this.inboundRows >= INBOUND_BATCH_ROWS) this.flushReceived()
+    else if (!this.inboundTimer) {
+      this.inboundTimer = setTimeout(() => this.flushReceived(), INBOUND_BATCH_MS)
+      this.inboundTimer.unref()
+    }
+  }
+  flushReceived() {
+    clearTimeout(this.inboundTimer)
+    this.inboundTimer = undefined
+    if (!this.inbound.length) return
+    const inbound = this.inbound
+    this.inbound = []
+    this.inboundRows = 0
+    try {
+      this.receiveTransaction(run => {
+        for (const { reporter, msg, at } of inbound) {
+          if (msg.b !== this.digest || this.muted(reporter)) continue
+          try { run(() => this.ingestReceived(reporter, msg, at)) }
+          catch (error) { process.emitWarning(error, { code: 'GATOR_RECEIVE_OBSERVATIONS' }) }
+        }
+      })
+    } catch (error) { process.emitWarning(error, { code: 'GATOR_RECEIVE_OBSERVATIONS' }) }
+  }
+  ingestReceived(reporter, msg, at) {
     const known = this.classify(msg.o)
     const accepted = [], unknown = []
     for (const [i, row] of msg.o.entries()) (known[i] ? accepted : unknown).push(row)
-    if (unknown.length) this.onUnknown?.(env.from, unknown, msg.b)
-    if (accepted.length) this.ingest(env.from, accepted, false)
+    if (unknown.length) this.onUnknown?.(reporter, unknown, msg.b)
+    if (accepted.length) this.ingest(reporter, accepted, false, undefined, at)
   }
 }

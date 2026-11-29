@@ -133,7 +133,8 @@ export class Logos {
     this.dropOrphan = store.writer.prepare(
       'DELETE FROM engine_logo_images WHERE sha=? AND NOT EXISTS (SELECT 1 FROM engine_logos WHERE sha=?)')
     this.readImage = store.reader.prepare('SELECT ext,bytes FROM engine_logo_images WHERE sha=?')
-    this.ranked = store.reader.prepare('SELECT id FROM assets WHERE rank IS NOT NULL ORDER BY rank,id LIMIT ?')
+    const rank = store.evidence ? 'segment_asset_rank(id,rank)' : 'rank'
+    this.ranked = store.reader.prepare(`SELECT id FROM assets WHERE ${rank} IS NOT NULL ORDER BY ${rank},id LIMIT ?`)
     this.unregisterEvict = store.onEvict?.((db, { now }) => this.evict(db, now))
   }
 

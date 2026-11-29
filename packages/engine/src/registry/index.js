@@ -134,6 +134,8 @@ export class Registry {
     this.writeMarket = this.db.prepare(`INSERT INTO engine_market_data(market,symbol,inverse) VALUES (?,?,?)
       ON CONFLICT(market) DO UPDATE SET symbol=coalesce(excluded.symbol,symbol), inverse=excluded.inverse
       WHERE (symbol,inverse) IS NOT (coalesce(excluded.symbol,symbol),excluded.inverse)`)
+    this.verifyPool = this.db.prepare(`UPDATE pools SET token0=?1,token1=?2,dex=?3,kind=?4,block=?5,tx=?6
+      WHERE chain=?7 AND pool=?8 AND (token0,token1,dex,kind,block,tx) IS NOT (?1,?2,?3,?4,?5,?6)`)
     this.discoveryCategories = new Map(categorySources.flatMap(s =>
       (s.assetCategories ?? []).filter(a => this.chains.has(a.id.split(':', 1)[0]))
         .map(a => [a.id, categoryLabels[a.category]])))
@@ -237,8 +239,10 @@ export class Registry {
       Number.isInteger(info.decimals) && info.decimals >= 0 && info.decimals <= 77 ? info.decimals : null
     const token = { symbol: label, name, ...prev, id, chain, address, decimals: decimals ?? prev?.decimals ?? null }
     if (this.discoveryCategories.has(id)) token.category = this.discoveryCategories.get(id)
-    this.saveAsset(token)
+    if (this.store.inTransaction?.()) this.saveAsset(token)
+    else this.store.transaction(() => this.saveAsset(token))
     this.indexAsset(token)
+    this.store.onRollback?.(() => prev ? this.assets.set(id, prev) : this.assets.delete(id))
     return token
   }
   canBindContract(venue, label, fallback) {
@@ -291,13 +295,19 @@ export class Registry {
     const old = this.markets.get(market.id)
     if (old?.base === market.base && old.quote === market.quote && (!market.symbol || old.symbol === market.symbol))
       return old
-    if (old && (old.base !== market.base || old.quote !== market.quote)) {
-      this.db.prepare('DELETE FROM asset_markets WHERE asset=? AND market=?').run(old.base, market.id)
-      this.db.prepare('DELETE FROM engine_latest WHERE market=?').run(market.id)
-      for (const cleared of this.latestCleared) cleared(market.id)
+    const save = () => {
+      const rebinding = old && (old.base !== market.base || old.quote !== market.quote)
+      if (rebinding) {
+        this.db.prepare('DELETE FROM asset_markets WHERE asset=? AND market=?').run(old.base, market.id)
+        this.db.prepare('DELETE FROM engine_latest WHERE market=?').run(market.id)
+      }
+      this.saveMarket(market)
+      if (rebinding) for (const cleared of this.latestCleared) cleared(market.id)
     }
-    this.saveMarket(market)
+    if (this.store.inTransaction?.()) save()
+    else this.store.transaction(save)
     this.markets.set(market.id, market)
+    this.store.onRollback?.(() => old ? this.markets.set(market.id, old) : this.markets.delete(market.id))
     return market
   }
   saveMarket(market) {
@@ -488,11 +498,18 @@ export class Registry {
       this.store.transaction(() => {
         for (const market of pending.values()) this.saveMarket(market)
       })
-      for (const [id, market] of pending) this.markets.set(id, market)
+      for (const [id, market] of pending) {
+        this.markets.set(id, market)
+        this.store.onRollback?.(() => this.markets.delete(id))
+      }
     }
     return admitted
   }
   pool(discovery, info = {}, fromHint = false) {
+    if (this.store.inTransaction?.()) return this.registerPool(discovery, info, fromHint)
+    return this.store.transaction(() => this.registerPool(discovery, info, fromHint))
+  }
+  registerPool(discovery, info, fromHint) {
     const { chain, pool, token0, token1, dex } = discovery
     const definition = this.chains.get(chain)
     if (!definition || token0 === token1) return null
@@ -531,10 +548,7 @@ export class Registry {
     if (existing && (existing.base !== base || existing.quote !== quote)) return null
     this.store.upsertPool(discovery)
     // A discovery hint may precede local verification. Persist the verified identity in the shared row.
-    if (!existing)
-      this.store.writer
-        .prepare('UPDATE pools SET token0=?,token1=?,dex=?,kind=?,block=?,tx=? WHERE chain=? AND pool=?')
-        .run(token0, token1, dex, discovery.kind, discovery.block ?? null, discovery.tx ?? null, chain, pool)
+    if (!existing) this.verifyPool.run(token0, token1, dex, discovery.kind, discovery.block ?? null, discovery.tx ?? null, chain, pool)
     const market = this.register({ id, base, quote, chain, exchange: dex, kind: 'dex', inverse })
     // Preserve public-only enrichment across restart until an independent scan sees this pool.
     const origin = Number(fromHint && (!existing || existing.fromHint === 1))
@@ -558,13 +572,12 @@ export class Registry {
     )
     const reserved = new Set(this.fixedRanks.values())
     let rank = 0
-    const update = this.store.writer.prepare('UPDATE assets SET rank=? WHERE id=?')
     this.store.transaction(() => {
       const supported = new Set(ranked.map(p => p.asset))
       for (const id of snapshots.keys()) {
         const asset = this.assets.get(id)
         if (asset?.rank != null && !this.fixedRanks.has(id) && !supported.has(id)) {
-          update.run(null, asset.id)
+          this.store.setAssetRank(asset.id, null)
           asset.rank = null
         }
       }
@@ -576,7 +589,7 @@ export class Registry {
         } while (reserved.has(rank))
         if (a.rank !== rank) {
           a.rank = rank
-          update.run(rank, a.id)
+          this.store.setAssetRank(a.id, rank)
         }
       }
     })

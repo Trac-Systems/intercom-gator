@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { address, decodeEvent, field, multiRead, poolStateCalls, poolStateValue, STATE_KINDS,
   swapValue, v4PoolId, v4StateCall, word, ZERO } from './evm-abi.js'
 import { resolveCurveCreations, identifyCurvePools } from './curve.js'
@@ -24,6 +25,17 @@ const DEEP_POOLS = 16
 // Hot seed pages of all chains together may spend this share of the profile's minute budget.
 export const SEED_SHARE = 0.25
 const seedSpend = new WeakMap()
+const memoKey = probe => 'h:' + createHash('sha256').update(probe).digest('base64url')
+const seedWrites = new WeakMap()
+function queuedSeedAttempts(store, save) {
+  if (!store.deferred) return
+  let pending = seedWrites.get(store.writer)
+  if (!pending) {
+    pending = store.deferred.group('seed attempts', ({ chain, key, retryAt }) => save.run(chain, key, retryAt))
+    seedWrites.set(store.writer, pending)
+  }
+  return pending
+}
 function recentSeedSpend(rpc, now) {
   const log = seedSpend.get(rpc) ?? []
   while (log.length && log[0] <= now - 60_000) log.shift()
@@ -234,7 +246,11 @@ export class EvmSource {
     this.seedWake = savedSeed?.wake ?? 0
     this.planVersion = savedSeed?.layout ?? 'solo'
     this.seedMemo = db.prepare('SELECT retryAt FROM engine_seed_attempts WHERE chain=? AND probe=?')
-    this.cacheSeed = db.prepare('INSERT OR REPLACE INTO engine_seed_attempts VALUES (?,?,?)')
+    this.legacySeedMemo = !!db.prepare(`SELECT 1 FROM engine_seed_attempts
+      WHERE chain=? AND probe>='0x' AND probe<'0y' LIMIT 1`).get(chain.id)
+    this.cacheSeed = db.prepare(`INSERT INTO engine_seed_attempts VALUES (?,?,?) ON CONFLICT(chain,probe)
+      DO UPDATE SET retryAt=excluded.retryAt WHERE excluded.retryAt IS NOT retryAt`)
+    this.seedAttempts = queuedSeedAttempts(store, this.cacheSeed)
     this.expireSeed = db.prepare('DELETE FROM engine_seed_attempts WHERE chain=? AND retryAt<=?')
     this.assetPrice = db.prepare('SELECT priceReal,trust FROM prices WHERE asset=? AND at>=? AND priceReal>0')
     this.saveDepth = db.prepare('UPDATE pools SET liquidity=?1 WHERE chain=?2 AND pool=?3 AND liquidity IS NOT ?1')
@@ -344,7 +360,7 @@ export class EvmSource {
   gap(lane, from, to) {
     const key = 'engine-gap/' + this.chain.id + '/' + lane
     const count = (this.store.getSetting(key)?.count ?? 0) + 1
-    this.store.setSetting(key, { from, to, count, at: this.clock() })
+    this.store.setSetting(key, { from, to, count, at: this.clock() }, { background: true })
   }
   async scan(last, filter, creation, accept, advance, rpc = this.rpc) {
     const chain = this.chain.id, lane = creation ? 'creation' : rpc === this.rpc ? 'trades' : 'public-trades'
@@ -388,7 +404,7 @@ export class EvmSource {
       throw e
     }
     if (!Array.isArray(logs)) throw new Error('Invalid log result')
-    this.store.transaction(() => {
+    await this.store.batchWrites(() => {
       if (next < from) this.gap(lane, next, from - 1)
       const capacity = creation ? 1024 : 3072
       const insert = creation ? this.creation : this.enqueue
@@ -506,7 +522,7 @@ export class EvmSource {
       const prev = newest.get(s.pool)
       if (!prev || block > prev.block || (block === prev.block && idx > prev.idx)) newest.set(s.pool, { block, idx, log })
     }
-    this.store.transaction(() => {
+    await this.store.batchWrites(() => {
       for (const [pool, { block, idx, log }] of newest) {
         this.enqueue.run(chain, block, idx, JSON.stringify(log))
         job.pools.delete(pool)
@@ -817,7 +833,7 @@ export class EvmSource {
     const decimals = await this.readDecimals(pools, block, read)
     const discoveries = [],
       rows = new Map()
-    this.store.transaction(() => {
+    await this.store.batchWrites(() => {
       for (const { swap, event, log } of valid) {
         if (swap.type === 'swap' && event.emitter === 'manager' && !pools.has(swap.pool)) {
           this.unknown.run(chain, swap.pool, swap.emitter, block, this.clock(), JSON.stringify(log))
@@ -855,7 +871,7 @@ export class EvmSource {
     for (const p of discoveries) this.discover(p)
     this.publish([...rows.values()])
     // Ingest before acknowledging the decode queue. A crash can replay work; both obs and volume deduplicate.
-    this.store.transaction(() => {
+    await this.store.batchWrites(() => {
       for (const r of batch) this.done.run(chain, block, r.idx)
     })
     this.work.clear()
@@ -900,7 +916,7 @@ export class EvmSource {
         uint(log.logIndex) != null &&
         /^0x[0-9a-f]{64}$/i.test(log.transactionHash)
     )
-    this.store.transaction(() => {
+    await this.store.batchWrites(() => {
       if (initialization || this.poolInfo.get(chain, item.pool)) {
         for (const log of [initialization, JSON.parse(item.log)].filter(Boolean)) {
           this.enqueue.run(chain, uint(log.blockNumber), uint(log.logIndex), JSON.stringify(log))
@@ -1005,7 +1021,12 @@ export class EvmSource {
     while (pos < total && batch.length < limit && visited++ < limit * 16) {
       const pair = pairs[Math.floor(pos / methods.length)], method = methods[pos++ % methods.length]
       const p = probe(pair, method)
-      if (p && !(this.seedMemo.get(this.chain.id, p.key)?.retryAt > now)) batch.push(p)
+      if (!p) continue
+      p.cacheKey = memoKey(p.key)
+      const cached = this.seedAttempts?.get(this.chain.id + ':' + p.cacheKey) ??
+        this.seedMemo.get(this.chain.id, p.cacheKey) ??
+        (this.legacySeedMemo ? this.seedMemo.get(this.chain.id, p.key) : undefined)
+      if (!(cached?.retryAt > now)) batch.push(p)
     }
     this.seedHot = pos < this.plan.hot
     return { batch, next: pos % total, end: pos === total, layout: this.planVersion }
@@ -1061,7 +1082,7 @@ export class EvmSource {
         return out
       }
       const { found, states } = await this.probeBatch(batch, read)
-      this.store.transaction(() => {
+      await this.store.batchWrites(() => {
         for (const [i, candidate] of found.entries()) {
           const state = states[i]
           if (!state || (!state.empty && state.liquidity == null)) retry.set(candidate.key, 15 * 60_000)
@@ -1080,13 +1101,22 @@ export class EvmSource {
       }
     }
     this.store.transaction(() => {
-      for (const p of batch) this.cacheSeed.run(chain, p.key, now + (retry.get(p.key) ?? 6 * 3600_000))
+      for (const p of batch) {
+        const retryAt = now + (retry.get(p.key) ?? 6 * 3600_000)
+        if (this.seedAttempts) this.seedAttempts.set(chain + ':' + p.cacheKey, { chain, key: p.cacheKey, retryAt })
+        else this.cacheSeed.run(chain, p.cacheKey, retryAt)
+      }
       let wake = 0
       if (work.end) {
-        if (!this.expireSeed.run(chain, now).changes) wake = this.store.writer.prepare('SELECT min(retryAt) AS at FROM engine_seed_attempts WHERE chain=?').get(chain).at ?? 0
+        if (!this.expireSeed.run(chain, now).changes) {
+          wake = this.store.writer.prepare('SELECT min(retryAt) AS at FROM engine_seed_attempts WHERE chain=?').get(chain).at ?? 0
+          for (const row of this.seedAttempts?.values() ?? []) {
+            if (row.chain === chain && row.retryAt > now) wake = Math.min(wake || row.retryAt, row.retryAt)
+          }
+        }
         this.plan = null // refresh ranked membership at the next pass
       }
-      this.store.setSetting(this.seedCursor, { next: work.next, wake, ...(work.layout !== 'solo' && { layout: work.layout }) })
+      this.store.setSetting(this.seedCursor, { next: work.next, wake, ...(work.layout !== 'solo' && { layout: work.layout }) }, { background: true })
       this.seedWake = this.planVersion === work.layout ? wake : 0
     })
     this.seedWork = null

@@ -262,6 +262,7 @@ export function pruneAccessors({ writer, transaction, profile: defaultProfile, c
     flushObservations() { deferred?.flush(); },
     observationFileBytes() { return evidence?.bytes ?? 0; },
     fitStorageBudget(targetBytes, now) {
+      deferred?.flush({ seal: false });
       flushCandleProjection();
       const obs = expireSegments(now, targetBytes);
       const result = transaction(() => fitBudget(writer, Math.max(0, targetBytes - (evidence?.bytes ?? 0)), now,
@@ -298,6 +299,7 @@ export function pruneAccessors({ writer, transaction, profile: defaultProfile, c
     },
     prune({ now = Date.now(), profile = defaultProfile } = {}) {
       integer(now, 'now');
+      deferred?.flush({ seal: false });
       flushCandleProjection();
       const limits = limitsFor(profile);
       const targetBytes = ceiling = limits.storeBudgetMB * 1024 ** 2;

@@ -6,6 +6,7 @@ import { coverageTarget } from '../scheduler/index.js'
 import { zeroTickerBook, marketHalts } from '../sources/cex.js'
 import { marketUsdVolume, quoteRate } from './collisions.js'
 import { volumeSuspects } from './volume-guard.js'
+import { evidenceComparisons } from './evidence-comparisons.js'
 
 /** Largest spread between an asset's references that still makes one anchor (stablecoins: their 1% de-peg rule x2). */
 export const REFERENCE_AGREEMENT = Object.freeze({ stable: 0.02, other: 0.1 })
@@ -139,6 +140,10 @@ export class MarketBook {
     this.unprovenIngest = new UnprovenIngest()
     store.trackMarketActivity(clock, store.onPrune)
     retainComparisons(store)
+    if (store.evidence) {
+      this.evidence = store.evidence
+      this.evidence.comparisons ??= evidenceComparisons(store)
+    }
     const db = store.writer
     const hasFollows = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='follows'").get()
     const follows = hasFollows && db.prepare('SELECT 1 FROM follows WHERE key=?')
@@ -160,11 +165,19 @@ export class MarketBook {
     this.latestChecked = -Infinity
     this.latestReloads = 0
     this.latestAll = db.prepare(`SELECT l.market,l.reporter,l.srcTs,l.obsId,o.price,o.bid,o.ask,o.baseVol24h,o.quoteVol24hUsd
+      ${this.evidence ? ',o.ordinal,coalesce(o.seq,o.id) AS seq' : ''}
       FROM engine_latest l JOIN obs o ON o.id=l.obsId ORDER BY l.obsId`)
     this.latestSums = db.prepare(`SELECT count(*) AS n,coalesce(sum(srcTs % ${SUM_MOD}),0) AS ts,
       coalesce(sum(obsId % ${SUM_MOD}),0) AS ids FROM engine_latest`)
     store.onPrune((_db, { now }) => this.forgetLatest(now - DAY))
-    registry.latestCleared?.add((market) => this.latest?.delete(market))
+    registry.latestCleared?.add(market => {
+      this.evidence?.clearLatest(market)
+      const rows = this.latest?.get(market)
+      if (rows) {
+        this.latest.delete(market)
+        if (this.evidence) store.onRollback(() => this.latest.set(market, rows))
+      }
+    })
     this.peers = db.prepare(`SELECT o.id,o.price,o.reporter,o.market,l.srcTs,o.ordinal,coalesce(o.seq,o.id) AS seq FROM engine_latest l JOIN obs o ON o.id=l.obsId
       WHERE l.market=? AND l.srcTs BETWEEN ? AND ? AND l.reporter<>?`)
     this.check = db.prepare(`INSERT INTO engine_checks VALUES (:id,mark_receipt(NULL,:ordinal))
@@ -196,13 +209,12 @@ export class MarketBook {
     // A single disagreement costs one step of standing; a mute resets it.
     this.loseStanding = db.prepare('UPDATE engine_standing SET agreements=max(agreements-1,0),checkedAt=? WHERE reporter=?')
     this.checkLog = new Map()
-    this.dropHistory = db.prepare('DELETE FROM candles WHERE asset=?')
     this.historyBreaks = new Map()
     this.historyResets = new Map()
-    this.history = db.prepare(`SELECT CASE WHEN lastTs<=? THEN close ELSE open END AS close FROM candles
+    this.history = (this.evidence ? store.reader : db).prepare(`SELECT CASE WHEN lastTs<=? THEN close ELSE open END AS close FROM candles
       WHERE asset=? AND tf=? AND firstTs<=? AND ts BETWEEN ? AND ? ORDER BY ts DESC LIMIT 1`)
     this.referenceRows = db.prepare('SELECT * FROM engine_references WHERE at>=? ORDER BY asset,provider')
-    this.persistedPrices = db.prepare(`SELECT p.*,s.staleSince FROM prices p
+    this.persistedPrices = db.prepare(`SELECT p.*,${this.evidence ? 'segment_stale_since(p.asset,s.staleSince)' : 's.staleSince'} AS staleSince FROM prices p
       LEFT JOIN store_market_list s ON s.asset=p.asset`)
     this.dropNewerPrice = db.prepare('DELETE FROM prices WHERE asset=? AND at>?')
     this.dropPrice = db.prepare('DELETE FROM prices WHERE asset=?')
@@ -309,23 +321,30 @@ export class MarketBook {
     const difference = deviation(row.price, local.price)
     const fresh = Math.abs(now - local.srcTs) <= 30_000
     if (difference > 0.03 + 1e-12) this.requestCheck(market, row, local)
-    const unchecked = this.check.run({ id: row.id, ordinal: row.ordinal }).changes
+    const comparison = this.evidence?.comparisons
+    const unchecked = row.id < 0 && comparison ? comparison.check(row) :
+      this.check.run({ id: row.id, ordinal: row.ordinal }).changes
     const spot = { localId: local.id, reporter: row.reporter, ordinal: local.ordinal }
-    const newSpot = this.spot.run({ ...spot, srcTs: local.srcTs, price: local.price }).changes
-    if (newSpot) this.lastSpot.run(market, local.id, row.reporter, local.srcTs, local.seq)
+    const segmentedSpot = local.id < 0 && comparison
+    const newSpot = segmentedSpot ? comparison.spot(market, row.reporter, local) :
+      this.spot.run({ ...spot, srcTs: local.srcTs, price: local.price }).changes
+    if (newSpot && !segmentedSpot) this.lastSpot.run(market, local.id, row.reporter, local.srcTs, local.seq)
     if (difference > 0.03 + 1e-12) {
-      if (!unchecked || !this.firstStrike.run(spot).changes) return
+      if (!unchecked || !(segmentedSpot ? comparison.strike(local.id, row.reporter) : this.firstStrike.run(spot).changes)) return
       const mute = this.noteCheck(row.reporter, true, now)
       this.recordStrike.run({ key: row.reporter, mute: mute ? now + DAY : 0, now })
       if (mute) this.resetStanding.run(now, row.reporter)
       else this.loseStanding.run(now, row.reporter)
+      comparison?.persistGuards(row, local)
       this.covered.clear()
     } else if (newSpot) {
       this.noteCheck(row.reporter, false, now)
-      this.forgive.run(row.reporter)
+      const forgiven = this.forgive.run(row.reporter).changes
       // Only an observation already on file before our independent read can earn credit.
-      if (fresh && row.seq < local.seq && difference <= 0.01 + 1e-12 &&
-          this.agree.run(row.reporter, now, row.seq, PROVEN).changes) this.standingChanged(row.reporter)
+      const agreed = fresh && row.seq < local.seq && difference <= 0.01 + 1e-12 &&
+        this.agree.run(row.reporter, now, row.seq, PROVEN).changes
+      if (agreed) this.standingChanged(row.reporter)
+      if (forgiven || agreed) comparison?.persistGuards(row, local)
     }
   }
   /** False for a peer price over MAGNITUDE times from the recent price, unless a second reporter confirms the level. */
@@ -377,7 +396,7 @@ export class MarketBook {
     }
     return bad && log.strikes >= MUTE_STRIKES && log.strikes >= MUTE_SHARE * log.at.length
   }
-  ingest(reporter, wireRows, own, localQuoteVolumes) {
+  ingest(reporter, wireRows, own, localQuoteVolumes, receivedAt) {
     const now = this.clock()
     if (this.muted(reporter)) return
     if (reporter !== this.ownKey && !this.isProven(reporter)) {
@@ -392,7 +411,11 @@ export class MarketBook {
     })
     if (!own) wireRows = wireRows.filter(([market, price, , , , , srcTs]) => this.plausible(reporter, market, price, srcTs, now))
     if (!wireRows.length) return
-    this.store.maintainObservations(now)
+    if (!this.evidence || !this.store.inTransaction()) {
+      this.store.maintainObservations(now)
+      this.evidence?.prepareIngest()
+    }
+    if (this.evidence && !this.latest) this.checkLatest(now)
     const rows = wireRows.map(row => {
       const [market, price, baseVol, quoteVol, bid, ask, srcTs] = row
       const quote = this.registry.markets.get(market).quote
@@ -408,7 +431,7 @@ export class MarketBook {
         market,
         price,
         srcTs,
-        at: now,
+        at: receivedAt ?? now,
         reporter,
         baseVol24h: decimal(baseVol),
         quoteVol24hUsd: decimal(quoteVol) ?? (turnover != null && fx?.why.fresh &&
@@ -424,7 +447,21 @@ export class MarketBook {
       const activity = new Map()
       const accepted = this.store.insertObservations(rows, row => {
         const { market, srcTs } = row
-        if ((row.ordinal && this.advanceLatest.run(srcTs, market, reporter, row.id, srcTs).changes) ||
+        if (this.evidence) {
+          const old = this.latest.get(market)?.get(reporter)
+          if (srcTs > (old?.srcTs ?? -1)) {
+            this.setLatest(reporter, row)
+            this.store.onRollback(() => {
+              const rows = this.latest.get(market)
+              if (old) rows.set(reporter, old)
+              else {
+                rows.delete(reporter)
+                if (!rows.size) this.latest.delete(market)
+              }
+            })
+            latest.push(row)
+          }
+        } else if ((row.ordinal && this.advanceLatest.run(srcTs, market, reporter, row.id, srcTs).changes) ||
             this.updateLatest.run(market, reporter, srcTs, row.id).changes) latest.push(row)
         const { base, quote } = this.registry.markets.get(market)
         for (const id of [base, quote]) {
@@ -435,13 +472,21 @@ export class MarketBook {
         const min = srcTs - 30_000,
           max = srcTs + 30_000
         if (own) {
-          for (const peer of this.peers.all(market, min, max, this.ownKey)) this.compare(market, peer, row)
+          if (this.evidence) {
+            for (const [reporter, peer] of this.latest.get(market) ?? []) {
+              if (reporter !== this.ownKey && peer.srcTs >= min && peer.srcTs <= max) {
+                this.compare(market, { ...peer, id: peer.obsId, market, reporter }, row)
+              }
+            }
+          } else {
+            for (const peer of this.peers.all(market, min, max, this.ownKey)) this.compare(market, peer, row)
+          }
         } else {
           const local = this.store.nearestObservation(market, this.ownKey, srcTs, 30_000, true)
           const peer = row
           if (local) this.compare(market, peer, local)
           else {
-            const latest = this.lastOwn.get(market, this.ownKey)
+            const latest = this.evidence ? this.latest.get(market)?.get(this.ownKey) : this.lastOwn.get(market, this.ownKey)
             if (latest && peer && deviation(peer.price, latest.price) > 0.03 + 1e-12)
               this.requestCheck(market, peer, latest)
           }
@@ -451,7 +496,7 @@ export class MarketBook {
       for (const [id, at] of activity) this.store.recordMarketActivity(id, at)
       this.dirty = true
     })
-    for (const row of latest) this.setLatest(reporter, row)
+    if (!this.evidence) for (const row of latest) this.setLatest(reporter, row)
     if (latest.length) this.updateCoverage(new Set(latest.map(row => row.market)))
   }
   setLatest(reporter, row) {
@@ -459,7 +504,8 @@ export class MarketBook {
     let rows = this.latest.get(row.market)
     if (!rows) this.latest.set(row.market, rows = new Map())
     rows.set(reporter, { srcTs: row.srcTs, obsId: row.id, price: row.price, bid: row.bid, ask: row.ask,
-      baseVol24h: row.baseVol24h, quoteVol24hUsd: row.quoteVol24hUsd })
+      baseVol24h: row.baseVol24h, quoteVol24hUsd: row.quoteVol24hUsd,
+      ...(this.evidence && { ordinal: row.ordinal, seq: row.seq }) })
   }
   /** Mirror of the prune hook's `DELETE FROM engine_latest WHERE srcTs<?`. */
   forgetLatest(cutoff) {
@@ -472,6 +518,7 @@ export class MarketBook {
   /** Load the latest rows once; afterwards compare checksums every LATEST_CHECK_MS and reload on any drift. */
   checkLatest(now) {
     this.latestChecked = now
+    if (this.evidence && this.latest) return
     if (this.latest) {
       const table = this.latestSums.get()
       let n = 0, ts = 0, ids = 0
@@ -488,6 +535,12 @@ export class MarketBook {
       rows.set(reporter, row)
     }
     this.latest = latest
+    if (this.evidence) {
+      for (const row of this.evidence.latestQuotes()) {
+        const old = latest.get(row.market)?.get(row.reporter)
+        if (row.srcTs > (old?.srcTs ?? -1)) this.setLatest(row.reporter, row)
+      }
+    }
   }
   classify(snapshots, now, priorStale, depthRows = this.poolDepths.all(), prices = this.marketPrices) {
     const depths = new Map(), dexAssets = new Set(), tradedOnDex = new Set(), supportedCex = new Set()
@@ -873,7 +926,13 @@ export class MarketBook {
     // Background rebuilds write in transactions of about one slice each: a live node changes thousands of prices and
     // candles per rebuild (owner node 11-20: one 0.4-0.7 s write). Each row stays whole; a sync rebuild writes once.
     const ops = []
-    for (const asset of drops) ops.push(() => this.dropHistory.run(asset))
+    // Keep adjacent primary-key pages in the same write slice.
+    if (this.evidence) {
+      const byAsset = (a, b) => a.asset < b.asset ? -1 : Number(a.asset !== b.asset)
+      writes.sort(byAsset)
+      samples.sort(byAsset)
+    }
+    for (const asset of drops) ops.push(() => this.store.clearCandles(asset))
     // A mute or source expiry can make the newest eligible source timestamp move backwards.
     for (const { asset, at, row } of writes) ops.push(() => { this.dropNewerPrice.run(asset, at); this.store.upsertPrice(row) })
     for (let i = 0; i < samples.length; i += 200) {
@@ -882,6 +941,8 @@ export class MarketBook {
     }
     for (const id of retired) ops.push(() => this.dropPrice.run(id))
     for (let i = 0; i < ops.length;) {
+      this.store.deferred?.relieve()
+      this.store.relieveCandleProjection()
       this.store.transaction(() => {
         while (i < ops.length) {
           ops[i++]()

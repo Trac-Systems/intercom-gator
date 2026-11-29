@@ -703,6 +703,13 @@ export class Queries {
       max(at) AS lastUpdate FROM store_reporters_seen WHERE at>=?`
       )
       .get(now - DAY)
+    if (store.evidence) {
+      const seen = db.prepare('SELECT at FROM store_reporters_seen WHERE reporter=?')
+      for (const row of store.evidence.pendingReporters(now - DAY)) {
+        if ((seen.get(row.reporter)?.at ?? -Infinity) < now - DAY) counts.harnessesSeen24h++
+        counts.lastUpdate = Math.max(counts.lastUpdate ?? 0, row.at)
+      }
+    }
     let underCovered = 0
     for (const market of registry.markets.values()) {
       const target = coverageTarget(registry.marketRank(market), scheduler.targets)
@@ -716,8 +723,8 @@ export class Queries {
       myBudgetUsed: budget.used / budget.limit,
       storageUsedMB: db
         .prepare('SELECT page_count*page_size/(1024.0*1024) AS n FROM pragma_page_count,pragma_page_size')
-        .get().n,
-      storageFileBytes: store.fileBytes(),
+        .get().n + store.observationFileBytes() / 1024 ** 2,
+      storageFileBytes: store.fileBytes() + store.observationFileBytes(),
       storageCapMB: store.limits.storeBudgetMB,
       coverage: { underCovered, items: registry.markets.size },
     }
