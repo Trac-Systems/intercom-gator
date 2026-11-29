@@ -131,7 +131,7 @@ function encode(rows) {
 
 export function openEvidenceSegments(path) {
   mkdirSync(path, { recursive: true, mode: 0o700 });
-  const cache = new Map(), sealed = [];
+  const cache = new Map(), sealed = [], corrupt = [];
   let cacheBytes = 0, storedBytes = 0, maxSeq = 0, next = 0, open;
   for (const entry of readdirSync(path)) {
     if (TEMP.test(entry)) { unlinkSync(join(path, entry)); continue; }
@@ -147,7 +147,7 @@ export function openEvidenceSegments(path) {
     if (bucket) {
       sealed.push(bucket);
       storedBytes += bucket.size;
-    } else unlinkSync(file);
+    } else corrupt.push(file);
   }
   sealed.sort((a, b) => a.seq - b.seq);
 
@@ -208,6 +208,7 @@ export function openEvidenceSegments(path) {
   return {
     get maxSeq() { return maxSeq; },
     get bytes() { return storedBytes; },
+    discardCorrupt() { for (const file of corrupt.splice(0)) unlinkSync(file); },
     append(rows, seq) {
       const { bytes, frame } = encode(rows);
       if (!open) {

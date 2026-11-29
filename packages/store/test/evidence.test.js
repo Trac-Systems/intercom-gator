@@ -33,6 +33,7 @@ test('segment spans preserve raw readers across legacy upgrade, rollback, flush 
   const live = quotes(s);
   assert.deepEqual(live.map(r => r.srcTs), [110, 120, 130, 140]);
   assert.equal(live[0].baseVol24h, null);
+  assert.equal(s.nearestObservation(market, 'self', 110, 0).baseVol24h, null);
   s.close();
   s = open({ segmented: true, clock });
   assert.equal(s.reportsSince('self', 140), batch.length);
@@ -110,6 +111,18 @@ test('startup skips an unfinished or corrupt bucket and replays report counts af
   s.flushObservations();
   assert.equal(s.reader.prepare('SELECT sum(reports) AS n FROM store_report_activity').get().n, 2);
   assert.equal(readdirSync(evidenceDir).some(name => name.endsWith('.tmp')), false);
+});
+
+test('a durable comparison reservation cannot be reused after losing the in-flight raw receipt', t => {
+  const open = storeOpener(t), options = { segmented: true, clock: () => 1000 };
+  let s = open(options);
+  register(s);
+  s.transaction(() => s.evidence.reserveSequence(42));
+  s.close();
+  s = open(options);
+  assert.equal(s.reportsSince('self', 0), 0);
+  assert.equal(s.insertObservations([row(100)], receipt => assert.equal(receipt.seq, 43)), 1);
+  assert.equal(s.reportsSince('self', 0), 1);
 });
 
 test('one minute of fixed receipt batches stays below 3 MiB of segment and logical WAL writes', t => {

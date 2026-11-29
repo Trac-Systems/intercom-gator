@@ -99,6 +99,7 @@ export function observationAccessors({ writer, reader, transaction }) {
     receiptRows,
     recordReportActivity: activity.record,
     checkedPrices(market, reporter, from, to) {
+      if (!checkedSpans) return [];
       const prices = [], cache = new Map();
       for (const { ticks, hits, ...head } of checkedSpans.iterate(market, reporter, from - OBS_SPAN_MS, to, from)) {
         for (const r of receipts(head, ticks, read, cache)) {

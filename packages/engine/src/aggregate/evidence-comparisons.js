@@ -1,6 +1,6 @@
 // Segment receipts have negative IDs (the negated sequence). Legacy spans keep
 // their positive SQLite IDs and ordinal bitmaps throughout the upgrade window.
-export function evidenceComparisons({ writer, reader, deferred, onPrune }) {
+export function evidenceComparisons({ writer, reader, deferred, onPrune, evidence }) {
   writer.exec(`CREATE TABLE IF NOT EXISTS engine_evidence_checks (
     seq INTEGER PRIMARY KEY, market TEXT NOT NULL, reporter TEXT NOT NULL,
     srcTs INTEGER NOT NULL, price TEXT NOT NULL
@@ -71,6 +71,7 @@ export function evidenceComparisons({ writer, reader, deferred, onPrune }) {
     // A strike, restored standing or forgiven strike must commit with its guards.
     // Ordinary comparison evidence is written with the rest of the next batch.
     persistGuards(peer, local) {
+      if (peer.id < 0 || local.id < 0) evidence.reserveSequence(Math.max(peer.seq, local.seq));
       if (peer.id < 0) putCheck.run(peer.seq, peer.market, peer.reporter, peer.srcTs, peer.price);
       const spot = local.id < 0 && spots.get(rowKey(local.id, peer.reporter));
       if (spot) {

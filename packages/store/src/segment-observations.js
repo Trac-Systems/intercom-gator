@@ -19,10 +19,15 @@ export function segmentObservations(db, legacy, clock) {
   ) STRICT, WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS store_evidence_reset (
     market TEXT PRIMARY KEY, seq INTEGER NOT NULL, at INTEGER NOT NULL
-  ) STRICT, WITHOUT ROWID;`);
+  ) STRICT, WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS store_evidence_ids (
+    id INTEGER PRIMARY KEY CHECK(id=1), seq INTEGER NOT NULL
+  ) STRICT;`);
   const state = writer.prepare('SELECT obsFrom,seq,archivedThrough FROM store_retention,store_obs_clock');
   const save = writer.prepare('UPDATE store_obs_clock SET seq=max(seq,?)');
   const seqWrite = deferred.group('receipt sequence', seq => save.run(seq));
+  const reserve = writer.prepare(`INSERT INTO store_evidence_ids VALUES (1,?)
+    ON CONFLICT(id) DO UPDATE SET seq=excluded.seq WHERE excluded.seq>seq`);
   const saveRetired = writer.prepare(`INSERT INTO store_evidence_retired VALUES (?,?,?,?)
     ON CONFLICT(market,reporter) DO UPDATE SET srcTs=excluded.srcTs,row=excluded.row WHERE excluded.srcTs>srcTs`);
   const saveReset = writer.prepare(`INSERT INTO store_evidence_reset VALUES (?,?,?)
@@ -37,7 +42,10 @@ export function segmentObservations(db, legacy, clock) {
   const resets = new Map(reader.prepare('SELECT market,seq FROM store_evidence_reset').all().map(row => [row.market, row.seq]));
   const pendingReports = deferred.group('report activity', ({ reporter, times }) => legacy.recordReportActivity(reporter, times));
   const initialState = state.get();
-  let seq = Math.max(files.maxSeq, initialState.seq), floor = initialState.obsFrom;
+  const reserved = writer.prepare('SELECT seq FROM store_evidence_ids').get()?.seq ?? 0;
+  let seq = Math.max(files.maxSeq, initialState.seq, reserved), floor = initialState.obsFrom;
+  if (files.maxSeq > Math.max(initialState.seq, reserved)) reserve.run(files.maxSeq);
+  files.discardCorrupt();
   let unsealed = [], unsealedBytes = 0;
   let capped = false;
   const recovered = new Map();
@@ -151,6 +159,20 @@ export function segmentObservations(db, legacy, clock) {
     return rows.values();
   }
 
+  function historical(row) {
+    return { ...row, priceUsd: null, baseVol24h: null, quoteVol24hUsd: null };
+  }
+
+  function asReceipt(row, current) {
+    const found = receipt(row);
+    if (current?.span === row.span) return later(current, row) ? historical(found) : found;
+    const end = Math.min(row.firstTs + OBS_SPAN_MS, Number.MAX_SAFE_INTEGER);
+    for (const newer of rawRows(row.market, row.srcTs + 1, end)) {
+      if (newer.span === row.span) return historical(found);
+    }
+    return found;
+  }
+
   function nearestObservation(market, reporter, ts, tolerance, pin) {
     const current = recentPair(market, reporter);
     if (current?.srcTs === ts) return receipt(current);
@@ -160,7 +182,7 @@ export function segmentObservations(db, legacy, clock) {
     for (const row of rawRows(market, ts - tolerance, ts + tolerance)) {
       if (row.reporter !== reporter) continue;
       const d = Math.abs(row.srcTs - ts);
-      if (d === 0) return receipt(row);
+      if (d === 0) return asReceipt(row, current);
       if (d < distance || (d === distance && (!best || row.seq > best.seq))) {
         distance = d;
         best = row;
@@ -170,9 +192,17 @@ export function segmentObservations(db, legacy, clock) {
     const old = legacy.nearestObservation(market, reporter, ts, distance, pin && !best);
     if (old && (!best || Math.abs(old.srcTs - ts) < distance ||
         (Math.abs(old.srcTs - ts) === distance && old.seq > best.seq))) {
-      return pin && old.id == null ? legacy.nearestObservation(market, reporter, ts, distance, true) : old;
+      const matched = pin && old.id == null ? legacy.nearestObservation(market, reporter, ts, distance, true) : old;
+      if (!matched) return matched;
+      if (current?.span === matched.id && later(current, matched)) return historical(matched);
+      if (matched.firstTs !== undefined && fields.slice(3).some(name => matched[name] != null)) {
+        for (const newer of rawRows(market, matched.srcTs + 1, matched.firstTs + OBS_SPAN_MS)) {
+          if (newer.span === matched.id) return historical(matched);
+        }
+      }
+      return matched;
     }
-    return best && receipt(best);
+    return best && asReceipt(best, current);
   }
 
   function insertObservations(rows, onAccepted) {
@@ -273,6 +303,7 @@ export function segmentObservations(db, legacy, clock) {
     resets.set(market, seq);
     onRollback(() => old === undefined ? resets.delete(market) : resets.set(market, old));
     saveReset.run(market, seq, stamp);
+    reserve.run(seq);
   }
 
   function expire(cutoff, budget, now) {
@@ -358,6 +389,7 @@ export function segmentObservations(db, legacy, clock) {
     insertObservations, nearestObservation, latestQuotes, clearLatest, rawRows, observations, expire, prepareIngest,
     close: () => files.close(),
     latestByMarket,
+    reserveSequence: seq => reserve.run(seq),
     recoverActivity(record) {
       if (!recovered.size) return;
       const assets = writer.prepare('SELECT base,quote FROM markets WHERE id=?');
