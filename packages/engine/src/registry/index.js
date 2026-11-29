@@ -363,7 +363,7 @@ export class Registry {
       if (market.base === base && market.quote === quote) continue
       const next = { ...market, base, quote }
       if (market.base !== base) this.db.prepare('DELETE FROM asset_markets WHERE asset=? AND market=?').run(market.base, market.id)
-      this.store.upsertMarket(next)
+      this.store.rebindMarketPair(market.id, base, quote)
       if (market.base !== base && this.assets.has(base)) this.store.linkAssetMarket(base, market.id)
       this.markets.set(market.id, next)
       changed.push(market.id)

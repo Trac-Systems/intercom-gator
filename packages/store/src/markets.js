@@ -1,6 +1,7 @@
 import { OBS_SPAN_MS } from './observations.js';
 import { isSummaryTab, summaryRows } from './market-tabs.js';
 import { decimal, integer, page } from './values.js';
+import { assetRanks } from './asset-ranks.js';
 
 /** Shared limits for market lists, retention and book admission. All ages are milliseconds. */
 export const MARKET_POLICY = Object.freeze({
@@ -33,7 +34,9 @@ const tabs = {
 };
 
 /** @param {import('./database.js').StoreDatabase} db */
-export function marketAccessors({ writer, reader, transaction, evidence, deferred }) {
+export function marketAccessors(db) {
+  const { writer, reader, transaction, evidence, deferred } = db;
+  const ranks = assetRanks(db);
   // A derived list index. Existing stores start without standing evidence until the book refreshes them.
   writer.exec(`CREATE TABLE IF NOT EXISTS store_market_list (
     asset TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE, firstSeen INTEGER NOT NULL, lastObserved INTEGER,
@@ -46,16 +49,6 @@ export function marketAccessors({ writer, reader, transaction, evidence, deferre
     ON CONFLICT(asset) DO UPDATE SET lastObserved=excluded.lastObserved,forgotten=0
     WHERE lastObserved IS NULL OR excluded.lastObserved>lastObserved`);
   const pendingActivity = deferred?.group('market activity', row => activity.run(row));
-  const writeRank = writer.prepare('UPDATE assets SET rank=?1 WHERE id=?2 AND rank IS NOT ?1');
-  const pendingRank = deferred?.group('asset ranks', ({ asset, rank }) => writeRank.run(rank, asset));
-  if (pendingRank) {
-    const rank = (asset, saved) => {
-      const pending = pendingRank.get(asset);
-      return pending ? pending.rank : saved;
-    };
-    reader.function('segment_asset_rank', rank);
-    writer.function('segment_asset_rank', rank);
-  }
   const saveVisibility = writer.prepare(`INSERT INTO store_market_list(asset,firstSeen,lastObserved,visibility,staleSince)
     SELECT :asset,:at,:lastObserved,:visibility,:staleSince FROM prices WHERE asset=:asset AND at=:at
     ON CONFLICT(asset) DO UPDATE SET lastObserved=max(coalesce(lastObserved,0),excluded.lastObserved),
@@ -82,8 +75,8 @@ export function marketAccessors({ writer, reader, transaction, evidence, deferre
   const staleSince = `CASE WHEN p.at IS NULL THEN NULL WHEN ${expired}
     THEN min(coalesce(${projectedStale},p.at+${MARKET_POLICY.maxPriceAge}),p.at+${MARKET_POLICY.maxPriceAge})
     ELSE ${projectedStale} END`;
-  const effectiveRank = pendingRank ? 'segment_asset_rank(a.id,a.rank)' : sorts.rank;
-  const assetColumns = pendingRank
+  const effectiveRank = deferred ? 'segment_asset_rank(a.id,a.rank)' : sorts.rank;
+  const assetColumns = deferred
     ? `a.id,a.chain,a.address,a.symbol,a.name,a.category,${effectiveRank} AS rank,a.views,a.kind`
     : 'a.*';
   const columns = `${assetColumns}, p.price, p.priceReal, p.at, p.change1h, p.change24h, p.change7d,
@@ -104,9 +97,9 @@ export function marketAccessors({ writer, reader, transaction, evidence, deferre
 
   const assetWrite = writer.prepare(`INSERT INTO assets(id, chain, address, symbol, name, category, rank, kind)
     VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET symbol=excluded.symbol,
-    name=excluded.name, category=excluded.category, rank=excluded.rank, kind=excluded.kind
-    WHERE (symbol,name,category,rank,kind)
-      IS NOT (excluded.symbol,excluded.name,excluded.category,excluded.rank,excluded.kind)`);
+    name=excluded.name, category=excluded.category, kind=excluded.kind${deferred ? '' : ', rank=excluded.rank'}
+    WHERE (symbol,name,category,kind${deferred ? '' : ',rank'})
+      IS NOT (excluded.symbol,excluded.name,excluded.category,excluded.kind${deferred ? '' : ',excluded.rank'})`);
   const marketWrite = writer.prepare(`INSERT INTO markets(id,kind,exchange,chain,base,quote,instrument,
     volume24h,funding,openInterest,oiChange24h) VALUES (?,?,?,?,?,?,?,?,?,?,?)
     ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, exchange=excluded.exchange, chain=excluded.chain,
@@ -115,6 +108,7 @@ export function marketAccessors({ writer, reader, transaction, evidence, deferre
     WHERE (kind,exchange,chain,base,quote,instrument,volume24h,funding,openInterest,oiChange24h)
       IS NOT (excluded.kind,excluded.exchange,excluded.chain,excluded.base,excluded.quote,excluded.instrument,
         excluded.volume24h,excluded.funding,excluded.openInterest,excluded.oiChange24h)`);
+  const rebind = writer.prepare('UPDATE markets SET base=?1,quote=?2 WHERE id=?3 AND (base,quote) IS NOT (?1,?2)');
   const link = writer.prepare('INSERT INTO asset_markets VALUES (?,?) ON CONFLICT DO NOTHING');
   const savePrice = writer.prepare(`INSERT INTO prices(asset,price,at,change1h,change24h,change7d,
     volume24h,marketCap,fdv,trust,agents,exchanges,trending,floor,floorCurrency) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
@@ -262,19 +256,18 @@ export function marketAccessors({ writer, reader, transaction, evidence, deferre
       const colon = typeof id === 'string' ? id.indexOf(':') : -1;
       if (colon < 1 || colon === id.length - 1) throw new TypeError('Expected chain:address asset id');
       assetWrite.run(id, id.slice(0, colon), id.slice(colon + 1), symbol, name, category, rank, kind);
-      if (pendingRank?.get(id)) pendingRank.set(id, { asset: id, rank });
+      if (deferred) ranks.set(id, rank);
       if (tracking) register.run(id, clock());
     },
     getAsset: id => asset.get(clock(), id),
     recordView: id => view.run(id).changes,
-    setAssetRank(asset, rank) {
-      if (pendingRank) pendingRank.set(asset, { asset, rank });
-      else writeRank.run(rank, asset);
-    },
+    setAssetRank: ranks.set,
+    flushAssetRanks: ranks.materialize,
     upsertMarket({ id, kind, exchange = null, chain = null, base, quote, instrument = 'spot',
       volume24h = null, funding = null, openInterest = null, oiChange24h = null }) {
       marketWrite.run(id, kind, exchange, chain, base, quote, instrument, volume24h, funding, openInterest, oiChange24h);
     },
+    rebindMarketPair: (id, base, quote) => rebind.run(base, quote, id).changes,
     getMarket: id => market.get(id),
     linkAssetMarket: (asset, market) => link.run(asset, market).changes,
     marketsForAsset: id => linked.all(id),

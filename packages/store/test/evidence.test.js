@@ -161,3 +161,20 @@ test('staged candles retain exact values and history resets across restart', t =
   assert.equal(s.writer.prepare('SELECT count(*) AS n FROM store_candle_batches').get().n, 0);
   assert.equal(query()[0].close, '3');
 });
+
+test('durable pending ranks sort the live list before the asset indexes are updated', t => {
+  const open = storeOpener(t), options = { segmented: true, clock: () => 200_000 };
+  let s = open(options);
+  const first = 'gw:one', second = 'gw:two';
+  s.upsertAsset({ id: first, symbol: 'ONE', name: 'One', rank: 1 });
+  s.upsertAsset({ id: second, symbol: 'TWO', name: 'Two', rank: 2 });
+  s.transaction(() => { s.setAssetRank(first, 3); s.setAssetRank(second, 1); });
+  const ranked = () => s.listMarkets({ include: 'hidden' }).map(({ id, rank }) => [id, rank]);
+  assert.deepEqual(ranked(), [[second, 1], [first, 3]]);
+  assert.equal(s.writer.prepare('SELECT rank FROM assets WHERE id=?').get(first).rank, 1);
+  s.close();
+  s = open(options);
+  assert.deepEqual(ranked(), [[second, 1], [first, 3]]);
+  s.flushAssetRanks();
+  assert.equal(s.writer.prepare('SELECT rank FROM assets WHERE id=?').get(first).rank, 3);
+});

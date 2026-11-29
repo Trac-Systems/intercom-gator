@@ -33,9 +33,9 @@ export function openStore(options) {
       db.evidence = segmentObservations(db, observations, options.clock ?? Date.now);
     }
     const { receiptRows, latestObservation, recordReportActivity, ...legacy } = observations;
-    const candles = candleAccessors(db);
+    const markets = marketAccessors(db), candles = candleAccessors(db);
     const store = {
-      ...db, ...marketAccessors(db), ...recordAccessors(db), ...candles, ...legacy, ...pruneAccessors({ ...db, ...candles }),
+      ...db, ...markets, ...recordAccessors(db), ...candles, ...legacy, ...pruneAccessors({ ...db, ...markets, ...candles }),
     };
     if (db.evidence) {
       const evidence = db.evidence;

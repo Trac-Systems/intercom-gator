@@ -146,7 +146,7 @@ export function fitBudget(db, targetBytes, now, limit = PRESSURE_BATCH, tierByte
 
 /** @param {import('./database.js').StoreDatabase} db */
 export function pruneAccessors({ writer, transaction, profile: defaultProfile, close, evidence, deferred,
-  flushCandleProjection }) {
+  flushAssetRanks, flushCandleProjection }) {
   const hooks = new Set();
   const archive = archiveWriter(writer);
   // The (asset,tf,ts) primary key can expire each asset's time range directly. A second
@@ -263,6 +263,7 @@ export function pruneAccessors({ writer, transaction, profile: defaultProfile, c
     observationFileBytes() { return evidence?.bytes ?? 0; },
     fitStorageBudget(targetBytes, now) {
       deferred?.flush({ seal: false });
+      flushAssetRanks();
       flushCandleProjection();
       const obs = expireSegments(now, targetBytes);
       const result = transaction(() => fitBudget(writer, Math.max(0, targetBytes - (evidence?.bytes ?? 0)), now,
@@ -300,6 +301,7 @@ export function pruneAccessors({ writer, transaction, profile: defaultProfile, c
     prune({ now = Date.now(), profile = defaultProfile } = {}) {
       integer(now, 'now');
       deferred?.flush({ seal: false });
+      flushAssetRanks();
       flushCandleProjection();
       const limits = limitsFor(profile);
       const targetBytes = ceiling = limits.storeBudgetMB * 1024 ** 2;
