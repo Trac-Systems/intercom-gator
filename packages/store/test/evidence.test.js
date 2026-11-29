@@ -193,3 +193,22 @@ test('hourly imports are durable and an in-flight local candle wins over a venue
   s = open(options);
   assert.deepEqual(s.candles({ asset, tf: '1h' }).map(bar => bar.close), ['4', '7']);
 });
+
+test('market activity and same-time visibility updates remain visible through the durable batch', t => {
+  const open = storeOpener(t), now = 10_000, options = { segmented: true, clock: () => now };
+  let s = open(options);
+  const asset = 'gw:one';
+  s.upsertAsset({ id: asset, symbol: 'ONE', name: 'One' });
+  s.trackMarketActivity(() => now, s.onPrune);
+  s.upsertPrice({ asset, price: '7', at: now - 1000, visibility: 'unconfirmed' });
+  s.recordMarketActivity(asset, now);
+  s.upsertPrice({ asset, price: '7', at: now - 1000, visibility: 'live' });
+  assert.equal(s.getAsset(asset).visibility, 'live');
+  assert.equal(s.writer.prepare('SELECT visibility FROM store_market_list WHERE asset=?').get(asset).visibility, 'unconfirmed');
+  s.close();
+  s = open(options);
+  s.trackMarketActivity(() => now, s.onPrune);
+  assert.equal(s.getAsset(asset).visibility, 'live');
+  s.flushMarketProjection();
+  assert.equal(s.writer.prepare('SELECT lastObserved FROM store_market_list WHERE asset=?').get(asset).lastObserved, now);
+});

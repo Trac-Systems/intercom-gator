@@ -2,6 +2,7 @@ import { OBS_SPAN_MS } from './observations.js';
 import { isSummaryTab, summaryRows } from './market-tabs.js';
 import { decimal, integer, page } from './values.js';
 import { assetRanks } from './asset-ranks.js';
+import { marketProjection } from './market-projection.js';
 
 /** Shared limits for market lists, retention and book admission. All ages are milliseconds. */
 export const MARKET_POLICY = Object.freeze({
@@ -48,7 +49,6 @@ export function marketAccessors(db) {
   const activity = writer.prepare(`INSERT INTO store_market_list(asset,firstSeen,lastObserved) VALUES (:asset,:at,:at)
     ON CONFLICT(asset) DO UPDATE SET lastObserved=excluded.lastObserved,forgotten=0
     WHERE lastObserved IS NULL OR excluded.lastObserved>lastObserved`);
-  const pendingActivity = deferred?.group('market activity', row => activity.run(row));
   const saveVisibility = writer.prepare(`INSERT INTO store_market_list(asset,firstSeen,lastObserved,visibility,staleSince)
     SELECT :asset,:at,:lastObserved,:visibility,:staleSince FROM prices WHERE asset=:asset AND at=:at
     ON CONFLICT(asset) DO UPDATE SET lastObserved=max(coalesce(lastObserved,0),excluded.lastObserved),
@@ -56,20 +56,22 @@ export function marketAccessors(db) {
     visibility=excluded.visibility,staleSince=excluded.staleSince
     WHERE lastObserved IS NULL OR excluded.lastObserved>lastObserved
       OR (visibility,staleSince) IS NOT (excluded.visibility,excluded.staleSince)`);
-  const pendingVisibility = deferred?.group('price visibility', row => saveVisibility.run(row));
-  if (pendingVisibility) {
-    reader.function('segment_visibility', (asset, saved) => pendingVisibility.get(asset)?.visibility ?? saved);
+  const projected = marketProjection(db, activity, saveVisibility);
+  if (projected) {
+    reader.function('segment_visibility', (asset, saved) => projected.get(asset)?.visibility?.visibility ?? saved);
     const classifyStale = (asset, saved) => {
-      const pending = pendingVisibility.get(asset);
+      const pending = projected.get(asset)?.visibility;
       return pending ? pending.staleSince : saved;
     };
     reader.function('segment_stale_since', classifyStale);
     writer.function('segment_stale_since', classifyStale);
-    reader.function('segment_market_active', (asset, lastObserved) =>
-      Number(Math.max(pendingActivity.get(asset)?.at ?? -1, pendingVisibility.get(asset)?.lastObserved ?? -1) > (lastObserved ?? -1)));
+    reader.function('segment_market_active', (asset, lastObserved) => {
+      const pending = projected.get(asset);
+      return Number(Math.max(pending?.activity ?? -1, pending?.visibility?.lastObserved ?? -1) > (lastObserved ?? -1));
+    });
   }
-  const projectedVisibility = pendingVisibility ? 'segment_visibility(a.id,s.visibility)' : 's.visibility';
-  const projectedStale = pendingVisibility ? 'segment_stale_since(a.id,s.staleSince)' : 's.staleSince';
+  const projectedVisibility = projected ? 'segment_visibility(a.id,s.visibility)' : 's.visibility';
+  const projectedStale = projected ? 'segment_stale_since(a.id,s.staleSince)' : 's.staleSince';
   const visibility = `CASE WHEN p.at IS NULL THEN 'unconfirmed' WHEN ${expired} THEN 'stale'
     ELSE coalesce(${projectedVisibility},'unconfirmed') END`;
   const staleSince = `CASE WHEN p.at IS NULL THEN NULL WHEN ${expired}
@@ -86,7 +88,7 @@ export function marketAccessors(db) {
   const protectedAsset = `a.id IN (SELECT asset FROM watchlist UNION SELECT asset FROM portfolio
     UNION SELECT asset FROM alerts ${hasMoveAlerts ? 'UNION SELECT asset FROM api_move_alerts' : ''})`;
   const retained = `(coalesce(s.forgotten,0)=0
-    ${pendingVisibility ? 'OR segment_market_active(a.id,s.lastObserved)' : ''} OR ${protectedAsset})`;
+    ${projected ? 'OR segment_market_active(a.id,s.lastObserved)' : ''} OR ${protectedAsset})`;
   const forget = writer.prepare(`UPDATE store_market_list SET forgotten=1 WHERE forgotten=0 AND coalesce(lastObserved,firstSeen)<=?
     AND asset NOT IN (SELECT a.id FROM assets a WHERE ${protectedAsset})`);
   const member = reader.prepare(`SELECT ${retained} AS kept FROM assets a
@@ -127,8 +129,9 @@ export function marketAccessors(db) {
   const linked = reader.prepare(`SELECT m.* FROM asset_markets am JOIN markets m ON m.id=am.market
     WHERE am.asset=? ORDER BY m.id`);
   const price = reader.prepare('SELECT * FROM prices WHERE asset = ?');
-  const visibilityState = pendingVisibility && writer.prepare(`SELECT p.at,s.lastObserved,s.visibility,s.staleSince
+  const visibilityState = projected && writer.prepare(`SELECT p.at,s.lastObserved,s.visibility,s.staleSince
     FROM prices p LEFT JOIN store_market_list s USING(asset) WHERE p.asset=?`);
+  const activityState = projected && writer.prepare('SELECT lastObserved FROM store_market_list WHERE asset=?');
   const prefixSearch = reader.prepare(`SELECT ` + columns + joined + ` WHERE a.id IN (
     SELECT id FROM assets WHERE symbol LIKE ? ESCAPE '!'
     UNION SELECT id FROM assets WHERE name LIKE ? ESCAPE '!'
@@ -225,8 +228,10 @@ export function marketAccessors(db) {
       });
     },
     recordMarketActivity(asset, at) {
-      if (!pendingActivity) { activity.run({ asset, at }); return; }
-      if (at > (pendingActivity.get(asset)?.at ?? -1)) pendingActivity.set(asset, { asset, at });
+      if (!projected) { activity.run({ asset, at }); return; }
+      const pending = projected.get(asset);
+      const observed = Math.max(pending?.activity ?? -1, pending?.visibility?.lastObserved ?? -1);
+      if (at > observed && at > (activityState.get(asset)?.lastObserved ?? -1)) projected.set(asset, { activity: at });
     },
     /** A New discovery can precede registration. Use its first local sighting until a market is registered. */
     retainedDiscoveries(rows) {
@@ -263,6 +268,7 @@ export function marketAccessors(db) {
     recordView: id => view.run(id).changes,
     setAssetRank: ranks.set,
     flushAssetRanks: ranks.materialize,
+    flushMarketProjection() { projected?.materialize(); },
     upsertMarket({ id, kind, exchange = null, chain = null, base, quote, instrument = 'spot',
       volume24h = null, funding = null, openInterest = null, oiChange24h = null }) {
       marketWrite.run(id, kind, exchange, chain, base, quote, instrument, volume24h, funding, openInterest, oiChange24h);
@@ -278,13 +284,14 @@ export function marketAccessors(db) {
       return transaction(() => {
         const changes = savePrice.run(asset, decimal(price), integer(at, 'at'), change1h, change24h, change7d,
           volume24h, marketCap, fdv, trust, agents, exchanges, trending, floor === null ? null : decimal(floor, 'floor'), floorCurrency).changes;
-        if (pendingVisibility) {
+        if (projected) {
           const saved = visibilityState.get(asset);
           if (saved?.at !== at) return changes;
-          const prior = pendingVisibility.get(asset) ?? saved;
+          const pending = projected.get(asset), prior = pending?.visibility ?? saved;
+          const lastObserved = Math.max(prior.lastObserved ?? -1, pending?.activity ?? -1);
           if (prior.visibility !== visibility || prior.staleSince !== staleSince ||
-              at > (prior.lastObserved ?? -1)) {
-            pendingVisibility.set(asset, { asset, at, visibility, staleSince, lastObserved: Math.max(at, prior.lastObserved ?? -1) });
+              at > lastObserved) {
+            projected.set(asset, { visibility: { asset, at, visibility, staleSince, lastObserved: Math.max(at, lastObserved) } });
             return 1;
           }
           return changes;

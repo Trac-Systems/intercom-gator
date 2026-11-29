@@ -146,7 +146,7 @@ export function fitBudget(db, targetBytes, now, limit = PRESSURE_BATCH, tierByte
 
 /** @param {import('./database.js').StoreDatabase} db */
 export function pruneAccessors({ writer, transaction, profile: defaultProfile, close, evidence, deferred,
-  flushAssetRanks, flushCandleProjection }) {
+  flushAssetRanks, flushCandleProjection, flushMarketProjection }) {
   const hooks = new Set();
   const archive = archiveWriter(writer);
   // The (asset,tf,ts) primary key can expire each asset's time range directly. A second
@@ -257,6 +257,16 @@ export function pruneAccessors({ writer, transaction, profile: defaultProfile, c
     const budget = Math.min(RAW_WATERMARK, Math.max(0, targetBytes - liveBytes(writer)));
     return evidence.expire(Math.max(0, now - RAW_AGE), budget, now);
   }
+  function fitSegmentedBudget(targetBytes, now) {
+    const sqliteBytes = liveBytes(writer);
+    const available = Math.max(0, targetBytes - sqliteBytes);
+    // A pass may have hit its unlink limit. Give the remaining raw files a
+    // chance to expire before reaching the protected SQLite eviction tiers.
+    if (evidence.bytes > available && sqliteBytes <= targetBytes) {
+      return { obs: 0, candles: 0, liveBytes: sqliteBytes, overBudgetBytes: 0, moreRaw: true };
+    }
+    return fitBudget(writer, Math.max(0, targetBytes - evidence.bytes), now, 16);
+  }
   return {
     close() { clearTimeout(continuation); close(); },
     flushObservations() { deferred?.flush(); },
@@ -265,10 +275,11 @@ export function pruneAccessors({ writer, transaction, profile: defaultProfile, c
       deferred?.flush({ seal: false });
       flushAssetRanks();
       flushCandleProjection();
+      flushMarketProjection();
       const obs = expireSegments(now, targetBytes);
-      const result = transaction(() => fitBudget(writer, Math.max(0, targetBytes - (evidence?.bytes ?? 0)), now,
-        evidence ? 16 : PRESSURE_BATCH));
-      return { ...result, obs: result.obs + obs, liveBytes: result.liveBytes + (evidence?.bytes ?? 0) };
+      const result = transaction(() => evidence ? fitSegmentedBudget(targetBytes, now) : fitBudget(writer, targetBytes, now));
+      const bytes = result.liveBytes + (evidence?.bytes ?? 0);
+      return { ...result, obs: result.obs + obs, liveBytes: bytes, overBudgetBytes: Math.max(0, bytes - targetBytes) };
     },
     maintainObservations(now) {
       if (nextRawPass === null) { nextRawPass = now + MINUTE; nextLegacySlice = now + 5000; return; }
@@ -303,6 +314,7 @@ export function pruneAccessors({ writer, transaction, profile: defaultProfile, c
       deferred?.flush({ seal: false });
       flushAssetRanks();
       flushCandleProjection();
+      flushMarketProjection();
       const limits = limitsFor(profile);
       const targetBytes = ceiling = limits.storeBudgetMB * 1024 ** 2;
       const steadyTarget = Math.min(targetBytes, STEADY_BYTES);
@@ -326,10 +338,9 @@ export function pruneAccessors({ writer, transaction, profile: defaultProfile, c
           }
         }
 
-        const pressure = backlog || (evidence && liveBytes(writer) + evidence.bytes <= targetBytes) ?
-          { obs: 0, candles: 0 } :
-          fitBudget(writer, steadyTarget, now, Math.min(slice, PRESSURE_BATCH), targetBytes);
-        backlog ||= !!pressure.moreRaw;
+        const pressure = evidence ? fitSegmentedBudget(targetBytes, now) :
+          (backlog ? { obs: 0, candles: 0 } : fitBudget(writer, steadyTarget, now, Math.min(slice, PRESSURE_BATCH), targetBytes));
+        if (!evidence) backlog ||= !!pressure.moreRaw;
         vacuum();
         const bytes = liveBytes(writer) + (evidence?.bytes ?? 0);
         return { obs: segmentedObs + obs + pressure.obs, candles: candles + pressure.candles, posts,
