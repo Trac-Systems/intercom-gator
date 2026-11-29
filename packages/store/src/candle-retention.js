@@ -20,7 +20,7 @@ export function candleRetention({ writer, transaction, lifetime, highestRanked, 
     SET at=nextAt,profile=nextProfile,asset='',resume=0,nextAt=NULL,nextProfile=NULL WHERE id=1`);
   const next = writer.prepare('SELECT asset FROM candles WHERE asset>? ORDER BY asset LIMIT 1');
   const ranked = writer.prepare(highestRanked);
-  const drop = boundedCandleDelete(writer);
+  const drop = boundedCandleDelete(writer, true);
   const expire = writer.prepare(`DELETE FROM candles WHERE (asset,tf,ts) IN (
     SELECT asset,tf,ts FROM candles WHERE asset=? AND tf=? AND ts<? ORDER BY ts LIMIT ?)`);
   let savedAt, savedProfile, keep;
@@ -46,7 +46,10 @@ export function candleRetention({ writer, transaction, lifetime, highestRanked, 
           remaining -= expire.run(asset, tf, cutoff - cutoff % width, remaining).changes;
           if (!remaining) break;
         }
-      } else remaining -= drop.run(asset, remaining).changes;
+      } else {
+        // Bars with sample times past this sweep's cutoff belong to the next one.
+        remaining -= drop.run(asset, at, remaining).changes;
+      }
       if (!remaining) break;
       resume = false;
     }
@@ -73,6 +76,7 @@ export function candleRetention({ writer, transaction, lifetime, highestRanked, 
     prune(now, profile) {
       const active = job.get();
       request.run(now, profile);
+      if (!active) keep = undefined;
       const removed = active ? 0 : step(job.get());
       if (job.get()) schedule();
       return removed;
@@ -81,7 +85,7 @@ export function candleRetention({ writer, transaction, lifetime, highestRanked, 
   };
 }
 
-export function boundedCandleDelete(writer) {
+export function boundedCandleDelete(writer, earlierOnly = false) {
   return writer.prepare(`DELETE FROM candles WHERE (asset,tf,ts) IN (
-    SELECT asset,tf,ts FROM candles WHERE asset=? ORDER BY tf,ts LIMIT ?)`);
+    SELECT asset,tf,ts FROM candles WHERE asset=?${earlierOnly ? ' AND lastTs<=?' : ''} ORDER BY tf,ts LIMIT ?)`);
 }

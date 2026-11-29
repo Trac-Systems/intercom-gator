@@ -83,9 +83,15 @@ test('a daemon prunes legacy candles in bounded transactions and resumes after r
   const legacy = open();
   register(legacy);
   const now = 100 * day;
+  const kept = PROFILE_LIMITS.small.keptAssets;
+  legacy.transaction(() => {
+    for (let rank = 2; rank <= kept; rank++) register(legacy, 'test:rank-' + rank, rank);
+    register(legacy, 'test:tail', kept + 1);
+  });
   legacy.writer.exec(`WITH RECURSIVE n(k) AS (VALUES(0) UNION ALL SELECT k+1 FROM n WHERE k<639)
     INSERT INTO candles SELECT 'test:one','1m',k*60000,'1','1','1','1',1,k*60000,0,k*60000,0 FROM n`);
-  legacy.recordPrices([{ asset: 'test:one', price: '2', at: now }]);
+  legacy.recordPrices([{ asset: 'test:one', price: '2', at: now },
+    { asset: 'test:tail', price: '3', at: now - minute }]);
   legacy.close();
 
   const options = { segmented: true, clock: () => now };
@@ -93,8 +99,11 @@ test('a daemon prunes legacy candles in bounded transactions and resumes after r
   upgraded.writer.exec('PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE)');
   assert.equal(upgraded.prune({ now }).candles, 512);
   assert.ok(statSync(upgraded.file + '-wal').size < 256 * 1024);
-  const count = () => upgraded.writer.prepare("SELECT count(*) AS n FROM candles WHERE tf='1m'").get().n;
+  const count = () => upgraded.writer.prepare("SELECT count(*) AS n FROM candles WHERE asset='test:one' AND tf='1m'").get().n;
   assert.equal(count(), 129);
+  upgraded.recordPrices([{ asset: 'test:tail', price: '4', at: now + minute }]);
+  upgraded.flushCandleProjection();
+  assert.deepEqual(upgraded.candles({ asset: 'test:tail' }).map(bar => bar.ts), [now - minute, now + minute]);
   upgraded.close();
 
   upgraded = open(options);
@@ -102,6 +111,7 @@ test('a daemon prunes legacy candles in bounded transactions and resumes after r
   assert.equal(count(), 1);
   assert.deepEqual(upgraded.candles({ asset: 'test:one' }).map(bar => bar.ts), [now]);
   assert.deepEqual(upgraded.candles({ asset: 'test:one', tf: '1d' }).map(bar => bar.ts), [now]);
+  assert.deepEqual(upgraded.candles({ asset: 'test:tail' }).map(bar => bar.ts), [now + minute]);
 });
 
 test('small retains its top kept-asset histories by views plus watched and held assets; other snapshots survive', t => {
