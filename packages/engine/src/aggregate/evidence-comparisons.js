@@ -1,4 +1,5 @@
 import { gzipSync, gunzipSync } from 'node:zlib';
+import { comparisonPacks } from './comparison-packs.js';
 
 const MAX_COMPARISONS = 65_536;
 
@@ -28,13 +29,34 @@ export function evidenceComparisons(store) {
     localId=excluded.localId,reporter=excluded.reporter,srcTs=excluded.srcTs,seq=excluded.seq
     WHERE (excluded.srcTs,excluded.seq)>(srcTs,seq)
       OR ((excluded.srcTs,excluded.seq)=(srcTs,seq) AND excluded.reporter<reporter)`);
-  const journal = comparisonJournal(store, {
+  const writes = {
     checks: row => putCheck.run(row.seq, row.market, row.reporter, row.srcTs, row.price),
     spots: row => putSpot.run(row.localId, row.reporter, row.market, row.srcTs, row.price, row.struck),
     last: row => putNewest.run(row.market, row.localId, row.reporter, row.srcTs, row.seq),
+  };
+  const packs = comparisonPacks(store, {
+    checks(row) {
+      const latest = current(row.market);
+      return latest?.reporter === row.reporter && Math.abs(row.srcTs - latest.srcTs) <= 30_000;
+    },
+    spots(row) {
+      const latest = current(row.market);
+      return latest?.localId === row.localId && latest.reporter === row.reporter;
+    },
+  });
+  const journal = comparisonJournal(store, writes, tables => {
+    const checks = tables.checks.current.values(), spots = tables.spots.current.values();
+    packs.append(
+      Array.from(checks).filter(row => !hasCheck.get(row.seq)),
+      Array.from(spots).filter(row => {
+        const saved = hasSpot.get(row.localId, row.reporter);
+        return !saved || saved.struck < row.struck;
+      }),
+    );
+    for (const row of tables.last.current.values()) writes.last(row);
   });
   const checks = journal.table('checks'), spots = journal.table('spots'), last = journal.table('last');
-  const matching = reader.prepare(`SELECT seq,price FROM engine_evidence_checks WHERE market=? AND reporter=?
+  const matching = reader.prepare(`SELECT seq,price,srcTs FROM engine_evidence_checks WHERE market=? AND reporter=?
     AND srcTs BETWEEN ? AND ? LIMIT 2`);
   const matchingChecks = reader.prepare('SELECT seq FROM engine_evidence_checks WHERE market=? AND srcTs>=? AND srcTs<?');
   const matchingSpots = reader.prepare('SELECT localId FROM engine_evidence_spots WHERE market=? AND srcTs>=? AND srcTs<?');
@@ -45,6 +67,7 @@ export function evidenceComparisons(store) {
     SELECT 1 FROM engine_last_spot h WHERE h.market=c.market AND h.localId=c.localId AND h.reporter=c.reporter)`);
   onPrune((_db, { now }) => {
     const cutoff = now - 2 * 3_600_000 - 30_000;
+    packs.expire(cutoff, writes);
     expireChecks.run(cutoff);
     expireSpots.run(cutoff);
   });
@@ -55,24 +78,34 @@ export function evidenceComparisons(store) {
     const pending = last.get(market), saved = newest.get(market);
     return pending && newer(pending, saved) ? pending : saved;
   };
+  function findSpot(market, localId, reporter, srcTs) {
+    const saved = spots.get(rowKey(localId, reporter)) ?? hasSpot.get(localId, reporter);
+    if (saved) return saved;
+    for (const row of packs.scan('spots', market, srcTs, srcTs)) {
+      if (row.localId === localId && row.reporter === reporter) return row;
+    }
+  }
 
   return {
     flushProjection: journal.flushProjection,
     check(row) {
       if (checks.get(row.seq) || hasCheck.get(row.seq)) return false;
+      for (const checked of packs.scan('checks', row.market, row.srcTs, row.srcTs)) {
+        if (checked.seq === row.seq) return false;
+      }
       checks.set(row.seq, row);
       return true;
     },
     spot(market, peer, local) {
       const key = rowKey(local.id, peer);
-      if (spots.get(key) || hasSpot.get(local.id, peer)) return false;
+      if (findSpot(market, local.id, peer, local.srcTs)) return false;
       const row = { localId: local.id, reporter: peer, market, srcTs: local.srcTs, price: local.price, struck: 0, seq: local.seq };
       spots.set(key, row);
       if (newer(row, current(market))) last.set(market, row);
       return true;
     },
-    strike(localId, reporter) {
-      const key = rowKey(localId, reporter), row = spots.get(key) ?? hasSpot.get(localId, reporter);
+    strike(market, local, reporter) {
+      const key = rowKey(local.id, reporter), row = findSpot(market, local.id, reporter, local.srcTs);
       if (!row || row.struck) return false;
       spots.set(key, { ...row, struck: 1 });
       return true;
@@ -95,6 +128,8 @@ export function evidenceComparisons(store) {
       for (const row of spots.values()) if (overlaps(row)) ids.add(-row.localId);
       for (const { seq } of matchingChecks.iterate(market, from, to)) ids.add(seq);
       for (const { localId } of matchingSpots.iterate(market, from, to)) ids.add(-localId);
+      for (const { seq } of packs.scan('checks', market, from, to - 1)) ids.add(seq);
+      for (const { localId } of packs.scan('spots', market, from, to - 1)) ids.add(-localId);
       return seq => ids.has(seq);
     },
     prices(market, reporter, from, to) {
@@ -105,8 +140,13 @@ export function evidenceComparisons(store) {
           if (result.length === 2) return result;
         }
       }
-      for (const { seq, price } of matching.iterate(market, reporter, from, to)) {
-        if (checks.get(seq)) continue;
+      const rows = matching.all(market, reporter, from, to);
+      for (const row of packs.scan('checks', market, from, to)) if (row.reporter === reporter) rows.push(row);
+      rows.sort((a, b) => a.srcTs - b.srcTs || a.seq - b.seq);
+      const seen = new Set();
+      for (const { seq, price } of rows) {
+        if (checks.get(seq) || seen.has(seq)) continue;
+        seen.add(seq);
         result.push(price);
         if (result.length === 2) break;
       }
@@ -117,7 +157,7 @@ export function evidenceComparisons(store) {
       for (const market of markets) {
         const row = current(market);
         if (row?.localId < 0 && newer(row, best)) {
-          const spot = spots.get(rowKey(row.localId, row.reporter)) ?? hasSpot.get(row.localId, row.reporter);
+          const spot = findSpot(market, row.localId, row.reporter, row.srcTs);
           if (spot) best = { ...row, price: spot.price };
         }
       }
@@ -125,7 +165,7 @@ export function evidenceComparisons(store) {
     },
   };
 }
-function comparisonJournal(store, writers) {
+function comparisonJournal(store, writers, pack) {
   const { transaction, inTransaction, writer, deferred, onRollback } = store;
   writer.exec(`CREATE TABLE IF NOT EXISTS engine_evidence_batches (
     id INTEGER PRIMARY KEY, data BLOB NOT NULL
@@ -147,8 +187,9 @@ function comparisonJournal(store, writers) {
     batches++;
   }
 
-  function compact() {
-    for (const { current, write } of Object.values(tables)) for (const row of current.values()) write(row);
+  function compact(archive) {
+    if (archive) pack(tables);
+    else for (const { current, write } of Object.values(tables)) for (const row of current.values()) write(row);
     drop.run();
   }
   function clear() {
@@ -159,8 +200,8 @@ function comparisonJournal(store, writers) {
   const queued = deferred.group('comparison evidence', () => {
     const rows = Object.values(tables);
     if (!rows.some(({ dirty }) => dirty.size)) return;
-    compacted = batches >= 11 || performance.now() - started >= 60_000 || size >= MAX_COMPARISONS / 2;
-    if (compacted) compact();
+    compacted = batches >= 23 || performance.now() - started >= 120_000 || size >= MAX_COMPARISONS / 2;
+    if (compacted) compact(true);
     else {
       const frame = Object.fromEntries(Object.entries(tables).map(([name, { dirty }]) => [name, [...dirty]]));
       append.run(gzipSync(JSON.stringify(frame), { level: 1 }));
@@ -201,7 +242,7 @@ function comparisonJournal(store, writers) {
     table,
     flushProjection() {
       if (inTransaction() || (!size && !batches)) return;
-      transaction(compact);
+      transaction(() => compact(false));
       clear();
     },
   };

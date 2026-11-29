@@ -330,7 +330,7 @@ export class MarketBook {
       this.spot.run({ ...spot, srcTs: local.srcTs, price: local.price }).changes
     if (newSpot && !segmentedSpot) this.lastSpot.run(market, local.id, row.reporter, local.srcTs, local.seq)
     if (difference > 0.03 + 1e-12) {
-      if (!unchecked || !(segmentedSpot ? comparison.strike(local.id, row.reporter) : this.firstStrike.run(spot).changes)) return
+      if (!unchecked || !(segmentedSpot ? comparison.strike(market, local, row.reporter) : this.firstStrike.run(spot).changes)) return
       const mute = this.noteCheck(row.reporter, true, now)
       this.recordStrike.run({ key: row.reporter, mute: mute ? now + DAY : 0, now })
       if (mute) this.resetStanding.run(now, row.reporter)

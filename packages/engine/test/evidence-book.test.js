@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -112,6 +112,40 @@ test('ordinary comparison evidence survives restart before its indexes are compa
   store.prune({ now: node.clock() })
   assert.equal(store.writer.prepare('SELECT count(*) AS n FROM engine_evidence_checks').get().n, 1)
   assert.deepEqual(store.checkedPrices(market, peer, start, start), ['10.01'])
+})
+
+test('comparison compaction appends packed rows and retains the last displayed evidence on expiry', t => {
+  const node = setup(t)
+  let { store } = node.open()
+  const start = node.clock()
+  const markets = Array.from({ length: 256 }, (_, i) => market + i)
+  store.writer.exec('PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE)')
+  for (let batch = 0; batch < 24; batch++) {
+    node.advance(5000)
+    store.transaction(() => {
+      for (const [i, id] of markets.entries()) {
+        const seq = i + batch * markets.length + 1
+        const srcTs = node.clock()
+        assert.ok(store.evidence.comparisons.check({ seq, market: id, price: '11', reporter: peer, srcTs }))
+        assert.ok(store.evidence.comparisons.spot(id, peer, { id: -seq, seq, price: '11', srcTs }))
+      }
+    })
+    store.flushObservations()
+  }
+  assert.equal(store.writer.prepare('SELECT count(*) AS n FROM engine_evidence_checks').get().n, 0)
+  assert.ok(store.writer.prepare('SELECT count(*) AS n FROM engine_evidence_packs').get().n > 0)
+  assert.ok(statSync(store.file + '-wal').size < 1280 * 1024)
+  node.close()
+  ;({ store } = node.open())
+  const id = markets[0], first = start + 5000, latest = node.clock()
+  assert.deepEqual(store.checkedPrices(id, peer, first, first), ['11'])
+  assert.equal(store.evidence.comparisons.latestSpot([id]).srcTs, latest)
+  assert.equal(store.evidence.comparisons.check({ seq: 1, market: id, price: '11', reporter: peer, srcTs: first }), false)
+  node.advance(3 * 3_600_000)
+  store.prune({ now: node.clock() })
+  assert.deepEqual(store.checkedPrices(id, peer, first, first), [])
+  assert.deepEqual(store.checkedPrices(id, peer, latest, latest), ['11'])
+  assert.equal(store.evidence.comparisons.latestSpot([id]).srcTs, latest)
 })
 
 test('the live receive path commits several envelopes together in receive order', async t => {
