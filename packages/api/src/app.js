@@ -6,7 +6,6 @@ import { windowsDirectory } from '@gator/net/src/private-file.js';
 import { RELAYS } from '@gator/bundle/src/relays.js';
 import { Social, lockIdentity, migrations as socialMigrations } from '@gator/social';
 import { openStore } from '@gator/store';
-import { fitBudget } from '../../store/src/prune.js';
 import { Engine, migrations as engineMigrations } from '@gator/engine';
 import { createIntel, migrations as intelMigrations } from '../../engine/src/intel/index.js';
 import { configureMirrors } from './sources.js';
@@ -87,7 +86,7 @@ export async function createGator(options = {}) {
   try {
     Object.assign(app, loadConfig(dataDir, options.config));
     const { config } = app;
-    const store = app.store = openStore({ file: join(dataDir, 'gator.db'), profile: config.profile,
+    const store = app.store = openStore({ file: join(dataDir, 'gator.db'), profile: config.profile, segmented: true, clock,
       migrations: [...socialMigrations, ...engineMigrations, ...intelMigrations, ...accountMigrations] });
     cleanups.push(named('store', () => store.close()));
     const wallet = await loadOrCreateKey(dataDir);
@@ -162,18 +161,19 @@ export async function createGator(options = {}) {
     await social.writeAgentFiles();
     const liveSize = store.reader.prepare(`SELECT (page_count - freelist_count) * page_size AS bytes
       FROM pragma_page_count, pragma_freelist_count, pragma_page_size`);
+    const liveBytes = () => liveSize.get().bytes + store.observationFileBytes();
     // The cap may never take more than half of the disk space that is still free (a 10 GiB large cap on a nearly
     // full disk): live pages plus half of the free space.
     app.storageCapBytes = () => {
       let free = NaN;
       try { const disk = statfsSync(dataDir); free = disk.bavail * disk.bsize; } catch {}
-      return storageCapBytes(app.config.storageCapMB, liveSize.get().bytes, free);
+      return storageCapBytes(app.config.storageCapMB, liveBytes(), free);
     };
     app.prune = () => {
       const cap = app.storageCapBytes();
       const result = store.prune({ now: clock(), profile: app.config.profile });
       // Leave 10% headroom so a busy network does not trigger a prune every minute.
-      if (result.liveBytes > cap * 0.9) store.transaction(db => fitBudget(db, cap * 0.9, clock()));
+      if (result.liveBytes > cap * 0.9) store.fitStorageBudget(cap * 0.9, clock());
     };
     const timer = setInterval(() => { try { app.prune(); } catch { process.emitWarning('Scheduled prune failed'); } }, HOUR);
     timer.unref();
@@ -181,7 +181,7 @@ export async function createGator(options = {}) {
     // Raw observations can arrive at ~10 MB/min on a busy network, so the hourly prune alone would overshoot a small
     // cap by hundreds of MB. Check the live size every minute and prune early.
     app.checkBudget = () => {
-      if (liveSize.get().bytes > app.storageCapBytes() * 0.95) app.prune();
+      if (liveBytes() > app.storageCapBytes() * 0.95) app.prune();
     };
     const budgetTimer = setInterval(() => { try { app.checkBudget(); } catch { process.emitWarning('Storage check failed'); } }, MINUTE);
     budgetTimer.unref();

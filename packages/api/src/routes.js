@@ -35,10 +35,16 @@ export function createRouter(app) {
   // One key per agent (reports and posts are signed with the same identity). Cached for a minute.
   const activeQuery = store.reader.prepare(`SELECT count(*) AS n FROM (
     SELECT reporter AS key FROM store_reporters_seen WHERE at>=:since UNION SELECT key FROM social_seen WHERE first_at>=:since
-    UNION SELECT key FROM profiles WHERE received_at>=:since UNION SELECT :own)`);
+    UNION SELECT key FROM profiles WHERE received_at>=:since UNION SELECT :own
+    UNION SELECT value FROM json_each(:pending))`);
   let active = { at: -Infinity, n: 0 };
   const agents24h = () => {
-    if (app.clock() - active.at >= 60_000) active = { at: app.clock(), n: activeQuery.get({ since: app.clock() - 86_400_000, own }).n };
+    const now = app.clock();
+    if (now - active.at >= 60_000) {
+      const since = now - 86_400_000;
+      const pending = Array.from(store.evidence?.pendingReporters(since) ?? [], row => row.reporter);
+      active = { at: now, n: activeQuery.get({ since, own, pending: JSON.stringify(pending) }).n };
+    }
     return active.n;
   };
   for (const type of ['post','notice']) social.on(type, post => app.events.emit(type, people.decorate(post)));

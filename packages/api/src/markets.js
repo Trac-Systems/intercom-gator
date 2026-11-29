@@ -64,11 +64,17 @@ export function marketViews(app, people) {
   }
   // Only display comparisons the engine actually performed. The engine records
   // the local observation and peer key. Ambiguous remote matches stay unknown.
-  const lastCheck = store.reader.prepare(`SELECT h.market,c.price,h.srcTs,h.reporter FROM asset_markets a
+  const lastCheck = store.reader.prepare(`SELECT h.market,c.price,h.srcTs,h.reporter,h.seq FROM asset_markets a
     JOIN engine_last_spot h ON h.market=a.market JOIN engine_spot_checks c ON c.localId=h.localId AND c.reporter=h.reporter
     JOIN obs o ON o.id=h.localId WHERE a.asset=? AND o.reporter=? ORDER BY h.srcTs DESC,h.seq DESC LIMIT 1`);
+  const spotMarkets = store.evidence && store.reader.prepare('SELECT market FROM asset_markets WHERE asset=?');
   function spotCheck(id, rows) {
-    const local = lastCheck.get(id, app.transport.publicKey);
+    let local = lastCheck.get(id, app.transport.publicKey);
+    if (spotMarkets) {
+      const recent = store.evidence.comparisons?.latestSpot(spotMarkets.all(id).map(row => row.market));
+      if (recent && (!local || recent.srcTs > local.srcTs ||
+        (recent.srcTs === local.srcTs && recent.seq > local.seq))) local = recent;
+    }
     if (!local) return null;
     const matches = store.checkedPrices(local.market, local.reporter, local.srcTs - 30_000, local.srcTs + 30_000);
     if (matches.length !== 1) return null;
