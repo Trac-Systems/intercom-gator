@@ -20,7 +20,7 @@ export const MARKET_POLICY = Object.freeze({
 
 /** @param {import('./database.js').StoreDatabase} db */
 export function marketAccessors(db) {
-  const { writer, reader, transaction, evidence, deferred } = db;
+  const { writer, reader, transaction, inTransaction, evidence, deferred } = db;
   const ranks = assetRanks(db);
   // Join the indexed inputs directly. A LEFT JOIN on the union view would
   // materialize every price even for a single-asset lookup.
@@ -115,15 +115,28 @@ export function marketAccessors(db) {
     name=excluded.name, category=excluded.category, kind=excluded.kind${deferred ? '' : ', rank=excluded.rank'}
     WHERE (symbol,name,category,kind${deferred ? '' : ',rank'})
       IS NOT (excluded.symbol,excluded.name,excluded.category,excluded.kind${deferred ? '' : ',excluded.rank'})`);
-  const marketWrite = writer.prepare(`INSERT INTO markets(id,kind,exchange,chain,base,quote,instrument,
-    volume24h,funding,openInterest,oiChange24h) VALUES (?,?,?,?,?,?,?,?,?,?,?)
-    ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, exchange=excluded.exchange, chain=excluded.chain,
-    base=excluded.base, quote=excluded.quote, instrument=excluded.instrument, volume24h=excluded.volume24h,
-    funding=excluded.funding, openInterest=excluded.openInterest, oiChange24h=excluded.oiChange24h
-    WHERE (kind,exchange,chain,base,quote,instrument,volume24h,funding,openInterest,oiChange24h)
-      IS NOT (excluded.kind,excluded.exchange,excluded.chain,excluded.base,excluded.quote,excluded.instrument,
-        excluded.volume24h,excluded.funding,excluded.openInterest,excluded.oiChange24h)`);
-  const rebind = writer.prepare('UPDATE markets SET base=?1,quote=?2 WHERE id=?3 AND (base,quote) IS NOT (?1,?2)');
+  const marketFields = ['kind','exchange','chain','base','quote','instrument','volume24h','funding','openInterest','oiChange24h'];
+  const insertMarket = writer.prepare(`INSERT INTO markets(id,${marketFields}) VALUES (?,?,?,?,?,?,?,?,?,?,?)`);
+  const existingMarket = writer.prepare('SELECT * FROM markets WHERE id=?');
+  const updateMarkets = new Map();
+  function updateMarket(id, current, fields, values) {
+    const changed = fields.filter((field, i) => current[field] !== values[i]);
+    if (!changed.length) return 0;
+    const columns = changed.join(',');
+    let update = updateMarkets.get(columns);
+    if (!update) {
+      // SQLite can dirty a secondary index whenever its columns appear in SET.
+      // Name just the changed fields, including for base-only CEX rebindings.
+      const setters = changed.map(field => field + '=?').join(',');
+      const placeholders = changed.map(() => '?').join(',');
+      update = writer.prepare(`UPDATE markets SET ${setters} WHERE id=? AND
+        (${columns}) IS NOT (${placeholders})`);
+      if (updateMarkets.size >= 64) updateMarkets.delete(updateMarkets.keys().next().value);
+      updateMarkets.set(columns, update);
+    }
+    const bindings = changed.map(field => values[fields.indexOf(field)]);
+    return update.run(...bindings, id, ...bindings).changes;
+  }
   const link = writer.prepare('INSERT INTO asset_markets VALUES (?,?) ON CONFLICT DO NOTHING');
   const savePrice = writer.prepare(`INSERT INTO prices(asset,price,at,change1h,change24h,change7d,
     volume24h,marketCap,fdv,trust,agents,exchanges,trending,floor,floorCurrency) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
@@ -285,9 +298,22 @@ export function marketAccessors(db) {
     flushMarketProjection() { projected?.materialize(); },
     upsertMarket({ id, kind, exchange = null, chain = null, base, quote, instrument = 'spot',
       volume24h = null, funding = null, openInterest = null, oiChange24h = null }) {
-      marketWrite.run(id, kind, exchange, chain, base, quote, instrument, volume24h, funding, openInterest, oiChange24h);
+      const values = [kind, exchange, chain, base, quote, instrument, volume24h, funding, openInterest, oiChange24h];
+      const write = () => {
+        const current = existingMarket.get(id);
+        if (current) updateMarket(id, current, marketFields, values);
+        else insertMarket.run(id, ...values);
+      };
+      if (inTransaction()) write();
+      else transaction(write);
     },
-    rebindMarketPair: (id, base, quote) => rebind.run(base, quote, id).changes,
+    rebindMarketPair(id, base, quote) {
+      const write = () => {
+        const current = existingMarket.get(id);
+        return current ? updateMarket(id, current, ['base','quote'], [base, quote]) : 0;
+      };
+      return inTransaction() ? write() : transaction(write);
+    },
     getMarket: id => market.get(id),
     linkAssetMarket: (asset, market) => link.run(asset, market).changes,
     marketsForAsset: id => linked.all(id),

@@ -21,6 +21,26 @@ test('an identical price snapshot leaves the WAL empty and a same-time classific
   assert.equal(s.getAsset(asset).visibility, 'dust');
 });
 
+test('changing the base of existing markets leaves venue and quote index pages clean', t => {
+  const s = fixture(t, { segmented: true });
+  const market = i => ({ id: 'cex:fixture:coin-' + i + '-USD', kind: 'cex', exchange: 'fixture',
+    base: 'seed:coin-' + i, quote: 'fiat:USD' });
+  s.writer.exec('CREATE INDEX engine_quote_markets ON markets(quote); PRAGMA wal_autocheckpoint=0');
+  s.transaction(() => {
+    for (let i = 0; i < 4096; i++) s.upsertMarket(market(i));
+  });
+  s.writer.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+  for (let batch = 0; batch < 16; batch++) s.transaction(() => {
+    for (let i = 0; i < 256; i++) {
+      const n = (i * 197 + batch * 3571) % 4096;
+      s.upsertMarket({ ...market(n), base: 'test:coin-' + n });
+    }
+  });
+  assert.ok(statSync(s.file + '-wal').size < 5 * 1024 ** 2);
+  assert.deepEqual({ ...s.getMarket(market(0).id) }, { ...market(0), base: 'test:coin-0',
+    chain: null, instrument: 'spot', volume24h: null, funding: null, openInterest: null, oiChange24h: null });
+});
+
 function seed(s) {
   s.trackMarketActivity(() => 5, s.onPrune);
   for (const [rank, symbol, name, price, change24h] of [
