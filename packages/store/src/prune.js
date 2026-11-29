@@ -1,4 +1,4 @@
-import { comparisonHistory } from './comparison-history.js';
+import { COMPARISON_GRACE_MS, comparisonHistory } from './comparison-history.js';
 import { archiveWriter } from './observation-archive.js';
 import { DAY, MINUTE } from './candles.js';
 import { candlePacksFor } from './candle-packs.js';
@@ -28,6 +28,8 @@ function liveBytes(db) {
 export const RAW_AGE = 2 * 60 * MINUTE;
 const BATCH = 2048;
 const PRESSURE_BATCH = 256;
+const LEGACY_ROWS_PER_PASS = 16;
+const COMPARISON_PACKS_PER_PASS = 4;
 const VACUUM_PAGES = 1024;
 const VACUUM_RESERVE_BYTES = 64 * 1024 ** 2;
 // Leave room for the next sampling/maintenance interval below the 3 GB raw evidence target (300 MB until v0.1.3; the
@@ -71,7 +73,7 @@ function removeRaw(db, before, limit, preserveFrom) {
 // Once wholly unreferenced spans are exhausted, a latest pointer still needs its current
 // receipt. Its unchecked tail can make room without changing the row ID, price or freshness.
 function relieveRaw(db, target, now, limit) {
-  const cutoff = Math.max(0, now - RAW_AGE - 30_000);
+  const cutoff = Math.max(0, now - RAW_AGE - COMPARISON_GRACE_MS);
   const removed = removeRaw(db, now + 1, limit, cutoff);
   let count = removed;
   const q = rawQueries(db);
@@ -88,11 +90,12 @@ function relieveRaw(db, target, now, limit) {
   return { removed, worked: count, full: count === limit };
 }
 
-function expireObservations(db, now, limit) {
+function expireObservations(db, now, limit, comparisonLimit) {
   const cutoff = Math.max(0, now - RAW_AGE);
   rawQueries(db).floor.run({ cutoff });
-  comparisonHistory(db).expire(Math.max(0, cutoff - 30_000));
-  return removeRaw(db, Math.max(0, cutoff - 30_000), limit);
+  const before = Math.max(0, cutoff - COMPARISON_GRACE_MS);
+  comparisonHistory(db).expire(before, comparisonLimit);
+  return removeRaw(db, before, limit);
 }
 
 // Protect both persisted visibility and its one-hour freshness limit at the time of pruning.
@@ -207,7 +210,7 @@ export function pruneAccessors({ writer, transaction, profile: defaultProfile, c
   function rawPass(now) {
     if (evidence) {
       nextRawPass = now + MINUTE;
-      return expireObservations(writer, now, 16);
+      return expireObservations(writer, now, LEGACY_ROWS_PER_PASS, COMPARISON_PACKS_PER_PASS);
     }
     const started = performance.now(), limit = slice;
     let removed = expireObservations(writer, now, limit), worked = removed;
@@ -293,7 +296,9 @@ export function pruneAccessors({ writer, transaction, profile: defaultProfile, c
     maintainObservations(now) {
       if (nextRawPass === null) { nextRawPass = now + MINUTE; nextLegacySlice = now + 5000; return; }
       if (evidence && now >= nextLegacySlice) {
-        transaction(() => expireObservations(writer, now, 16));
+        // A legacy database can hold many expired comparison packs and their
+        // key rows. Reclaim them alongside raw spans without a startup burst.
+        transaction(() => expireObservations(writer, now, LEGACY_ROWS_PER_PASS, COMPARISON_PACKS_PER_PASS));
         nextLegacySlice = now + 5000;
       }
       if (now < nextRawPass) return;

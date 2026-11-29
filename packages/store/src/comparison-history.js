@@ -6,6 +6,7 @@ import { previousTick, receipts } from './observation-codec.js';
 // and timestamps needed to match late peer claims for the rest of the two-hour window.
 const pairKey = (market, reporter) => createHash('sha256').update(JSON.stringify([market, reporter])).digest().subarray(0, 8);
 const historyByDb = new WeakMap();
+export const COMPARISON_GRACE_MS = 30_000;
 
 export function comparisonHistory(db) {
   if (historyByDb.has(db)) return historyByDb.get(db);
@@ -14,12 +15,15 @@ export function comparisonHistory(db) {
   const insert = db.prepare('INSERT INTO store_obs_comparisons(firstTs,lastTs,data) VALUES (?,?,?)');
   const link = db.prepare('INSERT OR IGNORE INTO store_obs_comparison_keys VALUES (?,?)');
   const candidates = db.prepare(`SELECT b.data FROM store_obs_comparison_keys k JOIN store_obs_comparisons b ON b.id=k.batch
-    WHERE k.pair=? AND b.firstTs<=? AND b.lastTs>=?`);
+    WHERE k.pair=? AND b.firstTs<=?
+    AND b.lastTs>=max(?,(SELECT obsFrom-${COMPARISON_GRACE_MS} FROM store_retention))`);
   const span = db.prepare(`SELECT o.id,market,reporter,coalesce(lastTs,srcTs) AS srcTs,at,
     coalesce(seq,id) AS seq,price,bid,ask,ordinal,ticks,archive,archiveOffset,archiveLength
     FROM obs o LEFT JOIN store_obs_slice s ON s.obsId=o.id WHERE o.id=?`);
   const read = archiveReader(db);
   const expire = db.prepare('DELETE FROM store_obs_comparisons WHERE lastTs<?');
+  const expireBatch = db.prepare(`DELETE FROM store_obs_comparisons WHERE id IN
+    (SELECT id FROM store_obs_comparisons WHERE lastTs<? ORDER BY lastTs,id LIMIT ?)`);
 
   function save(headers, parts, length, first, last) {
     const meta = Buffer.from(JSON.stringify(headers));
@@ -34,7 +38,10 @@ export function comparisonHistory(db) {
   const history = {
     // This bound is transactional. A caller can roll back an entire prune.
     overlaps(at) { return at <= archived.get().archivedThrough; },
-    expire(cutoff) { expire.run(cutoff); },
+    expire(cutoff, limit) {
+      if (limit === undefined) expire.run(cutoff);
+      else expireBatch.run(cutoff, limit);
+    },
     preserveReceipts(rows, cutoff) {
       let headers = [], first = Infinity, last = 0;
       function flush() {

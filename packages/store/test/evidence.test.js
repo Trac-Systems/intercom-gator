@@ -3,6 +3,7 @@ import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { gzipSync } from 'node:zlib';
+import { comparisonHistory } from '../src/comparison-history.js';
 import { RAW_AGE } from '../src/prune.js';
 import { storeOpener } from './fixture.js';
 
@@ -84,6 +85,35 @@ test('byte pressure can unlink full evidence while preserving late comparison pr
   assert.equal(s.nearestObservation(market, 'self', now - 10_000, 0).price, '1.001');
   assert.equal(s.nearestObservation(market, 'self', now - 10_000, 0, true).price, '1.001');
   assert.equal(s.insertObservations([row(now - 10_000, '3')]), 0);
+});
+
+test('legacy comparison packs expire logically on the first pass and are reclaimed in bounded writes', t => {
+  const open = storeOpener(t), old = open();
+  const expiredAt = 60_000, liveAt = 150_000, now = RAW_AGE + liveAt;
+  const prepareRows = at => Array.from({ length: 256 }, (_, i) =>
+    row(at, '1', { reporter: 'peer-' + i, seq: i + 1 }));
+  const archive = comparisonHistory(old.writer);
+  old.transaction(() => {
+    for (let i = 0; i < 20; i++) archive.preserveReceipts(prepareRows(expiredAt + i), 0);
+    archive.preserveReceipts(prepareRows(liveAt), 0);
+  });
+  old.close();
+
+  const store = open({ segmented: true, clock: () => now });
+  const { writer } = store;
+  const count = writer.prepare('SELECT count(*) AS n FROM store_obs_comparisons');
+  const legacy = comparisonHistory(writer);
+  const matches = at => [...legacy.matches(market, 'peer-0', at, 0)];
+  assert.equal(matches(expiredAt + 19).length, 1);
+  writer.exec('PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE)');
+  store.maintainObservations(now);
+  store.maintainObservations(now + 5000);
+  assert.equal(count.get().n, 17);
+  assert.equal(matches(expiredAt + 19).length, 0);
+  assert.equal(matches(liveAt).length, 1);
+  assert.ok(statSync(store.file + '-wal').size < 256 * 1024);
+  for (let i = 2; i <= 5; i++) store.maintainObservations(now + i * 5000);
+  assert.equal(count.get().n, 1);
 });
 
 test('startup skips an unfinished or corrupt bucket and replays report counts after an interrupted flush', t => {
