@@ -24,6 +24,10 @@ export function segmentObservations(db, legacy, clock) {
     id INTEGER PRIMARY KEY CHECK(id=1), seq INTEGER NOT NULL
   ) STRICT;`);
   const state = writer.prepare('SELECT obsFrom,seq,archivedThrough FROM store_retention,store_obs_clock');
+  // The legacy writer never extended a span beyond OBS_SPAN_MS. A timestamp
+  // above this indexed bound cannot match or extend any of the upgrade rows.
+  const legacyTail = writer.prepare('SELECT max(srcTs) AS at FROM obs').get().at;
+  const legacyUntil = legacyTail === null ? -Infinity : legacyTail + OBS_SPAN_MS;
   const save = writer.prepare('UPDATE store_obs_clock SET seq=max(seq,?)');
   const seqWrite = deferred.group('receipt sequence', seq => save.run(seq));
   const reserve = writer.prepare(`INSERT INTO store_evidence_ids VALUES (1,?)
@@ -47,6 +51,7 @@ export function segmentObservations(db, legacy, clock) {
   if (files.maxSeq > Math.max(initialState.seq, reserved)) reserve.run(files.maxSeq);
   files.discardCorrupt();
   let unsealed = [], unsealedBytes = 0;
+  let archivedThrough = initialState.archivedThrough;
   let capped = false;
   const recovered = new Map();
 
@@ -189,6 +194,7 @@ export function segmentObservations(db, legacy, clock) {
       }
     }
     // Keep archived and pre-upgrade comparisons readable until their existing expiry.
+    if (ts - distance > Math.max(legacyUntil, archivedThrough)) return best && asReceipt(best, current);
     const old = legacy.nearestObservation(market, reporter, ts, distance, pin && !best);
     if (old && (!best || Math.abs(old.srcTs - ts) < distance ||
         (Math.abs(old.srcTs - ts) === distance && old.seq > best.seq))) {
@@ -208,7 +214,9 @@ export function segmentObservations(db, legacy, clock) {
   function insertObservations(rows, onAccepted) {
     prepareIngest();
     return transaction(() => {
-      const { obsFrom, archivedThrough } = state.get();
+      const saved = state.get();
+      const { obsFrom } = saved;
+      archivedThrough = Math.max(archivedThrough, saved.archivedThrough);
       const stamp = clock(), initial = seq;
       const markets = new Set(), reports = new Map();
       onRollback(() => { seq = initial; });
@@ -222,7 +230,8 @@ export function segmentObservations(db, legacy, clock) {
         }
         const row = { market, reporter, srcTs, at: integer(input.at ?? stamp, 'at'), seq: seq + 1 };
         for (const name of fields) row[name] = name !== 'price' && input[name] == null ? null : decimal(input[name], name);
-        const old = recentPair(market, reporter) ?? legacy.latestObservation(market, reporter);
+        const old = recentPair(market, reporter) ??
+          (srcTs <= legacyUntil ? legacy.latestObservation(market, reporter) : undefined);
         if (old?.srcTs === srcTs) continue;
         if ((srcTs < (old?.srcTs ?? 0) || srcTs <= archivedThrough) &&
             nearestObservation(market, reporter, srcTs, 0)) continue;
@@ -323,6 +332,7 @@ export function segmentObservations(db, legacy, clock) {
       if (pressure) comparisonHistory(writer).preserveReceipts(preserve(), cutoff - 30_000);
       else for (const _row of preserve()) {}
     }));
+    archivedThrough = state.get().archivedThrough;
     const expiredResets = transaction(() => {
       expireRetired.run(now - DAY);
       return expireReset.all(now - DAY);
