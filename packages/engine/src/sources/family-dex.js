@@ -99,7 +99,7 @@ export class FamilyDex {
     this.setStage = db.prepare('UPDATE engine_family_candidates SET stage=?,token0=?,token1=?,extra=?,due=? WHERE chain=? AND pool=?')
     this.setDue = db.prepare('UPDATE engine_family_candidates SET due=?,funded=? WHERE chain=? AND pool=?')
     this.setExtra = db.prepare('UPDATE engine_family_candidates SET extra=? WHERE chain=? AND pool=?')
-    this.price = db.prepare('SELECT priceReal,trust FROM prices WHERE asset=? AND at>=? AND priceReal>0')
+    this.price = engine.store.reader.prepare('SELECT priceReal,trust FROM prices WHERE asset=? AND at>=? AND priceReal>0')
     this.known = db.prepare('SELECT * FROM pools WHERE chain=? AND pool=?')
     this.depth = db.prepare('UPDATE pools SET liquidity=? WHERE chain=? AND pool=?')
     this.trim = db.prepare(`DELETE FROM engine_family_candidates WHERE chain=? AND funded=0 AND pool IN (

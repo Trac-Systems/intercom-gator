@@ -9,7 +9,6 @@ export function supplyValidity(engine, local) {
   const { store, registry, book, clock } = engine
   const del = store.writer.prepare("DELETE FROM claims WHERE asset=? AND kind='supply' AND reporter='local-supply'")
   const clear = store.writer.prepare('UPDATE engine_asset_data SET supply=NULL WHERE asset=? AND supply=?')
-  const clearPrice = store.writer.prepare('UPDATE prices SET marketCap=NULL WHERE asset=?')
   let deadline = Infinity, timer, signal
 
   function invalidate(id, matches) {
@@ -20,7 +19,7 @@ export function supplyValidity(engine, local) {
       del.run(id)
       if (asset?.supply === value) {
         clear.run(id, value)
-        clearPrice.run(id)
+        store.clearPriceMarketCap(id)
       }
     })
     if (asset?.supply === value) asset.supply = null

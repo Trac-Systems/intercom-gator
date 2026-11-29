@@ -37,7 +37,7 @@ export class MoveSource {
     this.count = db.prepare('SELECT count(*) AS n FROM engine_move_candidates WHERE chain=? AND due=0')
     this.update = db.prepare('UPDATE engine_move_candidates SET due=?,funded=? WHERE chain=? AND pool=?')
     this.depth = db.prepare('UPDATE pools SET liquidity=? WHERE chain=? AND pool=?')
-    this.assetPrice = db.prepare('SELECT priceReal,trust FROM prices WHERE asset=? AND priceReal>0 AND at>=?')
+    this.assetPrice = engine.store.reader.prepare('SELECT priceReal,trust FROM prices WHERE asset=? AND priceReal>0 AND at>=?')
     this.trade = db.prepare('INSERT OR IGNORE INTO engine_move_swaps VALUES (?,?,?,?,?,?)')
     this.volume = db.prepare('SELECT sum(a) AS a,sum(b) AS b FROM engine_move_swaps WHERE chain=? AND pool=? AND at>? AND at<=?')
     this.expire = db.prepare('DELETE FROM engine_move_swaps WHERE chain=? AND at<=?')

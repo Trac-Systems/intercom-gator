@@ -34,7 +34,7 @@ export class TronSource {
     this.backlog = db.prepare('SELECT count(*) AS n FROM engine_tron_candidates WHERE due=0')
     this.candidate = db.prepare('SELECT * FROM engine_tron_candidates WHERE pool=?')
     this.update = db.prepare('UPDATE engine_tron_candidates SET due=?, funded=? WHERE pool=?')
-    this.price = db.prepare('SELECT priceReal,trust FROM prices WHERE asset=? AND at>=? AND priceReal>0')
+    this.price = engine.store.reader.prepare('SELECT priceReal,trust FROM prices WHERE asset=? AND at>=? AND priceReal>0')
     this.pool = db.prepare("SELECT * FROM pools WHERE chain='tron' AND pool=?")
     this.depth = db.prepare("UPDATE pools SET liquidity=? WHERE chain='tron' AND pool=?")
     this.trim = db.prepare(`DELETE FROM engine_tron_candidates WHERE funded=0 AND pool IN (

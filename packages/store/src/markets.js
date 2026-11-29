@@ -3,6 +3,7 @@ import { isSummaryTab, summaryRows } from './market-tabs.js';
 import { decimal, integer, page } from './values.js';
 import { assetRanks } from './asset-ranks.js';
 import { marketProjection } from './market-projection.js';
+import { priceProjection } from './price-projection.js';
 
 /** Shared limits for market lists, retention and book admission. All ages are milliseconds. */
 export const MARKET_POLICY = Object.freeze({
@@ -17,27 +18,30 @@ export const MARKET_POLICY = Object.freeze({
   unprovenTotal: 2000,
 });
 
-const expired = `p.at < list_clock.now - ${MARKET_POLICY.maxPriceAge}`;
-// Every row in a page and its counts use the same clock reading, including on a slow scan.
-const assetsAt = time => ` FROM main.assets a LEFT JOIN prices p ON p.asset=a.id
-  LEFT JOIN store_market_list s ON s.asset=a.id CROSS JOIN (SELECT ${time} AS now) list_clock`;
-const joined = assetsAt('?');
-const sorts = {
-  rank: 'a.rank', symbol: 'a.symbol COLLATE NOCASE', name: 'a.name COLLATE NOCASE', price: 'p.priceReal',
-  change1h: 'p.change1h', change24h: 'p.change24h', change7d: 'p.change7d',
-  volume24h: 'p.volume24h', marketCap: 'p.marketCap', fdv: 'p.fdv', trending: 'p.trending', views: 'a.views',
-};
-const mover = `coalesce(p.trust,'') <> 'red' AND p.volume24h >= ${MARKET_POLICY.moverMinVolumeUsd}`;
-const tabs = {
-  all: "a.kind='token'", nfts: "a.kind='nft'", watch: 'a.id IN (SELECT asset FROM watchlist)',
-  trending: "a.kind='token' AND p.trending IS NOT NULL",
-  gainers: `a.kind='token' AND p.change24h > 0 AND ${mover}`, losers: `a.kind='token' AND p.change24h < 0 AND ${mover}`,
-};
-
 /** @param {import('./database.js').StoreDatabase} db */
 export function marketAccessors(db) {
   const { writer, reader, transaction, evidence, deferred } = db;
   const ranks = assetRanks(db);
+  // Join the indexed inputs directly. A LEFT JOIN on the union view would
+  // materialize every price even for a single-asset lookup.
+  const priceColumn = name => deferred ? `(CASE WHEN d.asset IS NULL THEN p.${name} ELSE d.${name} END)` : 'p.' + name;
+  const assetsAt = time => ` FROM main.assets a LEFT JOIN main.prices p ON p.asset=a.id
+    ${deferred ? 'LEFT JOIN price_buffer.price_deltas d ON d.asset=a.id' : ''}
+    LEFT JOIN store_market_list s ON s.asset=a.id CROSS JOIN (SELECT ${time} AS now) list_clock`;
+  const joined = assetsAt('?');
+  const sorts = {
+    rank: 'a.rank', symbol: 'a.symbol COLLATE NOCASE', name: 'a.name COLLATE NOCASE', views: 'a.views',
+    price: priceColumn('priceReal'), change1h: priceColumn('change1h'), change24h: priceColumn('change24h'),
+    change7d: priceColumn('change7d'), volume24h: priceColumn('volume24h'), marketCap: priceColumn('marketCap'),
+    fdv: priceColumn('fdv'), trending: priceColumn('trending'),
+  };
+  const mover = `coalesce(${priceColumn('trust')},'') <> 'red' AND ${sorts.volume24h} >= ${MARKET_POLICY.moverMinVolumeUsd}`;
+  const tabs = {
+    all: "a.kind='token'", nfts: "a.kind='nft'", watch: 'a.id IN (SELECT asset FROM watchlist)',
+    trending: `a.kind='token' AND ${sorts.trending} IS NOT NULL`,
+    gainers: `a.kind='token' AND ${sorts.change24h} > 0 AND ${mover}`,
+    losers: `a.kind='token' AND ${sorts.change24h} < 0 AND ${mover}`,
+  };
   // A derived list index. Existing stores start without standing evidence until the book refreshes them.
   writer.exec(`CREATE TABLE IF NOT EXISTS store_market_list (
     asset TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE, firstSeen INTEGER NOT NULL, lastObserved INTEGER,
@@ -46,11 +50,17 @@ export function marketAccessors(db) {
   ) STRICT, WITHOUT ROWID`);
   let clock = Date.now, tracking = false;
   const register = writer.prepare('INSERT OR IGNORE INTO store_market_list(asset,firstSeen) VALUES (?,?)');
+  let snapshots;
+  if (deferred) writer.function('segment_price_at', asset => snapshots.get(asset)?.at ?? null);
+  const removePrice = writer.prepare('DELETE FROM prices WHERE asset=?');
+  const removeNewerPrice = writer.prepare('DELETE FROM prices WHERE asset=? AND at>?');
+  const clearMarketCap = writer.prepare('UPDATE prices SET marketCap=NULL WHERE asset=? AND marketCap IS NOT NULL');
   const activity = writer.prepare(`INSERT INTO store_market_list(asset,firstSeen,lastObserved) VALUES (:asset,:at,:at)
     ON CONFLICT(asset) DO UPDATE SET lastObserved=excluded.lastObserved,forgotten=0
     WHERE lastObserved IS NULL OR excluded.lastObserved>lastObserved`);
   const saveVisibility = writer.prepare(`INSERT INTO store_market_list(asset,firstSeen,lastObserved,visibility,staleSince)
-    SELECT :asset,:at,:lastObserved,:visibility,:staleSince FROM prices WHERE asset=:asset AND at=:at
+    SELECT :asset,:at,:lastObserved,:visibility,:staleSince
+    ${deferred ? 'WHERE :at=segment_price_at(:asset)' : 'FROM prices WHERE asset=:asset AND at=:at'}
     ON CONFLICT(asset) DO UPDATE SET lastObserved=max(coalesce(lastObserved,0),excluded.lastObserved),
     forgotten=CASE WHEN excluded.lastObserved>coalesce(lastObserved,0) THEN 0 ELSE forgotten END,
     visibility=excluded.visibility,staleSince=excluded.staleSince
@@ -72,17 +82,20 @@ export function marketAccessors(db) {
   }
   const projectedVisibility = projected ? 'segment_visibility(a.id,s.visibility)' : 's.visibility';
   const projectedStale = projected ? 'segment_stale_since(a.id,s.staleSince)' : 's.staleSince';
-  const visibility = `CASE WHEN p.at IS NULL THEN 'unconfirmed' WHEN ${expired} THEN 'stale'
+  const atPrice = priceColumn('at');
+  const expired = `${atPrice} < list_clock.now - ${MARKET_POLICY.maxPriceAge}`;
+  const visibility = `CASE WHEN ${atPrice} IS NULL THEN 'unconfirmed' WHEN ${expired} THEN 'stale'
     ELSE coalesce(${projectedVisibility},'unconfirmed') END`;
-  const staleSince = `CASE WHEN p.at IS NULL THEN NULL WHEN ${expired}
-    THEN min(coalesce(${projectedStale},p.at+${MARKET_POLICY.maxPriceAge}),p.at+${MARKET_POLICY.maxPriceAge})
+  const staleSince = `CASE WHEN ${atPrice} IS NULL THEN NULL WHEN ${expired}
+    THEN min(coalesce(${projectedStale},${atPrice}+${MARKET_POLICY.maxPriceAge}),${atPrice}+${MARKET_POLICY.maxPriceAge})
     ELSE ${projectedStale} END`;
   const effectiveRank = deferred ? 'segment_asset_rank(a.id,a.rank)' : sorts.rank;
   const assetColumns = deferred
     ? `a.id,a.chain,a.address,a.symbol,a.name,a.category,${effectiveRank} AS rank,a.views,a.kind`
     : 'a.*';
-  const columns = `${assetColumns}, p.price, p.priceReal, p.at, p.change1h, p.change24h, p.change7d,
-    p.volume24h, p.marketCap, p.fdv, p.trust, p.agents, p.exchanges, p.trending, p.floor, p.floorCurrency,
+  const priceColumns = ['price','priceReal','at','change1h','change24h','change7d','volume24h','marketCap',
+    'fdv','trust','agents','exchanges','trending','floor','floorCurrency'];
+  const columns = `${assetColumns}, ${priceColumns.map(name => priceColumn(name) + ' AS ' + name).join(',')},
     ${visibility} AS visibility, ${staleSince} AS staleSince`;
   const hasMoveAlerts = writer.prepare("SELECT 1 FROM sqlite_schema WHERE name='api_move_alerts'").get();
   const protectedAsset = `a.id IN (SELECT asset FROM watchlist UNION SELECT asset FROM portfolio
@@ -118,19 +131,20 @@ export function marketAccessors(db) {
     change24h=excluded.change24h, change7d=excluded.change7d, volume24h=excluded.volume24h,
     marketCap=excluded.marketCap, fdv=excluded.fdv, trust=excluded.trust, agents=excluded.agents,
     exchanges=excluded.exchanges, trending=excluded.trending, floor=excluded.floor,
-    floorCurrency=excluded.floorCurrency WHERE excluded.at >= prices.at
-      AND (price,at,change1h,change24h,change7d,volume24h,marketCap,fdv,trust,agents,exchanges,trending,floor,floorCurrency)
+    floorCurrency=excluded.floorCurrency WHERE ${deferred ? '' : 'excluded.at >= prices.at AND'}
+      (price,at,change1h,change24h,change7d,volume24h,marketCap,fdv,trust,agents,exchanges,trending,floor,floorCurrency)
       IS NOT (excluded.price,excluded.at,excluded.change1h,excluded.change24h,excluded.change7d,excluded.volume24h,
         excluded.marketCap,excluded.fdv,excluded.trust,excluded.agents,excluded.exchanges,excluded.trending,
         excluded.floor,excluded.floorCurrency)`);
+  if (deferred) snapshots = priceProjection(db, savePrice, removePrice);
   const asset = reader.prepare('SELECT ' + columns + joined + ' WHERE a.id = ?');
   const view = writer.prepare('UPDATE assets SET views = views + 1 WHERE id = ?');
   const market = reader.prepare('SELECT * FROM markets WHERE id = ?');
   const linked = reader.prepare(`SELECT m.* FROM asset_markets am JOIN markets m ON m.id=am.market
     WHERE am.asset=? ORDER BY m.id`);
   const price = reader.prepare('SELECT * FROM prices WHERE asset = ?');
-  const visibilityState = projected && writer.prepare(`SELECT p.at,s.lastObserved,s.visibility,s.staleSince
-    FROM prices p LEFT JOIN store_market_list s USING(asset) WHERE p.asset=?`);
+  const visibilityState = projected && writer.prepare(`SELECT s.lastObserved,s.visibility,s.staleSince
+    FROM store_market_list s WHERE s.asset=?`);
   const activityState = projected && writer.prepare('SELECT lastObserved FROM store_market_list WHERE asset=?');
   const prefixSearch = reader.prepare(`SELECT ` + columns + joined + ` WHERE a.id IN (
     SELECT id FROM assets WHERE symbol LIKE ? ESCAPE '!'
@@ -145,7 +159,7 @@ export function marketAccessors(db) {
     const where = [tabs[tab], retained];
     if (options.categorized) where.push('a.category IS NOT NULL');
     const params = [];
-    for (const [column, value] of [['a.chain', chain], ['a.category', category], ['p.trust', trust]]) {
+    for (const [column, value] of [['a.chain', chain], ['a.category', category], [priceColumn('trust'), trust]]) {
       if (value != null) { where.push(column + ' = ?'); params.push(value); }
     }
     return { filter: ' WHERE ' + where.join(' AND '), params };
@@ -280,13 +294,15 @@ export function marketAccessors(db) {
     /** Replace the current USD snapshot only if it is at least as recent. */
     upsertPrice({ asset, price, at, change1h = null, change24h = null, change7d = null,
       volume24h = null, marketCap = null, fdv = null, trust = null, agents = null, exchanges = null, trending = null,
-      floor = null, floorCurrency = null, visibility = 'unconfirmed', staleSince = null }) {
+      floor = null, floorCurrency = null, visibility = 'unconfirmed', staleSince = null }, { replace = false } = {}) {
       return transaction(() => {
-        const changes = savePrice.run(asset, decimal(price), integer(at, 'at'), change1h, change24h, change7d,
-          volume24h, marketCap, fdv, trust, agents, exchanges, trending, floor === null ? null : decimal(floor, 'floor'), floorCurrency).changes;
+        const row = [asset, decimal(price), integer(at, 'at'), change1h, change24h, change7d,
+          volume24h, marketCap, fdv, trust, agents, exchanges, trending, floor === null ? null : decimal(floor, 'floor'), floorCurrency];
+        if (replace && !snapshots) removeNewerPrice.run(asset, at);
+        const changes = snapshots ? snapshots.save(row, replace) : savePrice.run(...row).changes;
         if (projected) {
-          const saved = visibilityState.get(asset);
-          if (saved?.at !== at) return changes;
+          if (snapshots.get(asset)?.at !== at) return changes;
+          const saved = visibilityState.get(asset) ?? {};
           const pending = projected.get(asset), prior = pending?.visibility ?? saved;
           const lastObserved = Math.max(prior.lastObserved ?? -1, pending?.activity ?? -1);
           if (prior.visibility !== visibility || prior.staleSince !== staleSince ||
@@ -300,6 +316,9 @@ export function marketAccessors(db) {
         return changes || classified;
       });
     },
+    removePrice: asset => snapshots ? snapshots.remove(asset) : removePrice.run(asset).changes,
+    clearPriceMarketCap: asset => snapshots ? snapshots.clearMarketCap(asset) : clearMarketCap.run(asset).changes,
+    flushPriceProjection() { snapshots?.materialize(); },
     getPrice: id => price.get(id),
     listMarkets,
     movers({ direction = 'gainers', ...options } = {}) {

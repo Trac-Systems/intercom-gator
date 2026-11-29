@@ -214,10 +214,8 @@ export class MarketBook {
     this.history = (this.evidence ? store.reader : db).prepare(`SELECT CASE WHEN lastTs<=? THEN close ELSE open END AS close FROM candles
       WHERE asset=? AND tf=? AND firstTs<=? AND ts BETWEEN ? AND ? ORDER BY ts DESC LIMIT 1`)
     this.referenceRows = db.prepare('SELECT * FROM engine_references WHERE at>=? ORDER BY asset,provider')
-    this.persistedPrices = db.prepare(`SELECT p.*,${this.evidence ? 'segment_stale_since(p.asset,s.staleSince)' : 's.staleSince'} AS staleSince FROM prices p
+    this.persistedPrices = (this.evidence ? store.reader : db).prepare(`SELECT p.*,${this.evidence ? 'segment_stale_since(p.asset,s.staleSince)' : 's.staleSince'} AS staleSince FROM prices p
       LEFT JOIN store_market_list s ON s.asset=p.asset`)
-    this.dropNewerPrice = db.prepare('DELETE FROM prices WHERE asset=? AND at>?')
-    this.dropPrice = db.prepare('DELETE FROM prices WHERE asset=?')
     this.rebuilding = null
     this.rebuildTimer = null
     this.rebuildError = null
@@ -935,12 +933,12 @@ export class MarketBook {
     }
     for (const asset of drops) ops.push(() => this.store.clearCandles(asset))
     // A mute or source expiry can make the newest eligible source timestamp move backwards.
-    for (const { asset, at, row } of writes) ops.push(() => { this.dropNewerPrice.run(asset, at); this.store.upsertPrice(row) })
+    for (const { row } of writes) ops.push(() => this.store.upsertPrice(row, { replace: true }))
     for (let i = 0; i < samples.length; i += 200) {
       const chunk = samples.slice(i, i + 200)
       ops.push(() => this.store.recordPrices(chunk))
     }
-    for (const id of retired) ops.push(() => this.dropPrice.run(id))
+    for (const id of retired) ops.push(() => this.store.removePrice(id))
     for (let i = 0; i < ops.length;) {
       this.store.deferred?.relieve()
       this.store.relieveCandleProjection()

@@ -1,0 +1,42 @@
+import assert from 'node:assert/strict';
+import { statSync } from 'node:fs';
+import test from 'node:test';
+import { storeOpener } from './fixture.js';
+
+test('price frames coalesce rows without delaying readers or losing corrections on restart', t => {
+  const open = storeOpener(t), options = { segmented: true, clock: () => 1_000_000 };
+  let s = open(options);
+  const assets = Array.from({ length: 512 }, (_, i) => 'gw:price-' + i);
+  s.transaction(() => {
+    for (const id of assets) s.upsertAsset({ id, name: id, symbol: id });
+  });
+  s.writer.exec('PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE)');
+  for (let i = 0; i < 12; i++) {
+    for (let j = 0; j < 5; j++) s.transaction(() => {
+      for (const asset of assets) s.upsertPrice({ asset, at: 1000 + i * 5 + j, price: String(i + 1) });
+    });
+    s.flushObservations();
+  }
+  assert.equal(s.writer.prepare('SELECT count(*) AS n FROM prices').get().n, 0);
+  assert.ok(statSync(s.file + '-wal').size < 512 * 1024);
+  const [asset, retired] = assets;
+  assert.equal(s.getPrice(asset).price, '12');
+  assert.equal(s.getAsset(asset).priceReal, 12);
+  assert.equal(s.upsertPrice({ asset, at: 100, price: '3' }), 0);
+  assert.throws(() => s.transaction(() => {
+    s.upsertPrice({ asset, at: 100, price: '3' }, { replace: true });
+    s.removePrice(retired);
+    throw Error('aborted');
+  }), /aborted/);
+  assert.equal(s.getPrice(asset).price, '12');
+  assert.equal(s.getPrice(retired).price, '12');
+  s.upsertPrice({ asset, at: 100, price: '3', marketCap: 9 }, { replace: true });
+  s.clearPriceMarketCap(asset);
+  s.removePrice(retired);
+  s.close();
+  s = open(options);
+  assert.deepEqual([s.getPrice(asset).at, s.getPrice(asset).price, s.getPrice(asset).marketCap], [100, '3', null]);
+  assert.equal(s.getPrice(retired), undefined);
+  s.flushPriceProjection();
+  assert.equal(s.writer.prepare('SELECT count(*) AS n FROM prices').get().n, assets.length - 1);
+});
