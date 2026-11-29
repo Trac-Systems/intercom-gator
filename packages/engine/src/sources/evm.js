@@ -1,3 +1,4 @@
+import { deflateRawSync, inflateRawSync } from 'node:zlib'
 import { address, decodeEvent, field, multiRead, poolStateCalls, poolStateValue, STATE_KINDS,
   swapValue, v4PoolId, v4StateCall, word, ZERO } from './evm-abi.js'
 import { resolveCurveCreations, identifyCurvePools } from './curve.js'
@@ -36,6 +37,17 @@ const DAY = 86400_000
 const hex = (n) => '0x' + n.toString(16)
 const token = (addr) => (addr === ZERO ? 'native' : addr)
 const uint = (value) => (/^0x[\da-f]+$/i.test(value) && Number.isSafeInteger(Number(value)) ? Number(value) : null)
+const MAX_PACKED_LOG = 2 * 1024 ** 2
+function packLog(log) {
+  const json = JSON.stringify(log)
+  if (Buffer.byteLength(json) > MAX_PACKED_LOG) return json
+  const packed = 'z:' + deflateRawSync(json, { level: 1 }).toString('base64')
+  return packed.length < json.length ? packed : json
+}
+function readLog(log) {
+  return JSON.parse(log.startsWith('z:') ?
+    inflateRawSync(Buffer.from(log.slice(2), 'base64'), { maxOutputLength: MAX_PACKED_LOG }).toString('utf8') : log)
+}
 async function readOnce(cache, key, load) {
   if (!cache.has(key)) cache.set(key, await load())
   return cache.get(key)
@@ -156,6 +168,7 @@ export function seedProbesFor(source, { dex, kind, token0, token1, pool }) {
 export class EvmSource {
   constructor({ chain, store, rpc, registry, publish, discover, profile = store.profile, dex, coverage, clock = Date.now }) {
     Object.assign(this, { chain, store, rpc, registry, publish, discover, coverage, clock })
+    this.packLog = store.evidence ? packLog : JSON.stringify
     this.limits = LIMITS[profile] ?? LIMITS.normal
     this.definition = dex?.evm.find(d => d.chain === chain.id)
     // The catalog omits Sync and factory fee tiers. Read both from the same effective signed bundle.
@@ -274,7 +287,7 @@ export class EvmSource {
       const remaining = [3072, 1024]
       let oldest, newest
       for (const row of legacy.all(chain)) {
-        const log = JSON.parse(row.log), event = this.chain.events[log.topics?.[0]]
+        const log = readLog(row.log), event = this.chain.events[log.topics?.[0]]
         const swap = event && decodeEvent(log, event)
         const creation = this.creationFilter.topics[0].includes(event?.topic)
         const known = creation ? swap && this.deployment(swap.emitter, event) : swap && this.poolInfo.get(chain, swap.pool)
@@ -407,7 +420,7 @@ export class EvmSource {
         if (!event || !filter.topics[0].includes(event.topic)) continue
         const decoded = decodeEvent(log, event)
         if (!decoded || !accept(decoded, event, block)) continue
-        if (remaining > 0) remaining -= insert.run(chain, block, idx, JSON.stringify(log)).changes
+        if (remaining > 0) remaining -= insert.run(chain, block, idx, this.packLog(log)).changes
         else missed = Math.min(missed ?? block, block)
       }
       if (missed != null) this.gap(lane + '-overflow', missed, to)
@@ -513,7 +526,7 @@ export class EvmSource {
     }
     await this.store.batchWrites(() => {
       for (const [pool, { block, idx, log }] of newest) {
-        this.enqueue.run(chain, block, idx, JSON.stringify(log))
+        this.enqueue.run(chain, block, idx, this.packLog(log))
         job.pools.delete(pool)
       }
     })
@@ -794,7 +807,7 @@ export class EvmSource {
     this.decodeBlock = block
     const batch = queued
     const events = batch.map((r) => {
-      const log = JSON.parse(r.log),
+      const log = readLog(r.log),
         event = this.chain.events[log.topics[0]]
       return { ...r, log, event, swap: event && decodeEvent(log, event) }
     })
@@ -825,7 +838,7 @@ export class EvmSource {
     await this.store.batchWrites(() => {
       for (const { swap, event, log } of valid) {
         if (swap.type === 'swap' && event.emitter === 'manager' && !pools.has(swap.pool)) {
-          this.unknown.run(chain, swap.pool, swap.emitter, block, this.clock(), JSON.stringify(log))
+          this.unknown.run(chain, swap.pool, swap.emitter, block, this.clock(), this.packLog(log))
         }
       }
       for (const p of pools.values()) {
@@ -907,8 +920,8 @@ export class EvmSource {
     )
     await this.store.batchWrites(() => {
       if (initialization || this.poolInfo.get(chain, item.pool)) {
-        for (const log of [initialization, JSON.parse(item.log)].filter(Boolean)) {
-          this.enqueue.run(chain, uint(log.blockNumber), uint(log.logIndex), JSON.stringify(log))
+        for (const log of [initialization, readLog(item.log)].filter(Boolean)) {
+          this.enqueue.run(chain, uint(log.blockNumber), uint(log.logIndex), this.packLog(log))
         }
         this.forget.run(chain, item.pool)
       } else {
