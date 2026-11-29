@@ -84,8 +84,13 @@ export function openDatabase({ file, profile, migrations = [] }, storeMigrations
     writer.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA auto_vacuum = INCREMENTAL');
     const { journal_mode } = writer.prepare('PRAGMA journal_mode = WAL').get();
     if (journal_mode !== 'wal') throw new Error('SQLite WAL mode is required');
-    // A budget prune deletes many rows in one transaction; without a limit the WAL file keeps that peak size on disk.
-    writer.exec('PRAGMA journal_size_limit = 16777216');
+    // Give overlapping ingest batches time to share a checkpoint. Keep the ordinary
+    // checkpoint below the on-disk WAL retention limit and bound the writer page cache.
+    const walLimit = 16 * 1024 ** 2;
+    const { page_size: pageSize } = writer.prepare('PRAGMA page_size').get();
+    const checkpointPages = Math.floor((walLimit - 32) / (pageSize + 24));
+    writer.exec(`PRAGMA journal_size_limit = ${walLimit}; PRAGMA wal_autocheckpoint = ${checkpointPages};
+      PRAGMA cache_size = -16384`);
     const transaction = transactions(writer);
     // Apply the shared schema first. Packages supply dependent migrations in declaration order.
     migrate(writer, transaction, [...storeMigrations, ...migrations]);

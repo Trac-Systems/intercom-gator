@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { statSync } from 'node:fs';
 import test from 'node:test';
 import { fitBudget } from '../src/prune.js';
 import { PROFILE_LIMITS } from '../src/profile.js';
@@ -46,6 +47,34 @@ test('retention windows preserve boundary buckets, daily history and official po
   assert.equal(s.candles({ asset: 'test:one', tf: '1d' })[0].samples, 1);
   assert.equal(s.prune({ now: now - 1 }).candles, 0);
   assert.equal(s.insertObservations([observation(99 * day - 1)]), 0);
+});
+
+test('routine raw expiry leaves reusable pages and writes one small WAL batch', t => {
+  const s = fixture(t);
+  register(s);
+  market(s);
+  const { writer } = s;
+  writer.exec(`CREATE TABLE persistent(data BLOB);
+    WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<512)
+    INSERT INTO persistent SELECT zeroblob(3500) FROM n`);
+  const now = 10 * day;
+  const old = now - 2 * 60 * minute - 2 * minute;
+  s.insertObservations([observation(old), observation(now)]);
+  // Give the first span overflow pages so expiry has a choice between reusing and vacuuming them.
+  writer.prepare('UPDATE obs SET ticks=zeroblob(8500) WHERE srcTs=?').run(old);
+  const pages = writer.prepare('PRAGMA page_count');
+  const free = writer.prepare('PRAGMA freelist_count');
+  const { file } = writer.prepare('PRAGMA database_list').get();
+  const { page_size: pageSize } = writer.prepare('PRAGMA page_size').get();
+  writer.exec('PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE)');
+  const initialPages = pages.get().page_count;
+  s.maintainObservations(now - minute);
+  s.maintainObservations(now);
+  const frames = (statSync(file + '-wal').size - 32) / (pageSize + 24);
+  assert.ok(frames <= 12, `expiring one span wrote ${frames} WAL frames`);
+  assert.ok(free.get().freelist_count > 0);
+  assert.equal(pages.get().page_count, initialPages);
+  assert.deepEqual(s.reader.prepare('SELECT srcTs FROM obs').all().map(row => row.srcTs), [now]);
 });
 
 test('small retains its top kept-asset histories by views plus watched and held assets; other snapshots survive', t => {

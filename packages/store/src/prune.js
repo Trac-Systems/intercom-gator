@@ -28,6 +28,7 @@ export const RAW_AGE = 2 * 60 * MINUTE;
 const BATCH = 2048;
 const PRESSURE_BATCH = 256;
 const VACUUM_PAGES = 1024;
+const VACUUM_RESERVE_BYTES = 64 * 1024 ** 2;
 // Leave room for the next sampling/maintenance interval below the 3 GB raw evidence target (300 MB until v0.1.3; the
 // v0.1.4 storage raise scaled every bound tenfold). This limit applies exclusively to dispensable raw evidence; the
 // profile ceiling and the app's free-disk bound still cap the whole database.
@@ -157,22 +158,9 @@ export function pruneAccessors({ writer, transaction, profile: defaultProfile, c
   const hasPosts = writer.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='posts'");
 
   let nextRawPass = null, continuation, backlog = false, ceiling = limitsFor(defaultProfile).storeBudgetMB * 1024 ** 2;
-  const free = writer.prepare('PRAGMA freelist_count');
-  // Evicting most of a time range can leave the market/reporter index half empty
-  // even after every completely free page has been vacuumed. Inspect only a small
-  // index and rebuild it only when the rebuild can recover several MiB.
+  const space = writer.prepare(`SELECT page_count AS pages,freelist_count AS free,page_size AS size
+    FROM pragma_page_count,pragma_freelist_count,pragma_page_size`);
   const hasPageStats = writer.prepare('PRAGMA module_list').all().some(row => row.name === 'dbstat');
-  const indexSpace = hasPageStats &&
-    writer.prepare(`SELECT count(*) AS pages,sum(ncell) AS entries,sum(unused) AS unused,sum(pgsize) AS bytes
-      FROM (SELECT ncell,unused,pgsize FROM dbstat WHERE name='sqlite_autoindex_obs_1' LIMIT 6145)`);
-  let nextIndexCheck = -Infinity;
-  function compactQuoteIndex(now, bytes) {
-    if (!indexSpace || now < nextIndexCheck || bytes <= RAW_WATERMARK || bytes > 350_000_000) return;
-    nextIndexCheck = now + 60 * MINUTE;
-    const index = indexSpace.get();
-    if (index.pages <= 6144 && index.bytes <= 24 * 1024 ** 2 && index.entries <= 125_000 && index.unused > 2 * 1024 ** 2 &&
-        index.unused > index.bytes * 0.35) writer.exec('REINDEX sqlite_autoindex_obs_1');
-  }
   // Let bounded row eviction shrink old indexes before releasing their B-trees. Dropping a
   // populated legacy index during startup can otherwise touch hundreds of MiB in one commit.
   const obsolete = writer.prepare(`SELECT name FROM sqlite_schema WHERE type='index'
@@ -191,8 +179,18 @@ export function pruneAccessors({ writer, transaction, profile: defaultProfile, c
   }
   const expiredCounts = writer.prepare('DELETE FROM store_report_activity WHERE at<?');
   const expiredReporters = writer.prepare('DELETE FROM store_reporters_seen WHERE at<?');
+  function reclaimablePages() {
+    const { pages, free, size } = space.get();
+    const live = pages - free, cap = Math.floor(ceiling / size);
+    const reserve = Math.min(Math.floor(VACUUM_RESERVE_BYTES / size), Math.floor(live / 32), Math.max(0, cap - live));
+    // New observations can reuse free pages without growing the file or moving
+    // unrelated live B-trees. Reclaim small amounts only when the file exceeds its cap.
+    const excess = free - reserve;
+    return pages > cap || excess > Math.min(VACUUM_PAGES, reserve) ? excess : 0;
+  }
   function vacuum() {
-    writer.exec(`PRAGMA incremental_vacuum(${VACUUM_PAGES})`);
+    const pages = Math.min(VACUUM_PAGES, reclaimablePages());
+    if (pages > 0) writer.exec(`PRAGMA incremental_vacuum(${pages})`);
   }
   function rawPass(now) {
     const started = performance.now(), limit = slice;
@@ -209,10 +207,7 @@ export function pruneAccessors({ writer, transaction, profile: defaultProfile, c
       backlog ||= batch.full;
     }
     if (worked && !sparse) archive.pack();
-    if (!worked && !sparse) {
-      retireOldIndexes();
-      compactQuoteIndex(now, liveBytes(writer));
-    }
+    if (!worked && !sparse && upgrading) retireOldIndexes();
     // A cold legacy B-tree can make the first random deletes much slower than later ones.
     if (upgrading && worked) {
       const elapsed = performance.now() - started;
@@ -237,12 +232,14 @@ export function pruneAccessors({ writer, transaction, profile: defaultProfile, c
       continuation = undefined;
       try {
         const more = timed(() => transaction(() => {
-          rawPass(now);
-          if (!backlog) backlog = !!fitBudget(writer, targetBytes, now, Math.min(slice, PRESSURE_BATCH), ceiling).moreRaw;
+          if (backlog || archive.hasSparse()) rawPass(now);
+          if (!backlog && liveBytes(writer) > targetBytes) {
+            backlog = !!fitBudget(writer, targetBytes, now, Math.min(slice, PRESSURE_BATCH), ceiling).moreRaw;
+          }
           vacuum();
           return backlog;
         }));
-        if (more || archive.hasSparse() || free.get().freelist_count > 0) reclaimLater(now, targetBytes);
+        if (more || archive.hasSparse() || reclaimablePages() > 0) reclaimLater(now, targetBytes);
       } catch { process.emitWarning('Store reclamation deferred until the next prune'); }
     }, backlogGap());
     continuation.unref();
@@ -304,7 +301,7 @@ export function pruneAccessors({ writer, transaction, profile: defaultProfile, c
         return { obs: obs + pressure.obs, candles: candles + pressure.candles, posts,
           liveBytes: bytes, overBudgetBytes: Math.max(0, bytes - targetBytes) };
       });
-      if (backlog || archive.hasSparse() || free.get().freelist_count > 0) reclaimLater(now, steadyTarget);
+      if (backlog || archive.hasSparse() || reclaimablePages() > 0) reclaimLater(now, steadyTarget);
       return result;
     },
   };
