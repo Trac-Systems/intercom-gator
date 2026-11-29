@@ -63,7 +63,7 @@ test('a WAL read transaction sees the same snapshot across a write commit', t =>
 test('new daemons use smaller pages and upgrades keep the existing page size', t => {
   const pageSize = ({ writer }) => writer.prepare('PRAGMA page_size').get().page_size;
   const fresh = fixture(t, { segmented: true });
-  assert.equal(pageSize(fresh), 2048);
+  assert.equal(pageSize(fresh), 1024);
   const open = storeOpener(t);
   const previous = open();
   const size = pageSize(previous);

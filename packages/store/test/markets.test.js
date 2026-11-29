@@ -36,7 +36,7 @@ test('changing the base of existing markets leaves venue and quote index pages c
       s.upsertMarket({ ...market(n), base: 'test:coin-' + n });
     }
   });
-  assert.ok(statSync(s.file + '-wal').size < 5 * 1024 ** 2);
+  assert.ok(statSync(s.file + '-wal').size < 3 * 1024 ** 2);
   assert.deepEqual({ ...s.getMarket(market(0).id) }, { ...market(0), base: 'test:coin-0',
     chain: null, instrument: 'spot', volume24h: null, funding: null, openInterest: null, oiChange24h: null });
 });
