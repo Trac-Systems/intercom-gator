@@ -7,9 +7,13 @@ export function recordAccessors({ writer, reader }) {
     VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(chain,pool) DO UPDATE SET
     dex=excluded.dex, kind=coalesce(excluded.kind,kind), token0=excluded.token0, token1=excluded.token1,
     block=coalesce(excluded.block,block), tx=coalesce(excluded.tx,tx),
-    firstSeen=min(firstSeen,excluded.firstSeen), liquidity=coalesce(excluded.liquidity,liquidity)`);
+    firstSeen=min(firstSeen,excluded.firstSeen), liquidity=coalesce(excluded.liquidity,liquidity)
+    WHERE (dex,kind,token0,token1,block,tx,firstSeen,liquidity)
+      IS NOT (excluded.dex,coalesce(excluded.kind,kind),excluded.token0,excluded.token1,
+        coalesce(excluded.block,block),coalesce(excluded.tx,tx),min(firstSeen,excluded.firstSeen),
+        coalesce(excluded.liquidity,liquidity))`);
   const listing = writer.prepare(`INSERT INTO listings(exchange,symbol,firstSeen) VALUES (?,?,?) ON CONFLICT(exchange,symbol)
-    DO UPDATE SET firstSeen=min(firstSeen,excluded.firstSeen)`);
+    DO UPDATE SET firstSeen=excluded.firstSeen WHERE excluded.firstSeen<firstSeen`);
   const listListings = reader.prepare(`SELECT * FROM listings WHERE firstSeen >= ? AND firstSeen < ?
     ORDER BY firstSeen DESC, exchange, symbol LIMIT ? OFFSET ?`);
   const saveRisk = writer.prepare(`INSERT INTO risk(asset,at,method,flags) VALUES (?,?,?,?)
@@ -45,9 +49,11 @@ export function recordAccessors({ writer, reader }) {
   const activeExtras = reader.prepare('SELECT * FROM extras WHERE expiresAt > ? ORDER BY slotType,slot');
   const removeExtra = writer.prepare('DELETE FROM extras WHERE slotType=? AND slot=?');
   const health = writer.prepare(`INSERT INTO endpoint_health(id,failures,retryAt,lastSuccess) VALUES (?,?,?,?)
-    ON CONFLICT(id) DO UPDATE SET failures=excluded.failures,retryAt=excluded.retryAt,lastSuccess=excluded.lastSuccess`);
+    ON CONFLICT(id) DO UPDATE SET failures=excluded.failures,retryAt=excluded.retryAt,lastSuccess=excluded.lastSuccess
+    WHERE (failures,retryAt,lastSuccess) IS NOT (excluded.failures,excluded.retryAt,excluded.lastSuccess)`);
   const endpoint = reader.prepare('SELECT * FROM endpoint_health WHERE id=?');
-  const setting = writer.prepare('INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value');
+  const setting = writer.prepare(`INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key)
+    DO UPDATE SET value=excluded.value WHERE value IS NOT excluded.value`);
   const getSetting = reader.prepare('SELECT value FROM settings WHERE key=?');
 
   return {

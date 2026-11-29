@@ -28,10 +28,14 @@ export function observationAccessors({ writer, reader, transaction }) {
     return marked;
   });
   const { pack } = archiveWriter(writer), read = archiveReader(reader), readPending = archiveReader(writer);
+  // SQLite returns the id from the row that supplies the single maximum.
+  // Find it over the indexed pair range before fetching the receipt and its archive.
   const latest = writer.prepare(`SELECT ${header},coalesce(length(ticks),0)+coalesce(archiveLength,0) AS bytes FROM obs ${slices}
-    WHERE market=:market AND reporter=:reporter AND obs.srcTs >=
-      (SELECT max(srcTs) FROM obs WHERE market=:market AND reporter=:reporter)-${OBS_SPAN_MS}
-    ORDER BY coalesce(lastTs,obs.srcTs) DESC LIMIT 1`);
+    WHERE obs.id=(SELECT id FROM (
+      SELECT id,max(coalesce(lastTs,srcTs)) AS newest FROM obs
+      WHERE market=:market AND reporter=:reporter AND srcTs >=
+        (SELECT max(srcTs) FROM obs WHERE market=:market AND reporter=:reporter)-${OBS_SPAN_MS}
+    ))`);
   const insert = writer.prepare(`INSERT INTO obs(market,reporter,srcTs,at,price,bid,ask,priceUsd,baseVol24h,quoteVol24hUsd,seq)
     VALUES (?,?,?,?,?,?,?,?,?,?,?)`);
   const extend = writer.prepare(`UPDATE obs SET ordinal=ordinal+1,lastTs=?,at=?,price=?,bid=?,ask=?,

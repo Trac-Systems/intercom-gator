@@ -54,9 +54,12 @@ export function marketAccessors({ writer, reader, transaction }) {
     ON CONFLICT(asset) DO UPDATE SET lastObserved=excluded.lastObserved,forgotten=0
     WHERE lastObserved IS NULL OR excluded.lastObserved>lastObserved`);
   const saveVisibility = writer.prepare(`INSERT INTO store_market_list(asset,firstSeen,lastObserved,visibility,staleSince)
-    VALUES (:asset,:at,:at,:visibility,:staleSince) ON CONFLICT(asset) DO UPDATE SET lastObserved=max(coalesce(lastObserved,0),excluded.lastObserved),
+    SELECT :asset,:at,:at,:visibility,:staleSince FROM prices WHERE asset=:asset AND at=:at
+    ON CONFLICT(asset) DO UPDATE SET lastObserved=max(coalesce(lastObserved,0),excluded.lastObserved),
     forgotten=CASE WHEN excluded.lastObserved>coalesce(lastObserved,0) THEN 0 ELSE forgotten END,
-    visibility=excluded.visibility,staleSince=excluded.staleSince`);
+    visibility=excluded.visibility,staleSince=excluded.staleSince
+    WHERE lastObserved IS NULL OR excluded.lastObserved>lastObserved
+      OR (visibility,staleSince) IS NOT (excluded.visibility,excluded.staleSince)`);
   const hasMoveAlerts = writer.prepare("SELECT 1 FROM sqlite_schema WHERE name='api_move_alerts'").get();
   const protectedAsset = `a.id IN (SELECT asset FROM watchlist UNION SELECT asset FROM portfolio
     UNION SELECT asset FROM alerts ${hasMoveAlerts ? 'UNION SELECT asset FROM api_move_alerts' : ''})`;
@@ -71,12 +74,17 @@ export function marketAccessors({ writer, reader, transaction }) {
 
   const assetWrite = writer.prepare(`INSERT INTO assets(id, chain, address, symbol, name, category, rank, kind)
     VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET symbol=excluded.symbol,
-    name=excluded.name, category=excluded.category, rank=excluded.rank, kind=excluded.kind`);
+    name=excluded.name, category=excluded.category, rank=excluded.rank, kind=excluded.kind
+    WHERE (symbol,name,category,rank,kind)
+      IS NOT (excluded.symbol,excluded.name,excluded.category,excluded.rank,excluded.kind)`);
   const marketWrite = writer.prepare(`INSERT INTO markets(id,kind,exchange,chain,base,quote,instrument,
     volume24h,funding,openInterest,oiChange24h) VALUES (?,?,?,?,?,?,?,?,?,?,?)
     ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, exchange=excluded.exchange, chain=excluded.chain,
     base=excluded.base, quote=excluded.quote, instrument=excluded.instrument, volume24h=excluded.volume24h,
-    funding=excluded.funding, openInterest=excluded.openInterest, oiChange24h=excluded.oiChange24h`);
+    funding=excluded.funding, openInterest=excluded.openInterest, oiChange24h=excluded.oiChange24h
+    WHERE (kind,exchange,chain,base,quote,instrument,volume24h,funding,openInterest,oiChange24h)
+      IS NOT (excluded.kind,excluded.exchange,excluded.chain,excluded.base,excluded.quote,excluded.instrument,
+        excluded.volume24h,excluded.funding,excluded.openInterest,excluded.oiChange24h)`);
   const link = writer.prepare('INSERT INTO asset_markets VALUES (?,?) ON CONFLICT DO NOTHING');
   const savePrice = writer.prepare(`INSERT INTO prices(asset,price,at,change1h,change24h,change7d,
     volume24h,marketCap,fdv,trust,agents,exchanges,trending,floor,floorCurrency) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
@@ -84,7 +92,11 @@ export function marketAccessors({ writer, reader, transaction }) {
     change24h=excluded.change24h, change7d=excluded.change7d, volume24h=excluded.volume24h,
     marketCap=excluded.marketCap, fdv=excluded.fdv, trust=excluded.trust, agents=excluded.agents,
     exchanges=excluded.exchanges, trending=excluded.trending, floor=excluded.floor,
-    floorCurrency=excluded.floorCurrency WHERE excluded.at >= prices.at`);
+    floorCurrency=excluded.floorCurrency WHERE excluded.at >= prices.at
+      AND (price,at,change1h,change24h,change7d,volume24h,marketCap,fdv,trust,agents,exchanges,trending,floor,floorCurrency)
+      IS NOT (excluded.price,excluded.at,excluded.change1h,excluded.change24h,excluded.change7d,excluded.volume24h,
+        excluded.marketCap,excluded.fdv,excluded.trust,excluded.agents,excluded.exchanges,excluded.trending,
+        excluded.floor,excluded.floorCurrency)`);
   const asset = reader.prepare('SELECT ' + columns + joined + ' WHERE a.id = ?');
   const view = writer.prepare('UPDATE assets SET views = views + 1 WHERE id = ?');
   const market = reader.prepare('SELECT * FROM markets WHERE id = ?');
@@ -130,12 +142,15 @@ export function marketAccessors({ writer, reader, transaction }) {
           ${all ? "OR 'dex:'||chain||':'||pool NOT IN (SELECT id FROM main.markets)" : ''})`;
       }
     } else if (!all) {
-      const recent = `SELECT DISTINCT market FROM obs WHERE srcTs>=${now - MARKET_POLICY.maxPriceAge - OBS_SPAN_MS}
-        AND coalesce(lastTs,srcTs)>=${now - MARKET_POLICY.maxPriceAge}`;
+      const recent = `EXISTS (SELECT 1 FROM obs WHERE market=m.id
+        AND srcTs>=${now - MARKET_POLICY.maxPriceAge - OBS_SPAN_MS}
+        AND coalesce(lastTs,srcTs)>=${now - MARKET_POLICY.maxPriceAge})`;
       if (tab === 'new') sources = `pools AS (SELECT * FROM main.pools WHERE firstSeen>=${now - MARKET_POLICY.maxNewAge})`;
-      if (tab === 'derivatives') sources = `markets AS (SELECT * FROM main.markets WHERE id IN (${recent}))`;
-      if (tab === 'exchanges') sources = `markets AS (SELECT * FROM main.markets WHERE exchange IN
-        (SELECT exchange FROM main.markets WHERE id IN (${recent})))`;
+      if (tab === 'derivatives') sources = `markets AS (SELECT m.* FROM main.markets m WHERE ${recent})`;
+      if (tab === 'exchanges') sources = `recent_venues AS (
+        SELECT v.exchange FROM main.markets v WHERE v.exchange IS NOT NULL GROUP BY v.exchange
+        HAVING EXISTS (SELECT 1 FROM main.markets m WHERE m.exchange=v.exchange AND ${recent})
+      ), markets AS (SELECT * FROM main.markets WHERE exchange IN recent_venues)`;
     }
     const source = sources ? { prepare: sql => reader.prepare('WITH ' + sources + ' ' + sql) } : reader;
     return summaryRows(source, tab, { ...options, now });
@@ -161,15 +176,18 @@ export function marketAccessors({ writer, reader, transaction }) {
       // A legacy asset may have raw observations without a convertible USD snapshot. Seed its
       // activity once, before raw history rolls off. A registry refresh never renews this timestamp.
       if (writer.prepare('SELECT 1 FROM assets a LEFT JOIN store_market_list s ON s.asset=a.id WHERE s.asset IS NULL LIMIT 1').get()) {
-        writer.prepare(`WITH observations AS (
-          SELECT market,max(coalesce(lastTs,srcTs)) AS at FROM obs GROUP BY market
+        writer.prepare(`WITH missing AS MATERIALIZED (
+          SELECT a.id FROM assets a LEFT JOIN store_market_list s ON s.asset=a.id WHERE s.asset IS NULL
+        ), observations AS MATERIALIZED (
+          SELECT m.base,m.quote,(SELECT max(coalesce(lastTs,srcTs)) FROM obs WHERE market=m.id) AS at
+          FROM markets m WHERE m.base IN missing OR m.quote IN missing
         ), evidence AS (
-          SELECT asset,at FROM prices UNION ALL
-          SELECT m.base,o.at FROM observations o JOIN markets m ON m.id=o.market UNION ALL
-          SELECT m.quote,o.at FROM observations o JOIN markets m ON m.id=o.market
+          SELECT asset,at FROM prices WHERE asset IN missing UNION ALL
+          SELECT base,at FROM observations WHERE base IN missing AND at IS NOT NULL UNION ALL
+          SELECT quote,at FROM observations WHERE quote IN missing AND at IS NOT NULL
         ), latest AS (SELECT asset,max(at) AS at FROM evidence GROUP BY asset)
         INSERT OR IGNORE INTO store_market_list(asset,firstSeen,lastObserved)
-        SELECT a.id,?,l.at FROM assets a LEFT JOIN latest l ON l.asset=a.id`).run(clock());
+        SELECT a.id,?,l.at FROM missing a LEFT JOIN latest l ON l.asset=a.id`).run(clock());
       }
       tracking = true;
       onPrune((db, { now }) => {
@@ -225,8 +243,8 @@ export function marketAccessors({ writer, reader, transaction }) {
       return transaction(() => {
         const changes = savePrice.run(asset, decimal(price), integer(at, 'at'), change1h, change24h, change7d,
           volume24h, marketCap, fdv, trust, agents, exchanges, trending, floor === null ? null : decimal(floor, 'floor'), floorCurrency).changes;
-        if (changes) saveVisibility.run({ asset, at, visibility, staleSince });
-        return changes;
+        const classified = saveVisibility.run({ asset, at, visibility, staleSince }).changes;
+        return changes || classified;
       });
     },
     getPrice: id => price.get(id),

@@ -1,6 +1,25 @@
 import assert from 'node:assert/strict';
+import { statSync } from 'node:fs';
 import test from 'node:test';
 import { fixture, storeOpener } from './fixture.js';
+
+test('an identical price snapshot leaves the WAL empty and a same-time classification still applies', t => {
+  const s = fixture(t);
+  const asset = 'test:asset';
+  s.trackMarketActivity(() => 100, s.onPrune);
+  s.upsertAsset({ id: asset, symbol: 'T', name: 'Token' });
+  const price = { asset, price: '1.25', at: 100, visibility: 'live' };
+  s.upsertPrice(price);
+  const { writer } = s;
+  const { file } = writer.prepare('PRAGMA database_list').get();
+  writer.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+  s.upsertPrice(price);
+  assert.equal(statSync(file + '-wal').size, 0);
+  s.upsertPrice({ ...price, visibility: 'dust' });
+  assert.equal(s.getAsset(asset).visibility, 'dust');
+  assert.equal(s.upsertPrice({ ...price, at: 99 }), 0);
+  assert.equal(s.getAsset(asset).visibility, 'dust');
+});
 
 function seed(s) {
   s.trackMarketActivity(() => 5, s.onPrune);
