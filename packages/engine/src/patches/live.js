@@ -88,7 +88,7 @@ export function takeEffect(engine, before, after) {
     for (const [key, value] of Object.entries(next)) if (!keep.includes(key)) venue[key] = value
     if (!same(raw.derivatives, old.derivatives)) {
       dropJobs(engine, (id) => id.startsWith('cex:' + raw.id + ':derivatives:'))
-      for (const job of derivativeJobs(venue, engine.http, engine.clock, engine.saveDerivative, engine.store.batchWrites))
+      for (const job of derivativeJobs(venue, engine.http, engine.clock, engine.saveDerivativeRow, engine.store.batchWrites))
         engine.scheduler.add(job)
     }
   }

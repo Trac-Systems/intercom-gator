@@ -126,7 +126,7 @@ export async function fetchTickers({ venue, http, registry, clock, publish, disc
   // Per market: the venue's tokenized-stock marker and top-of-book value (volume-guard.js; local only).
   venue.volumeEvidence ??= new Map()
   const remember = registry.store.writer.prepare('INSERT OR IGNORE INTO engine_cex_symbols VALUES (?,?,?)')
-  await registry.store.batchWrites(() => {
+  const saveTickers = () => {
     for (const record of tickerRecords(venue, json)) {
       const { raw, pair, row, catalogDerivative } = record
       if (isDerivative(venue, raw, row, catalogDerivative)) {
@@ -199,7 +199,11 @@ export async function fetchTickers({ venue, http, registry, clock, publish, disc
         ? cursor
         : null
     if (!venue.cursor) registry.store.setSetting(baselineKey, true)
-  })
+  }
+  // Initial catalogs can insert thousands of market and membership rows.
+  // Keep the response atomic without journaling it inside a shared savepoint.
+  if (hasBaseline) await registry.store.batchWrites(saveTickers)
+  else registry.store.transaction(saveTickers)
   updateHalts(registry, changes)
   venue.contracts?.tickers(seen, !venue.cursor)
   if (venue.id === 'deribit') venue.currency = venue.currency === 'ETH' ? 'BTC' : 'ETH'

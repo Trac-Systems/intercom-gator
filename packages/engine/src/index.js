@@ -195,21 +195,21 @@ export class Engine extends EventEmitter {
     this.derivativeSnapshots = derivativeSnapshots(store)
     const interest = store.writer.prepare(`INSERT INTO engine_interest_history VALUES (?,?,?,?)
       ON CONFLICT(exchange,symbol,hour) DO UPDATE SET value=excluded.value WHERE value IS NOT excluded.value`)
-    this.saveDerivative = (venue, symbol, funding, oi, at) => {
+    this.saveDerivativeRow = (venue, symbol, funding, oi, at) => {
       const num = (n) => (['string', 'number'].includes(typeof n) && n !== '' && Number.isFinite(+n) ? +n : null)
-      if (typeof symbol === 'string' && symbol.length <= 80 && (num(funding) != null || num(oi) != null)) {
-        store.transaction(() => {
-          this.derivativeSnapshots.save(venue, symbol, num(funding), num(oi), at)
-          if (num(oi) != null) interest.run(venue, symbol, at - (at % 3600000), num(oi))
-        })
+      const rate = num(funding), openInterest = num(oi)
+      if (typeof symbol === 'string' && symbol.length <= 80 && (rate != null || openInterest != null)) {
+        this.derivativeSnapshots.save(venue, symbol, rate, openInterest, at)
+        if (openInterest != null) interest.run(venue, symbol, at - (at % 3600000), openInterest)
       }
     }
+    this.saveDerivative = (...row) => store.transaction(() => this.saveDerivativeRow(...row))
     for (const venue of this.catalog.exchanges) {
       if (!venue.ticker) continue
       const tickers = (client, fromHint = false) => fetchTickers({ venue, registry, http: client, clock,
         publish: (rows, localQuoteVolumes) => this.publishPaced(rows, localQuoteVolumes),
         discover: data => this.discovery(data, fromHint),
-        saveDerivative: this.saveDerivative })
+        saveDerivative: this.saveDerivativeRow })
       this.scheduler.add({
         id: 'cex:' + venue.id,
         interval: 15000,
@@ -225,7 +225,7 @@ export class Engine extends EventEmitter {
           ready: () => !!venue.nextSymbol,
           run: () => loadNextSymbol(venue, http, clock),
         })
-      for (const job of derivativeJobs(venue, http, clock, this.saveDerivative, store.batchWrites)) this.scheduler.add(job)
+      for (const job of derivativeJobs(venue, http, clock, this.saveDerivativeRow, store.batchWrites)) this.scheduler.add(job)
     }
     for (const chain of this.catalog.chains) {
       if (chain.family !== 'evm' || !chain.deployments.length) continue
