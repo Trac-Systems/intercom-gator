@@ -3,6 +3,24 @@ import { statSync } from 'node:fs';
 import test from 'node:test';
 import { storeOpener } from './fixture.js';
 
+test('retiring legacy price indexes keeps rows and releases pages with bounded WAL writes', t => {
+  const open = storeOpener(t), legacy = open();
+  legacy.writer.exec(`WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<16000)
+    INSERT INTO assets(id,chain,address,symbol,name)
+    SELECT 'gw:'||printf('%080x',x),'gw',printf('%080x',x),'GW','Gate fixture' FROM n;
+    INSERT INTO prices(asset,price,at,change24h,volume24h,marketCap,trending)
+    SELECT id,'2',234,0.2,200,100,3 FROM assets;`);
+  const hasIndex = db => db.prepare("SELECT 1 FROM sqlite_schema WHERE name='prices_price'").get();
+  assert.ok(hasIndex(legacy.writer));
+  legacy.close();
+
+  const store = open({ segmented: true });
+  assert.equal(hasIndex(store.writer), undefined);
+  assert.equal(store.writer.prepare('SELECT count(*) AS n FROM prices').get().n, 16000);
+  assert.equal(store.getPrice('gw:' + '1'.padStart(80, '0')).price, '2');
+  assert.ok(statSync(store.file + '-wal').size < 1024 * 1024);
+});
+
 test('price frames coalesce rows without delaying readers or losing corrections on restart', t => {
   const open = storeOpener(t), options = { segmented: true, clock: () => 1_000_000 };
   let s = open(options);

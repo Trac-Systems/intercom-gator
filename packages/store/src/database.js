@@ -66,10 +66,13 @@ export function retirePriceIndexes(db) {
     AND name IN ('prices_price','prices_movers','prices_cap','prices_volume','prices_trending')`).all();
   if (!names.length) return;
   const small = db.prepare('SELECT 1 FROM prices LIMIT 1 OFFSET 1024');
+  // With secure_delete off, SQLite only changes the freelist and pointer maps
+  // when releasing an index. Bound the tree walk, including on 4 KiB upgrades.
+  const maxPages = db.prepare('PRAGMA secure_delete').get().secure_delete === 0 ? 16_384 : 256;
   const pages = db.prepare('PRAGMA module_list').all().some(row => row.name === 'dbstat') &&
-    db.prepare('SELECT count(*) AS n FROM (SELECT pgsize FROM dbstat WHERE name=? LIMIT 257)');
+    db.prepare(`SELECT count(*) AS n FROM (SELECT pgsize FROM dbstat WHERE name=? LIMIT ${maxPages + 1})`);
   for (const { name } of names) {
-    if (pages ? pages.get(name).n <= 256 : !small.get()) db.exec(`DROP INDEX ${name}`);
+    if (pages ? pages.get(name).n <= maxPages : !small.get()) db.exec(`DROP INDEX ${name}`);
   }
 }
 
