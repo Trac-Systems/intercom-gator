@@ -1,18 +1,58 @@
 import { observationAccessors } from './observations.js';
-import { openDatabase } from './database.js';
+import { openDatabase, retirePriceIndexes } from './database.js';
 import { candleAccessors } from './candles.js';
 import { marketAccessors } from './markets.js';
 import { pruneAccessors } from './prune.js';
 import { recordAccessors } from './records.js';
 import { migrations } from './schema.js';
+import { deferredWrites, sourceTransactions } from './deferred-writes.js';
+import { segmentObservations } from './segment-observations.js';
 export { detectProfile, PREVIOUS_STORE_DEFAULTS_MB, PROFILE_LIMITS } from './profile.js';
 
-/** @param {{file: string, profile?: string, migrations?: import('./database.js').Migration[]}} options */
+/** @param {{file: string, profile?: string, migrations?: import('./database.js').Migration[],
+ * segmented?: boolean, clock?: () => number}} options */
 export function openStore(options) {
   const db = openDatabase(options, migrations);
+  let deferred;
   try {
-    return { ...db, ...marketAccessors(db), ...recordAccessors(db), ...candleAccessors(db), ...observationAccessors(db), ...pruneAccessors(db) };
+    if (options.segmented) {
+      retirePriceIndexes(db.writer);
+      db.deferred = deferred = deferredWrites(db);
+    }
+    const observations = observationAccessors(db);
+    const sources = sourceTransactions(db.transaction, !!deferred);
+    db.batchWrites = sources.batchWrites;
+    if (deferred) {
+      const close = db.close;
+      db.close = () => {
+        deferred.stop();
+        try { sources.flush(); deferred.flush(); } finally {
+          try { db.evidence?.close(); } finally { close(); }
+        }
+      };
+      db.evidence = segmentObservations(db, observations, options.clock ?? Date.now);
+    }
+    const { receiptRows, latestObservation, recordReportActivity, ...legacy } = observations;
+    const candles = candleAccessors(db);
+    const store = {
+      ...db, ...marketAccessors(db), ...recordAccessors(db), ...candles, ...legacy, ...pruneAccessors({ ...db, ...candles }),
+    };
+    if (db.evidence) {
+      const evidence = db.evidence;
+      evidence.recoverActivity(store.recordMarketActivity);
+      store.insertObservations = evidence.insertObservations;
+      store.nearestObservation = evidence.nearestObservation;
+      store.reportsSince = evidence.reportsSince;
+      store.observations = options => evidence.observations(options);
+      store.checkedPrices = (...args) => {
+        const prices = evidence.comparisons?.prices(...args) ?? [];
+        if (prices.length < 2) prices.push(...legacy.checkedPrices(...args));
+        return prices.slice(0, 2);
+      };
+    }
+    return store;
   } catch (error) {
+    deferred?.stop();
     db.close();
     throw error;
   }

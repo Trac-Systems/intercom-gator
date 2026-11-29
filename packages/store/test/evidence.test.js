@@ -1,0 +1,163 @@
+import assert from 'node:assert/strict';
+import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import test from 'node:test';
+import { RAW_AGE } from '../src/prune.js';
+import { storeOpener } from './fixture.js';
+
+const market = 'cex:test:ONE-USD';
+const row = (srcTs, price = '1', extra = {}) => ({ market, reporter: 'self', srcTs, at: srcTs + 20, price, ...extra });
+const register = (s, id = market) => s.upsertMarket({ id, kind: 'cex', base: 'gw:one', quote: 'fiat:USD' });
+const quotes = s => s.observations({ market }).map(({ id, ...quote }) => quote);
+
+test('segment spans preserve raw readers across legacy upgrade, rollback, flush and restart', t => {
+  const open = storeOpener(t), clock = () => 1000;
+  let legacy = open();
+  register(legacy);
+  legacy.insertObservations([row(100, '1.00', { bid: '0.9' }), row(110, '1', { bid: '0.9', baseVol24h: '7' })]);
+  const old = quotes(legacy);
+  legacy.close();
+  let s = open({ segmented: true, clock });
+  assert.deepEqual(quotes(s), old);
+  const batch = [row(130, '1', { ask: '1.01' }), row(140, '1.000000000000000002'), row(120, '2')];
+  assert.equal(s.insertObservations([...batch, row(110, '99')]), batch.length);
+  assert.equal(s.nearestObservation(market, 'self', 125, 5).srcTs, 120, 'higher sequence breaks an equal distance');
+  assert.equal(s.reportsSince('self', 140), batch.length);
+  assert.throws(() => s.transaction(() => {
+    s.insertObservations([row(160)]);
+    assert.equal(s.nearestObservation(market, 'self', 160, 0).price, '1');
+    throw Error('aborted');
+  }), /aborted/);
+  assert.equal(s.nearestObservation(market, 'self', 160, 0), undefined);
+  assert.equal(s.reader.prepare('SELECT count(*) AS n FROM obs').get().n, 1);
+  const live = quotes(s);
+  assert.deepEqual(live.map(r => r.srcTs), [110, 120, 130, 140]);
+  assert.equal(live[0].baseVol24h, null);
+  s.close();
+  s = open({ segmented: true, clock });
+  assert.equal(s.reportsSince('self', 140), batch.length);
+  assert.deepEqual(quotes(s), live);
+  assert.equal(s.insertObservations(batch), 0);
+});
+
+test('burst frames share a sealed file and expiry unlinks it while retaining the latest quote', t => {
+  const open = storeOpener(t);
+  let now = 100_000;
+  const options = { segmented: true, clock: () => now };
+  let s = open(options);
+  register(s);
+  for (let batch = 0; batch < 14; batch++) {
+    const start = now + batch * 400;
+    assert.equal(s.insertObservations(Array.from({ length: 400 }, (_, i) => row(start + i, String(i + 1)))), 400);
+  }
+  const evidenceDir = s.file + '.evidence';
+  assert.equal(readdirSync(evidenceDir).filter(name => name.endsWith('.tmp')).length, 1);
+  assert.equal(s.nearestObservation(market, 'self', now + 1, 0).price, '2');
+  s.flushObservations();
+  assert.equal(readdirSync(evidenceDir).filter(name => name.endsWith('.gq')).length, 1);
+  assert.equal(s.reader.prepare('SELECT sum(reports) AS n FROM store_report_activity').get().n, 5600);
+
+  now += RAW_AGE + 60_000;
+  const wal = () => statSync(s.file + '-wal').size;
+  const before = wal();
+  s.prune({ now });
+  assert.deepEqual(readdirSync(evidenceDir), []);
+  assert.ok(wal() - before < 64 * 1024, 'expiry only needs to persist the surviving latest quote');
+  assert.equal(s.nearestObservation(market, 'self', 100_001, 0), undefined);
+  assert.equal(s.nearestObservation(market, 'self', 105_599, 0).price, '400');
+  s.close();
+  s = open(options);
+  assert.equal(s.nearestObservation(market, 'self', 105_599, 0).price, '400');
+});
+
+test('byte pressure can unlink full evidence while preserving late comparison prices', t => {
+  const open = storeOpener(t), now = 200_000;
+  const s = open({ segmented: true, clock: () => now });
+  register(s);
+  s.insertObservations([row(now - 10_000, '1.001'), row(now - 5000, '2')]);
+  s.flushObservations();
+  assert.ok(s.observationFileBytes() > 0);
+  s.fitStorageBudget(1, now);
+  assert.equal(s.observationFileBytes(), 0);
+  assert.equal(s.nearestObservation(market, 'self', now - 10_000, 0).price, '1.001');
+  assert.equal(s.nearestObservation(market, 'self', now - 10_000, 0, true).price, '1.001');
+  assert.equal(s.insertObservations([row(now - 10_000, '3')]), 0);
+});
+
+test('startup skips an unfinished or corrupt bucket and replays report counts after an interrupted flush', t => {
+  const open = storeOpener(t), options = { segmented: true, clock: () => 1000 };
+  let s = open(options);
+  register(s);
+  s.insertObservations([row(100)]);
+  s.flushObservations();
+  s.insertObservations([row(150)]);
+  s.flushObservations();
+  const evidenceDir = s.file + '.evidence';
+  const newest = join(evidenceDir, readdirSync(evidenceDir).find(name => name.startsWith('2-')));
+  const data = readFileSync(newest);
+  data[data.length - 1] ^= 1;
+  writeFileSync(newest, data);
+  writeFileSync(join(evidenceDir, '999.gq.tmp'), Buffer.alloc(5));
+  s.transaction(db => {
+    db.exec('DELETE FROM store_report_activity; DELETE FROM store_reporters_seen; UPDATE store_obs_clock SET seq=0');
+  });
+  s.close();
+  s = open(options);
+  assert.equal(s.nearestObservation(market, 'self', 100, 0).price, '1');
+  assert.equal(s.nearestObservation(market, 'self', 150, 0), undefined);
+  assert.equal(s.reportsSince('self', 0), 1);
+  assert.equal(s.insertObservations([row(175)], accepted => assert.equal(accepted.seq, 3)), 1);
+  s.flushObservations();
+  assert.equal(s.reader.prepare('SELECT sum(reports) AS n FROM store_report_activity').get().n, 2);
+  assert.equal(readdirSync(evidenceDir).some(name => name.endsWith('.tmp')), false);
+});
+
+test('one minute of fixed receipt batches stays below 3 MiB of segment and logical WAL writes', t => {
+  const open = storeOpener(t);
+  let now = 1_000_000;
+  const s = open({ segmented: true, clock: () => now });
+  const markets = Array.from({ length: 440 }, (_, i) => 'cex:test:COIN' + i + '-USD');
+  s.transaction(() => { for (const id of markets) register(s, id); });
+  s.writer.exec('PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE)');
+  for (let sec = 0; sec < 60; sec++) {
+    now += 1000;
+    const rows = markets.map((market, i) => row(now - i, '1.' + ((i + sec) % 100), {
+      market, reporter: String(i % 8).repeat(64), baseVol24h: '203331', quoteVol24hUsd: '243331',
+    }));
+    assert.equal(s.insertObservations(rows), rows.length);
+    if (sec % 5 === 4) s.flushObservations();
+  }
+  const written = statSync(s.file + '-wal').size + s.observationFileBytes();
+  assert.ok(written < 3 * 1024 ** 2, 'fixed replay appended ' + written + ' bytes in one minute');
+  assert.equal(s.reader.prepare('SELECT count(*) AS n FROM obs').get().n, 0);
+  assert.equal(s.reader.prepare('SELECT sum(reports) AS n FROM store_report_activity').get().n, 26_400);
+});
+
+test('staged candles retain exact values and history resets across restart', t => {
+  const open = storeOpener(t), options = { segmented: true, clock: () => 200_000 };
+  const asset = 'gw:one';
+  let s = open(options);
+  s.upsertAsset({ id: asset, symbol: 'ONE', name: 'One' });
+  const write = (at, price) => s.recordPrices([{ asset, at, price }]);
+  const query = () => s.candles({ asset, tf: '1h' });
+  assert.throws(() => s.reader.exec('CREATE TABLE main.unexpected (n INTEGER)'), /readonly/);
+  write(60_000, '1');
+  write(120_000, '2');
+  write(60_001, '2.00');
+  s.flushObservations();
+  const [bar] = query();
+  assert.deepEqual([bar.open, bar.high, bar.low, bar.close, bar.samples], ['1', '2', '1', '2', 3]);
+  assert.equal(s.writer.prepare('SELECT count(*) AS n FROM candles').get().n, 0);
+  s.close();
+  s = open(options);
+  assert.deepEqual(query(), [bar]);
+  s.clearCandles(asset);
+  s.close();
+  s = open(options);
+  assert.deepEqual(query(), []);
+  write(60_000, '3');
+  s.flushCandleProjection();
+  assert.equal(s.writer.prepare('SELECT count(*) AS n FROM candles').get().n, 4);
+  assert.equal(s.writer.prepare('SELECT count(*) AS n FROM store_candle_batches').get().n, 0);
+  assert.equal(query()[0].close, '3');
+});

@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync, statfsSync, statSync } from 'node:fs';
 import { availableParallelism, tmpdir, totalmem } from 'node:os';
 import { dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { detectProfile, limitsFor } from './profile.js';
 
 /** @typedef {import('node:sqlite').DatabaseSync} DatabaseSync */
@@ -9,27 +10,31 @@ import { detectProfile, limitsFor } from './profile.js';
 /** Run synchronous work on the single writer, nesting via savepoints.
  * @param {DatabaseSync} writer */
 function transactions(writer) {
-  let depth = 0;
-  return function transaction(fn) {
+  const stack = [];
+  function transaction(fn) {
     if (typeof fn !== 'function' || fn.constructor?.name === 'AsyncFunction') {
       throw new TypeError('Expected a synchronous transaction callback');
     }
-    const savepoint = 'gator_tx_' + depth;
-    const nested = depth > 0;
+    const savepoint = 'gator_tx_' + stack.length;
+    const parent = stack.at(-1), undo = [];
+    const nested = !!parent;
     writer.exec(nested ? 'SAVEPOINT ' + savepoint : 'BEGIN IMMEDIATE');
-    depth++;
+    stack.push(undo);
     try {
       const result = fn(writer);
       if (typeof result?.then === 'function') throw new TypeError('Transaction returned a promise');
       writer.exec(nested ? 'RELEASE ' + savepoint : 'COMMIT');
+      if (parent) for (const restore of undo) parent.push(restore);
       return result;
     } catch (error) {
-      writer.exec(nested ? 'ROLLBACK TO ' + savepoint + '; RELEASE ' + savepoint : 'ROLLBACK');
+      try { writer.exec(nested ? 'ROLLBACK TO ' + savepoint + '; RELEASE ' + savepoint : 'ROLLBACK'); }
+      finally { for (let i = undo.length - 1; i >= 0; i--) undo[i](); }
       throw error;
     } finally {
-      depth--;
+      stack.pop();
     }
-  };
+  }
+  return { transaction, inTransaction: () => stack.length !== 0, onRollback: fn => stack.at(-1)?.push(fn) };
 }
 
 /** @typedef {{id: string, up: (db: DatabaseSync) => void}} Migration */
@@ -54,9 +59,23 @@ function migrate(writer, transaction, migrations) {
   }
 }
 
+// Price listings join on the asset key. The numeric secondary indexes never
+// supply their order, but every snapshot update dirties those trees.
+export function retirePriceIndexes(db) {
+  const names = db.prepare(`SELECT name FROM sqlite_schema WHERE type='index'
+    AND name IN ('prices_price','prices_movers','prices_cap','prices_volume','prices_trending')`).all();
+  if (!names.length) return;
+  const small = db.prepare('SELECT 1 FROM prices LIMIT 1 OFFSET 1024');
+  const pages = db.prepare('PRAGMA module_list').all().some(row => row.name === 'dbstat') &&
+    db.prepare('SELECT count(*) AS n FROM (SELECT pgsize FROM dbstat WHERE name=? LIMIT 257)');
+  for (const { name } of names) {
+    if (pages ? pages.get(name).n <= 256 : !small.get()) db.exec(`DROP INDEX ${name}`);
+  }
+}
+
 /** @param {{file: string, profile?: string, migrations?: Migration[]}} options
  *  @param {Migration[]} storeMigrations */
-export function openDatabase({ file, profile, migrations = [] }, storeMigrations) {
+export function openDatabase({ file, profile, migrations = [], segmented = false }, storeMigrations) {
   if (typeof file !== 'string' || !file) throw new TypeError('Expected a database filename');
   // Private SQLite memory databases cannot share WAL snapshots across connections.
   const temporary = file === ':memory:' ? mkdtempSync(join(tmpdir(), 'gator-store-')) : null;
@@ -91,12 +110,15 @@ export function openDatabase({ file, profile, migrations = [] }, storeMigrations
     const checkpointPages = Math.floor((walLimit - 32) / (pageSize + 24));
     writer.exec(`PRAGMA journal_size_limit = ${walLimit}; PRAGMA wal_autocheckpoint = ${checkpointPages};
       PRAGMA cache_size = -16384`);
-    const transaction = transactions(writer);
+    const tx = transactions(writer);
     // Apply the shared schema first. Packages supply dependent migrations in declaration order.
-    migrate(writer, transaction, [...storeMigrations, ...migrations]);
-    reader = new DatabaseSync(file, { readOnly: true });
+    migrate(writer, tx.transaction, [...storeMigrations, ...migrations]);
+    // The daemon reader can maintain a bounded attached memory table. The URI
+    // still opens the main database read-only, including with query_only off.
+    reader = segmented ? new DatabaseSync(pathToFileURL(file).href + '?mode=ro') :
+      new DatabaseSync(file, { readOnly: true });
     reader.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA query_only = ON');
-    return { writer, reader, profile, limits, transaction, fileBytes: () => statSync(file).size, close };
+    return { writer, reader, profile, limits, ...tx, file, fileBytes: () => statSync(file).size, close };
   } catch (error) {
     close();
     throw error;

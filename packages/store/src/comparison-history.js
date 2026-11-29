@@ -35,6 +35,23 @@ export function comparisonHistory(db) {
     // This bound is transactional. A caller can roll back an entire prune.
     overlaps(at) { return at <= archived.get().archivedThrough; },
     expire(cutoff) { expire.run(cutoff); },
+    preserveReceipts(rows, cutoff) {
+      let headers = [], first = Infinity, last = 0;
+      function flush() {
+        save(headers, [], 0, first, last);
+        headers = [];
+        first = Infinity;
+        last = 0;
+      }
+      for (const { market, reporter, srcTs, at, seq, price } of rows) {
+        if (srcTs < cutoff) continue;
+        headers.push([market, reporter, srcTs, at, seq, price, srcTs, 0, 0]);
+        first = Math.min(first, srcTs);
+        last = Math.max(last, srcTs);
+        if (headers.length === 256) flush();
+      }
+      if (headers.length) flush();
+    },
     preserve(rows, cutoff) {
       let headers = [], parts = [], length = 0, first = Infinity, last = 0;
       const cache = new Map();

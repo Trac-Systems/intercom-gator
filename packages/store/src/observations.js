@@ -6,11 +6,11 @@ import { compareDecimal, decimal, integer, page, timeRange } from './values.js';
 
 // Keep searchable spans short. The size limit bounds both a point lookup and SQLite page churn.
 export const OBS_SPAN_MS = 30 * 60_000;
-const BLOCK_BYTES = 2048;
-const fields = ['price', 'bid', 'ask', 'priceUsd', 'baseVol24h', 'quoteVol24hUsd'];
-const quoteFields = ['price', 'bid', 'ask'];
+export const BLOCK_BYTES = 2048;
+export const fields = ['price', 'bid', 'ask', 'priceUsd', 'baseVol24h', 'quoteVol24hUsd'];
+export const quoteFields = ['price', 'bid', 'ask'];
 const header = 'id,market,reporter,coalesce(lastTs,srcTs) AS srcTs,at,price,bid,ask,priceUsd,baseVol24h,quoteVol24hUsd,coalesce(seq,id) AS seq,obs.srcTs AS firstTs,ordinal,archive,archiveOffset,archiveLength';
-const sameQuote = (a, b) => quoteFields.every(k =>
+export const sameQuote = (a, b) => quoteFields.every(k =>
   a[k] === b[k] || (a[k] != null && b[k] != null && compareDecimal(a[k], b[k]) === 0));
 const slices = 'LEFT JOIN store_obs_slice a ON a.obsId=obs.id';
 /** Spans retain source receipts for exact comparisons. Only the current receipt needs rolling volume and FX. */
@@ -83,9 +83,21 @@ export function observationAccessors({ writer, reader, transaction }) {
     return best;
   }
 
+  function* receiptRows(market, from, to) {
+    const cache = new Map();
+    for (const { ticks, ...head } of raw.iterate(market, from - OBS_SPAN_MS, to, from)) {
+      const comparisons = checked?.all({ id: head.id }) ?? [];
+      yield { head, rows: receipts(head, ticks, read, cache),
+        checked: row => comparisons.some(c => wasChecked(c.hits, row.ordinal)) };
+    }
+  }
+
   return {
     reportsSince: activity.reportsSince,
     nearestObservation,
+    latestObservation: (market, reporter) => latest.get({ market, reporter }),
+    receiptRows,
+    recordReportActivity: activity.record,
     checkedPrices(market, reporter, from, to) {
       const prices = [], cache = new Map();
       for (const { ticks, hits, ...head } of checkedSpans.iterate(market, reporter, from - OBS_SPAN_MS, to, from)) {
@@ -141,14 +153,13 @@ export function observationAccessors({ writer, reader, transaction }) {
     },
     observations({ market, ...options }) {
       const [from, to] = timeRange(options), [limit, offset] = page(options);
-      const found = new Map(), cache = new Map();
-      for (const { ticks, ...head } of raw.iterate(market, from - OBS_SPAN_MS, to, from)) {
-        const comparisons = checked?.all({ id: head.id }) ?? [];
+      const found = new Map();
+      for (const { rows, checked } of receiptRows(market, from, to)) {
         let newer;
-        for (const row of receipts(head, ticks, read, cache)) {
+        for (const row of rows) {
           if (row.srcTs < from) break;
           if (row.srcTs >= to) continue;
-          if (!newer || !sameQuote(row, newer) || comparisons.some(c => wasChecked(c.hits, row.ordinal))) {
+          if (!newer || !sameQuote(row, newer) || checked(row)) {
             found.set(row.seq, row);
           }
           newer = row;

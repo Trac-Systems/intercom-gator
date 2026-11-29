@@ -2,7 +2,7 @@ import { decimal, decoded, encode, integer, page, timeRange } from './values.js'
 
 /** Access the discovery feed, trust records, local user state and engine snapshots.
  * @param {import('./database.js').StoreDatabase} db */
-export function recordAccessors({ writer, reader }) {
+export function recordAccessors({ writer, reader, deferred }) {
   const pool = writer.prepare(`INSERT INTO pools(chain,pool,dex,kind,token0,token1,block,tx,firstSeen,liquidity)
     VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(chain,pool) DO UPDATE SET
     dex=excluded.dex, kind=coalesce(excluded.kind,kind), token0=excluded.token0, token1=excluded.token1,
@@ -52,9 +52,12 @@ export function recordAccessors({ writer, reader }) {
     ON CONFLICT(id) DO UPDATE SET failures=excluded.failures,retryAt=excluded.retryAt,lastSuccess=excluded.lastSuccess
     WHERE (failures,retryAt,lastSuccess) IS NOT (excluded.failures,excluded.retryAt,excluded.lastSuccess)`);
   const endpoint = reader.prepare('SELECT * FROM endpoint_health WHERE id=?');
+  const pendingHealth = deferred?.group('endpoint health',
+    ({ id, failures, retryAt, lastSuccess }) => health.run(id, failures, retryAt, lastSuccess));
   const setting = writer.prepare(`INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key)
     DO UPDATE SET value=excluded.value WHERE value IS NOT excluded.value`);
   const getSetting = reader.prepare('SELECT value FROM settings WHERE key=?');
+  const pendingSettings = deferred?.group('source progress', ({ key, value }) => setting.run(key, value));
 
   return {
     upsertPool({ chain, pool: address, dex, kind = null, token0, token1, block = null, tx = null, firstSeen, liquidity = null }) {
@@ -98,9 +101,23 @@ export function recordAccessors({ writer, reader }) {
     upsertExtra({ slotType, slot, contentHash, expiresAt }) { extra.run(slotType, slot, contentHash, integer(expiresAt, 'expiresAt')); },
     activeExtras: (now = Date.now()) => activeExtras.all(integer(now, 'now')),
     removeExtra: (slotType, slot) => removeExtra.run(slotType, slot).changes,
-    setEndpointHealth({ id, failures = 0, retryAt = 0, lastSuccess = null }) { health.run(id, failures, retryAt, lastSuccess); },
-    getEndpointHealth: id => endpoint.get(id),
-    setSetting: (key, value) => setting.run(key, encode(value)).changes,
-    getSetting: key => decoded(getSetting.get(key), 'value')?.value,
+    setEndpointHealth({ id, failures = 0, retryAt = 0, lastSuccess = null }) {
+      if (pendingHealth) pendingHealth.set(id, { id, failures, retryAt, lastSuccess });
+      else health.run(id, failures, retryAt, lastSuccess);
+    },
+    getEndpointHealth: id => pendingHealth?.get(id) ?? endpoint.get(id),
+    setSetting(key, value, { background = false } = {}) {
+      const encoded = encode(value);
+      if (pendingSettings && background) {
+        pendingSettings.set(key, { key, value: encoded });
+        return 0;
+      }
+      if (pendingSettings?.get(key)) pendingSettings.set(key, { key, value: encoded });
+      return setting.run(key, encoded).changes;
+    },
+    getSetting(key) {
+      const current = pendingSettings?.get(key);
+      return current ? JSON.parse(current.value) : decoded(getSetting.get(key), 'value')?.value;
+    },
   };
 }

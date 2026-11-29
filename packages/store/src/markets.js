@@ -16,14 +16,6 @@ export const MARKET_POLICY = Object.freeze({
 });
 
 const expired = `p.at < list_clock.now - ${MARKET_POLICY.maxPriceAge}`;
-const visibility = `CASE WHEN p.at IS NULL THEN 'unconfirmed' WHEN ${expired} THEN 'stale'
-  ELSE coalesce(s.visibility,'unconfirmed') END`;
-const staleSince = `CASE WHEN p.at IS NULL THEN NULL WHEN ${expired}
-  THEN min(coalesce(s.staleSince,p.at+${MARKET_POLICY.maxPriceAge}),p.at+${MARKET_POLICY.maxPriceAge})
-  ELSE s.staleSince END`;
-const columns = `a.*, p.price, p.priceReal, p.at, p.change1h, p.change24h, p.change7d,
-  p.volume24h, p.marketCap, p.fdv, p.trust, p.agents, p.exchanges, p.trending, p.floor, p.floorCurrency,
-  ${visibility} AS visibility, ${staleSince} AS staleSince`;
 // Every row in a page and its counts use the same clock reading, including on a slow scan.
 const assetsAt = time => ` FROM main.assets a LEFT JOIN prices p ON p.asset=a.id
   LEFT JOIN store_market_list s ON s.asset=a.id CROSS JOIN (SELECT ${time} AS now) list_clock`;
@@ -41,7 +33,7 @@ const tabs = {
 };
 
 /** @param {import('./database.js').StoreDatabase} db */
-export function marketAccessors({ writer, reader, transaction }) {
+export function marketAccessors({ writer, reader, transaction, evidence, deferred }) {
   // A derived list index. Existing stores start without standing evidence until the book refreshes them.
   writer.exec(`CREATE TABLE IF NOT EXISTS store_market_list (
     asset TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE, firstSeen INTEGER NOT NULL, lastObserved INTEGER,
@@ -53,17 +45,55 @@ export function marketAccessors({ writer, reader, transaction }) {
   const activity = writer.prepare(`INSERT INTO store_market_list(asset,firstSeen,lastObserved) VALUES (:asset,:at,:at)
     ON CONFLICT(asset) DO UPDATE SET lastObserved=excluded.lastObserved,forgotten=0
     WHERE lastObserved IS NULL OR excluded.lastObserved>lastObserved`);
+  const pendingActivity = deferred?.group('market activity', row => activity.run(row));
+  const writeRank = writer.prepare('UPDATE assets SET rank=?1 WHERE id=?2 AND rank IS NOT ?1');
+  const pendingRank = deferred?.group('asset ranks', ({ asset, rank }) => writeRank.run(rank, asset));
+  if (pendingRank) {
+    const rank = (asset, saved) => {
+      const pending = pendingRank.get(asset);
+      return pending ? pending.rank : saved;
+    };
+    reader.function('segment_asset_rank', rank);
+    writer.function('segment_asset_rank', rank);
+  }
   const saveVisibility = writer.prepare(`INSERT INTO store_market_list(asset,firstSeen,lastObserved,visibility,staleSince)
-    SELECT :asset,:at,:at,:visibility,:staleSince FROM prices WHERE asset=:asset AND at=:at
+    SELECT :asset,:at,:lastObserved,:visibility,:staleSince FROM prices WHERE asset=:asset AND at=:at
     ON CONFLICT(asset) DO UPDATE SET lastObserved=max(coalesce(lastObserved,0),excluded.lastObserved),
     forgotten=CASE WHEN excluded.lastObserved>coalesce(lastObserved,0) THEN 0 ELSE forgotten END,
     visibility=excluded.visibility,staleSince=excluded.staleSince
     WHERE lastObserved IS NULL OR excluded.lastObserved>lastObserved
       OR (visibility,staleSince) IS NOT (excluded.visibility,excluded.staleSince)`);
+  const pendingVisibility = deferred?.group('price visibility', row => saveVisibility.run(row));
+  if (pendingVisibility) {
+    reader.function('segment_visibility', (asset, saved) => pendingVisibility.get(asset)?.visibility ?? saved);
+    const classifyStale = (asset, saved) => {
+      const pending = pendingVisibility.get(asset);
+      return pending ? pending.staleSince : saved;
+    };
+    reader.function('segment_stale_since', classifyStale);
+    writer.function('segment_stale_since', classifyStale);
+    reader.function('segment_market_active', (asset, lastObserved) =>
+      Number(Math.max(pendingActivity.get(asset)?.at ?? -1, pendingVisibility.get(asset)?.lastObserved ?? -1) > (lastObserved ?? -1)));
+  }
+  const projectedVisibility = pendingVisibility ? 'segment_visibility(a.id,s.visibility)' : 's.visibility';
+  const projectedStale = pendingVisibility ? 'segment_stale_since(a.id,s.staleSince)' : 's.staleSince';
+  const visibility = `CASE WHEN p.at IS NULL THEN 'unconfirmed' WHEN ${expired} THEN 'stale'
+    ELSE coalesce(${projectedVisibility},'unconfirmed') END`;
+  const staleSince = `CASE WHEN p.at IS NULL THEN NULL WHEN ${expired}
+    THEN min(coalesce(${projectedStale},p.at+${MARKET_POLICY.maxPriceAge}),p.at+${MARKET_POLICY.maxPriceAge})
+    ELSE ${projectedStale} END`;
+  const effectiveRank = pendingRank ? 'segment_asset_rank(a.id,a.rank)' : sorts.rank;
+  const assetColumns = pendingRank
+    ? `a.id,a.chain,a.address,a.symbol,a.name,a.category,${effectiveRank} AS rank,a.views,a.kind`
+    : 'a.*';
+  const columns = `${assetColumns}, p.price, p.priceReal, p.at, p.change1h, p.change24h, p.change7d,
+    p.volume24h, p.marketCap, p.fdv, p.trust, p.agents, p.exchanges, p.trending, p.floor, p.floorCurrency,
+    ${visibility} AS visibility, ${staleSince} AS staleSince`;
   const hasMoveAlerts = writer.prepare("SELECT 1 FROM sqlite_schema WHERE name='api_move_alerts'").get();
   const protectedAsset = `a.id IN (SELECT asset FROM watchlist UNION SELECT asset FROM portfolio
     UNION SELECT asset FROM alerts ${hasMoveAlerts ? 'UNION SELECT asset FROM api_move_alerts' : ''})`;
-  const retained = `(coalesce(s.forgotten,0)=0 OR ${protectedAsset})`;
+  const retained = `(coalesce(s.forgotten,0)=0
+    ${pendingVisibility ? 'OR segment_market_active(a.id,s.lastObserved)' : ''} OR ${protectedAsset})`;
   const forget = writer.prepare(`UPDATE store_market_list SET forgotten=1 WHERE forgotten=0 AND coalesce(lastObserved,firstSeen)<=?
     AND asset NOT IN (SELECT a.id FROM assets a WHERE ${protectedAsset})`);
   const member = reader.prepare(`SELECT ${retained} AS kept FROM assets a
@@ -103,12 +133,14 @@ export function marketAccessors({ writer, reader, transaction }) {
   const linked = reader.prepare(`SELECT m.* FROM asset_markets am JOIN markets m ON m.id=am.market
     WHERE am.asset=? ORDER BY m.id`);
   const price = reader.prepare('SELECT * FROM prices WHERE asset = ?');
+  const visibilityState = pendingVisibility && writer.prepare(`SELECT p.at,s.lastObserved,s.visibility,s.staleSince
+    FROM prices p LEFT JOIN store_market_list s USING(asset) WHERE p.asset=?`);
   const prefixSearch = reader.prepare(`SELECT ` + columns + joined + ` WHERE a.id IN (
     SELECT id FROM assets WHERE symbol LIKE ? ESCAPE '!'
     UNION SELECT id FROM assets WHERE name LIKE ? ESCAPE '!'
     UNION SELECT id FROM assets WHERE address GLOB ?
     UNION SELECT id FROM assets WHERE id GLOB ?
-    ) AND ${retained} ORDER BY a.rank NULLS LAST, a.id LIMIT ? OFFSET ?`);
+    ) AND ${retained} ORDER BY ${effectiveRank} NULLS LAST, a.id LIMIT ? OFFSET ?`);
 
   function selection(options) {
     const { tab = 'all', chain, category, trust } = options;
@@ -142,9 +174,10 @@ export function marketAccessors({ writer, reader, transaction }) {
           ${all ? "OR 'dex:'||chain||':'||pool NOT IN (SELECT id FROM main.markets)" : ''})`;
       }
     } else if (!all) {
-      const recent = `EXISTS (SELECT 1 FROM obs WHERE market=m.id
+      const recent = `(${evidence ? `segment_market_recent(m.id,${now - MARKET_POLICY.maxPriceAge}) OR ` : ''}
+        EXISTS (SELECT 1 FROM obs WHERE market=m.id
         AND srcTs>=${now - MARKET_POLICY.maxPriceAge - OBS_SPAN_MS}
-        AND coalesce(lastTs,srcTs)>=${now - MARKET_POLICY.maxPriceAge})`;
+        AND coalesce(lastTs,srcTs)>=${now - MARKET_POLICY.maxPriceAge}))`;
       if (tab === 'new') sources = `pools AS (SELECT * FROM main.pools WHERE firstSeen>=${now - MARKET_POLICY.maxNewAge})`;
       if (tab === 'derivatives') sources = `markets AS (SELECT m.* FROM main.markets m WHERE ${recent})`;
       if (tab === 'exchanges') sources = `recent_venues AS (
@@ -164,7 +197,8 @@ export function marketAccessors({ writer, reader, transaction }) {
     order ??= ['rank', 'symbol', 'name'].includes(sort) || (tab === 'losers' && sort === 'change24h') ? 'asc' : 'desc';
     if (!Object.hasOwn(sorts, sort) || !['asc', 'desc'].includes(order)) throw new RangeError('Unknown markets sort');
     const { filter, params } = selection(options);
-    return reader.prepare('SELECT ' + columns + joined + filter + visibleFilter(options) + ' ORDER BY ' + sorts[sort] + ' ' + order +
+    return reader.prepare('SELECT ' + columns + joined + filter + visibleFilter(options) + ' ORDER BY ' +
+      (sort === 'rank' ? effectiveRank : sorts[sort]) + ' ' + order +
       ' NULLS LAST, a.id LIMIT ? OFFSET ?').all(options.now ?? clock(), ...params, ...page(options));
   }
 
@@ -196,7 +230,10 @@ export function marketAccessors({ writer, reader, transaction }) {
         saveCutoff.run(String(cutoff));
       });
     },
-    recordMarketActivity(asset, at) { activity.run({ asset, at }); },
+    recordMarketActivity(asset, at) {
+      if (!pendingActivity) { activity.run({ asset, at }); return; }
+      if (at > (pendingActivity.get(asset)?.at ?? -1)) pendingActivity.set(asset, { asset, at });
+    },
     /** A New discovery can precede registration. Use its first local sighting until a market is registered. */
     retainedDiscoveries(rows) {
       const saved = forgetCutoff.get();
@@ -225,10 +262,15 @@ export function marketAccessors({ writer, reader, transaction }) {
       const colon = typeof id === 'string' ? id.indexOf(':') : -1;
       if (colon < 1 || colon === id.length - 1) throw new TypeError('Expected chain:address asset id');
       assetWrite.run(id, id.slice(0, colon), id.slice(colon + 1), symbol, name, category, rank, kind);
+      if (pendingRank?.get(id)) pendingRank.set(id, { asset: id, rank });
       if (tracking) register.run(id, clock());
     },
     getAsset: id => asset.get(clock(), id),
     recordView: id => view.run(id).changes,
+    setAssetRank(asset, rank) {
+      if (pendingRank) pendingRank.set(asset, { asset, rank });
+      else writeRank.run(rank, asset);
+    },
     upsertMarket({ id, kind, exchange = null, chain = null, base, quote, instrument = 'spot',
       volume24h = null, funding = null, openInterest = null, oiChange24h = null }) {
       marketWrite.run(id, kind, exchange, chain, base, quote, instrument, volume24h, funding, openInterest, oiChange24h);
@@ -243,7 +285,18 @@ export function marketAccessors({ writer, reader, transaction }) {
       return transaction(() => {
         const changes = savePrice.run(asset, decimal(price), integer(at, 'at'), change1h, change24h, change7d,
           volume24h, marketCap, fdv, trust, agents, exchanges, trending, floor === null ? null : decimal(floor, 'floor'), floorCurrency).changes;
-        const classified = saveVisibility.run({ asset, at, visibility, staleSince }).changes;
+        if (pendingVisibility) {
+          const saved = visibilityState.get(asset);
+          if (saved?.at !== at) return changes;
+          const prior = pendingVisibility.get(asset) ?? saved;
+          if (prior.visibility !== visibility || prior.staleSince !== staleSince ||
+              at > (prior.lastObserved ?? -1)) {
+            pendingVisibility.set(asset, { asset, at, visibility, staleSince, lastObserved: Math.max(at, prior.lastObserved ?? -1) });
+            return 1;
+          }
+          return changes;
+        }
+        const classified = saveVisibility.run({ asset, at, lastObserved: at, visibility, staleSince }).changes;
         return changes || classified;
       });
     },
