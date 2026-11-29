@@ -1261,13 +1261,15 @@ export class EvmSource {
     pools = pools.map(p => ({ ...p, manager: this.chain.deployments.find(d => d.kind === p.kind && d.name === p.dex)?.address }))
       .filter(p => p.kind !== 'v4' || p.manager)
     const states = await this.snapshots(pools, calls => multiRead(rpc, this.chain, calls))
-    for (const [i, p] of pools.entries()) {
-      const state = states[i], m = this.registry.markets.get('dex:' + p.chain + ':' + p.pool)
-      if (!state || !m) continue
-      if (state.empty || state.liquidity != null)
-        this.saveDepth.run(state.empty ? 0 : state.liquidity, p.chain, p.pool)
-      if (!state.empty) rows.push(this.stateRow(m, state.price, at))
-    }
+    this.store.transaction(() => {
+      for (const [i, p] of pools.entries()) {
+        const state = states[i], m = this.registry.markets.get('dex:' + p.chain + ':' + p.pool)
+        if (!state || !m) continue
+        if (state.empty || state.liquidity != null)
+          this.saveDepth.run(state.empty ? 0 : state.liquidity, p.chain, p.pool)
+        if (!state.empty) rows.push(this.stateRow(m, state.price, at))
+      }
+    })
     this.coverage?.announceSeeds(this, rows)
     this.publish(rows)
   }
