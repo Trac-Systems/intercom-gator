@@ -496,8 +496,10 @@ export function* aggregateAssetsSteps(assets, markets, now, references = new Map
   for (const m of markets) {
     if (!byBase.has(m.base)) byBase.set(m.base, [])
     byBase.get(m.base).push(m)
-    if (!byQuote.has(m.quote)) byQuote.set(m.quote, [])
-    byQuote.get(m.quote).push(m)
+    if (lenders?.has(m.quote)) {
+      if (!byQuote.has(m.quote)) byQuote.set(m.quote, [])
+      byQuote.get(m.quote).push(m)
+    }
   }
   const resolved = new Map(references)
   const fiat = { price: 1, at: Infinity, why: { stale: false, depegs: [] } }
@@ -507,18 +509,19 @@ export function* aggregateAssetsSteps(assets, markets, now, references = new Map
   const rates = new Map([...references, ...frontier])
   const paths = new WeakMap()
   const evaluate = (asset, available) => {
-    const entries = []
-    const dependencies = new Set([asset.id])
+    let entries, dependencies
     for (const market of byBase.get(asset.id) ?? []) {
       const rate = available.get(market.quote)
       if (!rate || market.quote === asset.id || paths.get(rate)?.has(asset.id)) continue
       const priceText = multiplyPrice(market.priceText ?? market.price, rate.priceText ?? rate.price)
       const price = Number(priceText)
       if (!(price > 0) || !Number.isFinite(price)) continue
+      dependencies ??= new Set([asset.id])
       dependencies.add(market.quote)
       for (const id of paths.get(rate) ?? []) dependencies.add(id)
       const depegs = [...rate.why.depegs]
       if (assets.get(market.quote)?.stable && Math.abs(rate.price - 1) > 0.01) depegs.push(market.quote)
+      entries ??= []
       entries.push({
         market,
         price,
@@ -537,7 +540,7 @@ export function* aggregateAssetsSteps(assets, markets, now, references = new Map
       })
     }
     collisions?.delete(asset.id)
-    const result = entries.length
+    const result = entries
       ? summarize(asset, entries, now, {
         reference: referencePrices?.get(asset.id) ?? references.get(asset.id)?.price, pinned, collisions, dayRatio })
       : null

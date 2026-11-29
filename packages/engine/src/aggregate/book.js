@@ -542,22 +542,25 @@ export class MarketBook {
       }
     }
   }
-  poolDepthMap() {
+  poolDepthMap(snapshots) {
     const depths = new Map()
     for (const { base, quote, liquidity } of this.poolDepths.iterate()) {
-      depths.set(base, Math.max(depths.get(base) ?? 0, liquidity))
-      depths.set(quote, Math.max(depths.get(quote) ?? 0, liquidity))
+      if (snapshots.has(base)) depths.set(base, Math.max(depths.get(base) ?? 0, liquidity))
+      if (snapshots.has(quote)) depths.set(quote, Math.max(depths.get(quote) ?? 0, liquidity))
     }
     return depths
   }
-  classify(snapshots, now, priorStale, depths = this.poolDepthMap(), prices = this.marketPrices) {
+  classify(snapshots, now, priorStale, depths = this.poolDepthMap(snapshots), prices = this.marketPrices) {
     const dexAssets = new Set(), tradedOnDex = new Set(), supportedCex = new Set()
     const supported = new Set(), zeroTurnover = new Map(), lastMarketExpiry = new Map(), turnoverChains = new Set()
     for (const m of this.registry.markets.values()) {
-      if (m.kind === 'dex') { dexAssets.add(m.base); dexAssets.add(m.quote) }
+      if (m.kind !== 'dex') continue
+      if (snapshots.has(m.base)) dexAssets.add(m.base)
+      if (snapshots.has(m.quote)) dexAssets.add(m.quote)
     }
     for (const m of prices.values()) {
-      lastMarketExpiry.set(m.base, Math.max(lastMarketExpiry.get(m.base) ?? 0, m.at + 3 * m.window))
+      if (snapshots.has(m.base))
+        lastMarketExpiry.set(m.base, Math.max(lastMarketExpiry.get(m.base) ?? 0, m.at + 3 * m.window))
       if (!m.provenAgents.length || now - m.at > Math.min(3 * m.window, MARKET_POLICY.maxPriceAge)) continue
       if (m.kind === 'cex') {
         supportedCex.add(m.base)
@@ -607,8 +610,12 @@ export class MarketBook {
   /** Volume plausibility (volume-guard.js) on the current market medians, valued at the previous rebuild's rates. */
   guardVolumes(prices = this.marketPrices) {
     const snapshots = this.snapshots
+    // A DEX can corroborate turnover only for a base being evaluated on a CEX.
+    const cexBases = new Set()
+    for (const p of prices.values()) if (p.kind === 'cex') cexBases.add(p.base)
     const rows = []
     for (const p of prices.values()) {
+      if (!cexBases.has(p.base)) continue
       const evidence = p.kind === 'cex' ? this.registry.venues.get(p.exchange)?.volumeEvidence?.get(p.id) : null
       const rate = evidence?.book ? quoteRate(snapshots, p.quote) : null
       rows.push({ id: p.id, kind: p.kind, exchange: p.exchange ?? null, base: p.base, quote: p.quote,
@@ -802,7 +809,6 @@ export class MarketBook {
       if (late()) { busy += performance.now() - mark; yield; mark = performance.now() }
       looked.set(asset, history(asset))
     }
-    const depths = this.poolDepthMap()
     if (late()) { busy += performance.now() - mark; yield; mark = performance.now() }
     // Retain a last-known value after raw-history pruning. If raw evidence still exists
     // but is now ineligible (mute, missing FX), remove its cached valuation on restart too.
@@ -880,6 +886,7 @@ export class MarketBook {
     }
     // Visibility depends on the medians' base and quote, which applySplits can rebind: classified ahead of the last
     // slice unless a split is pending (rare), then after it as before.
+    const depths = this.poolDepthMap(next)
     const splitting = this.registry.splitsPending(collisions, review)
     if (!splitting) this.classify(next, now, priorStale, depths, prices)
     if (late()) { busy += performance.now() - mark; yield; mark = performance.now() }
