@@ -94,8 +94,8 @@ export function sourceTransactions(transaction, enabled) {
     flush,
     batchWrites: enabled ? write => new Promise((resolve, reject) => {
       queued.push({ write, resolve, reject });
-      if (queued.length >= 8) flush();
-      else if (!timer) timer = setTimeout(flush, 250);
+      if (queued.length >= 16) flush();
+      else if (!timer) timer = setTimeout(flush, 500);
     }) : async write => transaction(write),
   };
 }

@@ -1,0 +1,106 @@
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, statSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+import { openStore } from '@gator/store'
+import { migrations } from '../src/schema.js'
+import { derivativeSnapshots } from '../src/sources/derivative-snapshots.js'
+import { packedLogQueue } from '../src/sources/evm-log-queue.js'
+import { evmTrades } from '../src/sources/evm-trades.js'
+
+const market = 'dex:eth:pool'
+function setup(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'gator-source-writes-'))
+  const clock = () => 1_790_000_000_000
+  let store
+  const open = () => {
+    store = openStore({ file: join(dir, 'gator.db'), migrations, segmented: true, clock })
+    store.upsertMarket({ id: market, kind: 'dex', chain: 'eth', base: 'eth:one', quote: 'eth:two' })
+    return { store }
+  }
+  t.after(() => { try { store?.close() } finally { rmSync(dir, { force: true, recursive: true }) } })
+  return { open, clock, close: () => store.close() }
+}
+
+test('packed EVM logs bound WAL writes and replay only unacknowledged entries', t => {
+  const node = setup(t)
+  let { store } = node.open()
+  const chain = 'eth'
+  let queue = packedLogQueue(store, chain)
+  store.writer.exec('PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE)')
+  const logs = Array.from({ length: 1024 }, (_, i) => [10 + Math.floor(i / 64), i % 64, 1,
+    JSON.stringify({ block: i, data: 'ab0123456789'.repeat(60) })])
+  store.transaction(() => queue.append(logs))
+  assert.ok(statSync(store.file + '-wal').size < 128 * 1024)
+  const first = queue.next([], () => [])
+  assert.equal(first.length, 64)
+  assert.throws(() => store.transaction(() => {
+    queue.done(first[0].block, first[0].idx, first[0].batch)
+    throw Error('aborted')
+  }), /aborted/)
+  assert.equal(queue.size(1), 1024)
+  store.transaction(() => {
+    for (const row of first.slice(0, 60)) queue.done(row.block, row.idx, row.batch)
+  })
+  node.close()
+  ;({ store } = node.open())
+  queue = packedLogQueue(store, chain)
+  assert.equal(queue.size(1), 964)
+  assert.deepEqual(queue.next([], () => []).map(row => row.idx), [60, 61, 62, 63])
+  assert.ok(statSync(store.file + '-wal').size < 128 * 1024)
+})
+
+test('EVM trades are immediately queryable and share a durable batch with log acknowledgements', t => {
+  const node = setup(t)
+  let { store } = node.open()
+  const now = node.clock()
+  const trades = evmTrades(store)
+  const queue = packedLogQueue(store, 'eth')
+  store.transaction(() => queue.append([[1, 1, 0, '{}']]))
+  store.writer.exec('PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE)')
+  for (let i = 0; i < 256; i++) store.transaction(() => trades.save.run(market, 1, i, now, 5))
+  store.transaction(() => trades.save.run(market, 1, 1, now, 200))
+  assert.throws(() => store.transaction(() => {
+    trades.save.run(market, 2, 0, now, 200)
+    throw Error('aborted')
+  }), /aborted/)
+  assert.equal(store.reader.prepare('SELECT sum(baseVolume) AS v FROM engine_trades').get().v, 1280)
+  assert.equal(store.reader.prepare('SELECT count(*) AS n FROM main.engine_trades').get().n, 0)
+  const [log] = queue.next([], () => [])
+  store.transaction(() => queue.done(log.block, log.idx, log.batch))
+  store.flushObservations()
+  assert.ok(statSync(store.file + '-wal').size < 96 * 1024)
+  node.close()
+  ;({ store } = node.open())
+  assert.equal(store.reader.prepare('SELECT sum(baseVolume) AS v FROM engine_trades').get().v, 1280)
+  assert.equal(packedLogQueue(store, 'eth').size(), 0)
+})
+
+test('derivative frames retain the latest funding, interest and source time through restart', t => {
+  const node = setup(t)
+  let { store } = node.open()
+  const snapshots = derivativeSnapshots(store)
+  const now = node.clock()
+  store.writer.exec('PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE)')
+  for (let i = 0; i < 50; i++) {
+    store.transaction(() => {
+      for (let j = 0; j < 256; j++) snapshots.save('spot', 'PERP-' + j, i % 2 ? null : .01, i, now + i)
+    })
+    if (i % 5 === 4) store.flushObservations()
+  }
+  assert.equal(store.writer.prepare('SELECT count(*) AS n FROM engine_derivatives').get().n, 0)
+  assert.ok(statSync(store.file + '-wal').size < 192 * 1024)
+  const get = () => store.reader.prepare("SELECT * FROM engine_derivatives WHERE symbol='PERP-0'").get()
+  assert.deepEqual([get().funding, get().openInterest, get().at], [.01, 49, now + 49])
+  node.close()
+  ;({ store } = node.open())
+  const reopened = derivativeSnapshots(store)
+  assert.deepEqual([get().funding, get().openInterest, get().at], [.01, 49, now + 49])
+  store.transaction(() => reopened.expire(now + 50))
+  assert.equal(get(), undefined)
+  node.close()
+  ;({ store } = node.open())
+  derivativeSnapshots(store)
+  assert.equal(get(), undefined)
+})

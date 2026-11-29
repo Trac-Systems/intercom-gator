@@ -12,6 +12,7 @@ import { PoolHints } from './sources/pool-hints.js'
 import { CATCHUP_JOB, PoolCatchup, POOL_CHANNEL } from './intel/pool-catchup.js'
 import { HttpSources } from './sources/http.js'
 import { derivativeJobs } from './sources/derivatives.js'
+import { derivativeSnapshots } from './sources/derivative-snapshots.js'
 import { fetchTickers, loadNextSymbol } from './sources/cex.js'
 import { registerVenueContracts } from './sources/venue-contracts/index.js'
 import { PendingDexQuotes } from './coverage/seed-identity.js'
@@ -191,18 +192,14 @@ export class Engine extends EventEmitter {
     const save = store.writer.prepare(`INSERT INTO engine_references VALUES (?,?,?,?) ON CONFLICT(asset,provider)
       DO UPDATE SET price=excluded.price,at=excluded.at
       WHERE excluded.at>=at AND (price,at) IS NOT (excluded.price,excluded.at)`)
-    const derivative = store.writer.prepare(`INSERT INTO engine_derivatives VALUES (?,?,?,?,?)
-      ON CONFLICT(exchange,symbol) DO UPDATE SET funding=coalesce(excluded.funding,funding),
-      openInterest=coalesce(excluded.openInterest,openInterest),at=excluded.at
-      WHERE (funding,openInterest,at) IS NOT
-        (coalesce(excluded.funding,funding),coalesce(excluded.openInterest,openInterest),excluded.at)`)
+    this.derivativeSnapshots = derivativeSnapshots(store)
     const interest = store.writer.prepare(`INSERT INTO engine_interest_history VALUES (?,?,?,?)
       ON CONFLICT(exchange,symbol,hour) DO UPDATE SET value=excluded.value WHERE value IS NOT excluded.value`)
     this.saveDerivative = (venue, symbol, funding, oi, at) => {
       const num = (n) => (['string', 'number'].includes(typeof n) && n !== '' && Number.isFinite(+n) ? +n : null)
       if (typeof symbol === 'string' && symbol.length <= 80 && (num(funding) != null || num(oi) != null)) {
         store.transaction(() => {
-          derivative.run(venue, symbol, num(funding), num(oi), at)
+          this.derivativeSnapshots.save(venue, symbol, num(funding), num(oi), at)
           if (num(oi) != null) interest.run(venue, symbol, at - (at % 3600000), num(oi))
         })
       }
@@ -543,7 +540,10 @@ export class Engine extends EventEmitter {
       this.active = true
       if (this.evm.size) this.catchup.join(this.abort.signal)
       this.unregister = this.store.onPrune?.((db, { now }) => {
-        for (const table of ['engine_trades', 'engine_derivatives', 'engine_references'])
+        this.derivativeSnapshots.expire(now - 86400_000)
+        const tables = ['main.engine_references']
+        if (!this.store.deferred || !this.evm.size) tables.push('main.engine_trades')
+        for (const table of tables)
           db.prepare('DELETE FROM ' + table + ' WHERE at<?').run(now - 86400_000)
         db.prepare('DELETE FROM engine_v4_lookup WHERE lastSeen<?').run(now - 86400_000)
         db.prepare('DELETE FROM engine_interest_history WHERE hour<?').run(now - 2 * 86400_000)

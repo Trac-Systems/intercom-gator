@@ -105,7 +105,10 @@ export function openDatabase({ file, profile, migrations = [], segmented = false
     if (journal_mode !== 'wal') throw new Error('SQLite WAL mode is required');
     // Give overlapping ingest batches time to share a checkpoint. Keep the ordinary
     // checkpoint below the on-disk WAL retention limit and bound the writer page cache.
-    const walLimit = 16 * 1024 ** 2;
+    // The segmented daemon has several coalesced journals writing to many of
+    // the same pages. A larger checkpoint window lets more of those frames
+    // collapse to one page write while keeping the cache and WAL bounded.
+    const walLimit = (segmented ? 64 : 16) * 1024 ** 2;
     const { page_size: pageSize } = writer.prepare('PRAGMA page_size').get();
     const checkpointPages = Math.floor((walLimit - 32) / (pageSize + 24));
     writer.exec(`PRAGMA journal_size_limit = ${walLimit}; PRAGMA wal_autocheckpoint = ${checkpointPages};

@@ -7,6 +7,8 @@ import { decimal } from '../obs/index.js'
 import { logWindow } from './bundle-adapter.js'
 import { RateLimited } from '../scheduler/index.js'
 import { seedMemo, seedMemoKey } from './seed-memo.js'
+import { packedLogQueue } from './evm-log-queue.js'
+import { evmTrades } from './evm-trades.js'
 
 // One address/ID chunk per trade job. Reserve queue capacity for factory discoveries.
 // seed: probes per seed page (one Multicall3 eth_call per 128 lookups, so a page costs the same RPCs at any size);
@@ -182,6 +184,7 @@ export class EvmSource {
     for (const e of syncs) if (this.chain.deployments.some(d => d.topics.includes(e.topic0)))
       this.chain.events[e.topic0] = { topic: e.topic0, emitter: 'pool', signature: e.signature, topicCount: 1, dataWords: 2 }
     const db = store.writer
+    const trades = evmTrades(store)
     this.cursor = db.prepare('SELECT block FROM engine_heads WHERE chain=?')
     this.advance = db.prepare('INSERT OR REPLACE INTO engine_heads VALUES (?,?)')
     this.enqueue = db.prepare('INSERT OR IGNORE INTO engine_logs(chain,block,idx,log) VALUES (?,?,?,?)')
@@ -190,7 +193,7 @@ export class EvmSource {
       SELECT block FROM engine_logs WHERE chain=? ORDER BY creation DESC,block LIMIT 1) ORDER BY idx`)
     this.laneSize = db.prepare('SELECT count(*) AS n FROM engine_logs WHERE chain=? AND creation=?')
     this.trackCursor = db.prepare('INSERT OR REPLACE INTO engine_pool_scans VALUES (?,?,?,?)')
-    this.tracked = db.prepare(`WITH candidates AS (
+    this.tracked = store.reader.prepare(`WITH candidates AS (
       SELECT p.*,s.block AS scanned,s.polled,
         (m.base IN (SELECT asset FROM watchlist UNION SELECT asset FROM portfolio)
           OR m.quote IN (SELECT asset FROM watchlist UNION SELECT asset FROM portfolio)) AS pinned,
@@ -206,18 +209,25 @@ export class EvmSource {
     this.pending = db.prepare('SELECT 1 FROM engine_logs WHERE chain=? LIMIT 1')
     this.localPool = db.prepare(`SELECT 1 FROM pools p JOIN engine_market_data d
       ON d.market='dex:'||p.chain||':'||p.pool WHERE p.chain=? AND d.fromHint=0 LIMIT 1`)
-    this.queueSize = db.prepare('SELECT count(*) AS n FROM engine_logs WHERE chain=?')
+    const queueSize = db.prepare('SELECT count(*) AS n FROM engine_logs WHERE chain=?')
+    this.queueSize = { get: id => ({ n: queueSize.get(id).n + (id === this.chain.id ? this.logBatches?.size() ?? 0 : 0) }) }
     this.done = db.prepare('DELETE FROM engine_logs WHERE chain=? AND block=? AND idx=?')
+    if (store.deferred) {
+      this.logBatches = packedLogQueue(store, this.chain.id)
+      this.legacyLog = db.prepare('SELECT 1 FROM engine_logs WHERE chain=? AND block=? AND idx=?')
+      this.legacyBlock = db.prepare('SELECT * FROM engine_logs WHERE chain=? AND block=? ORDER BY idx')
+    }
     this.poolInfo = db.prepare(`SELECT p.*,k.stable,k.spacing,d.fromHint FROM pools p JOIN engine_market_data d
       ON d.market='dex:'||p.chain||':'||p.pool LEFT JOIN engine_pool_parameters k USING(chain,pool)
       WHERE p.chain=? AND p.pool=?`)
     this.saveParams = db.prepare('INSERT OR REPLACE INTO engine_pool_parameters VALUES (?,?,?,?)')
     this.saveCreation = db.prepare('INSERT OR REPLACE INTO engine_pool_history(chain,pool,at,verified) VALUES (?,?,?,1)')
-    this.addTrade = db.prepare('INSERT OR IGNORE INTO engine_trades VALUES (?,?,?,?,?)')
-    this.volume = db.prepare(
-      'SELECT coalesce(sum(baseVolume),0) AS v FROM engine_trades WHERE market=? AND at BETWEEN ? AND ?'
-    )
-    this.purge = db.prepare('DELETE FROM engine_trades WHERE at<?')
+    this.addTrade = trades.save
+    this.volume = db.prepare(store.deferred
+      ? `SELECT coalesce(sum(baseVolume),0) AS v FROM (
+          SELECT baseVolume,at,block,idx FROM engine_trades WHERE market=? AND at BETWEEN ? AND ? ORDER BY at,block,idx)`
+      : 'SELECT coalesce(sum(baseVolume),0) AS v FROM engine_trades WHERE market=? AND at BETWEEN ? AND ?')
+    this.purge = trades.purge
     this.unknown = db.prepare(`INSERT INTO engine_v4_lookup VALUES (?,?,?,?,?,?) ON CONFLICT(chain,pool)
       DO UPDATE SET lastSeen=excluded.lastSeen,log=excluded.log`)
     this.lookup = db.prepare(
@@ -254,7 +264,7 @@ export class EvmSource {
       DO UPDATE SET retryAt=excluded.retryAt WHERE excluded.retryAt IS NOT retryAt`)
     this.seedAttempts = seedMemo(store)
     this.expireSeed = db.prepare('DELETE FROM engine_seed_attempts WHERE chain=? AND retryAt<=?')
-    this.assetPrice = db.prepare('SELECT priceReal,trust FROM prices WHERE asset=? AND at>=? AND priceReal>0')
+    this.assetPrice = store.reader.prepare('SELECT priceReal,trust FROM prices WHERE asset=? AND at>=? AND priceReal>0')
     this.saveDepth = db.prepare('UPDATE pools SET liquidity=?1 WHERE chain=?2 AND pool=?3 AND liquidity IS NOT ?1')
     // The deepest funded pool of each token: one fresh pool keeps a token's price confirmed. The 16 deepest pools
     // overall were mostly one token's fee tiers (BSC: USDT/WBNB), and a token's other pools waited for a rotation.
@@ -364,6 +374,26 @@ export class EvmSource {
     const count = (this.store.getSetting(key)?.count ?? 0) + 1
     this.store.setSetting(key, { from, to, count, at: this.clock() }, { background: true })
   }
+  writeLogs(creation, write) {
+    const chain = this.chain.id, statement = creation ? this.creation : this.enqueue
+    const queue = this.logBatches
+    if (!queue) return write((block, idx, log) => statement.run(chain, block, idx, this.packLog(log)).changes)
+    const rows = [], keys = new Set(), room = queue.room()
+    write((block, idx, log) => {
+      const key = block + ':' + idx
+      if (keys.has(key) || queue.has(block, idx) || this.legacyLog.get(chain, block, idx)) return 0
+      const text = JSON.stringify(log)
+      if (!room.rows || text.length > room.chars || text.length > 32 * 1024) {
+        return statement.run(chain, block, idx, this.packLog(log)).changes
+      }
+      room.rows--
+      room.chars -= text.length
+      keys.add(key)
+      rows.push([block, idx, Number(creation), text])
+      return 1
+    })
+    queue.append(rows)
+  }
   async scan(last, filter, creation, accept, advance, rpc = this.rpc) {
     const chain = this.chain.id, lane = creation ? 'creation' : rpc === this.rpc ? 'trades' : 'public-trades'
     const span = creation ? 'span' : 'tradeSpan'
@@ -409,20 +439,22 @@ export class EvmSource {
     await this.store.batchWrites(() => {
       if (next < from) this.gap(lane, next, from - 1)
       const capacity = creation ? 1024 : 3072
-      const insert = creation ? this.creation : this.enqueue
-      let remaining = Math.max(0, capacity - this.laneSize.get(chain, Number(creation)).n)
+      const pending = this.logBatches?.size(Number(creation)) ?? 0
+      let remaining = Math.max(0, capacity - this.laneSize.get(chain, Number(creation)).n - pending)
       let missed = null
-      for (const log of logs) {
-        const block = uint(log?.blockNumber), idx = uint(log?.logIndex)
-        if (block == null || block < from || block > to || idx == null || !/^0x[0-9a-f]{64}$/i.test(log.transactionHash))
-          continue
-        const event = this.chain.events[log.topics?.[0]]
-        if (!event || !filter.topics[0].includes(event.topic)) continue
-        const decoded = decodeEvent(log, event)
-        if (!decoded || !accept(decoded, event, block)) continue
-        if (remaining > 0) remaining -= insert.run(chain, block, idx, this.packLog(log)).changes
-        else missed = Math.min(missed ?? block, block)
-      }
+      this.writeLogs(creation, insert => {
+        for (const log of logs) {
+          const block = uint(log?.blockNumber), idx = uint(log?.logIndex)
+          if (block == null || block < from || block > to || idx == null || !/^0x[0-9a-f]{64}$/i.test(log.transactionHash))
+            continue
+          const event = this.chain.events[log.topics?.[0]]
+          if (!event || !filter.topics[0].includes(event.topic)) continue
+          const decoded = decodeEvent(log, event)
+          if (!decoded || !accept(decoded, event, block)) continue
+          if (remaining > 0) remaining -= insert(block, idx, log)
+          else missed = Math.min(missed ?? block, block)
+        }
+      })
       if (missed != null) this.gap(lane + '-overflow', missed, to)
       advance(to)
     })
@@ -524,12 +556,12 @@ export class EvmSource {
       const prev = newest.get(s.pool)
       if (!prev || block > prev.block || (block === prev.block && idx > prev.idx)) newest.set(s.pool, { block, idx, log })
     }
-    await this.store.batchWrites(() => {
+    await this.store.batchWrites(() => this.writeLogs(false, insert => {
       for (const [pool, { block, idx, log }] of newest) {
-        this.enqueue.run(chain, block, idx, this.packLog(log))
+        insert(block, idx, log)
         job.pools.delete(pool)
       }
-    })
+    }))
     job.left -= job.to - from + 1
     job.to = from - 1
     job.span = Math.min(2 * job.span, this.lookbackBlocks, 10_000)
@@ -778,14 +810,17 @@ export class EvmSource {
   }
   stateReady() {
     const now = this.clock()
-    return !!this.pending.get(this.chain.id) ||
+    return this.hasPendingLogs() ||
       ((this.refreshAt <= now || (this.chain.multicall && this.deepAt <= now)) && this.hasPools())
+  }
+  hasPendingLogs() {
+    return !!(this.logBatches?.size() || this.pending.get(this.chain.id))
   }
   async scheduledState() {
     // A chain with a constant stream of launchpad creations always had queued logs, so its pools were never
     // refreshed (robinhood: 1,236 stored pools, no live token, 11-20). The refresh is one call per period and runs
     // before decoding, so an always-overdue state page and queued swaps both get their turn.
-    if (!this.pending.get(this.chain.id)) return this.refreshState()
+    if (!this.hasPendingLogs()) return this.refreshState()
     try {
       await this.refreshState()
     } catch (error) {
@@ -795,12 +830,12 @@ export class EvmSource {
     }
     for (let i = 0; i < this.limits.blocks; i++) {
       await this.state()
-      if (!this.pending.get(this.chain.id)) break
+      if (!this.hasPendingLogs()) break
     }
   }
   async state() {
-    const chain = this.chain.id,
-      queued = this.queue.all(chain, chain)
+    const chain = this.chain.id, legacy = this.queue.all(chain, chain)
+    const queued = this.logBatches?.next(legacy, block => this.legacyBlock.all(chain, block)) ?? legacy
     if (!queued.length) return this.refreshState()
     const block = queued[0].block
     if (this.decodeBlock !== block) this.work.clear()
@@ -873,9 +908,18 @@ export class EvmSource {
     for (const p of discoveries) this.discover(p)
     this.publish([...rows.values()])
     // Ingest before acknowledging the decode queue. A crash can replay work; both obs and volume deduplicate.
-    await this.store.batchWrites(() => {
-      for (const r of batch) this.done.run(chain, block, r.idx)
-    })
+    const acknowledge = () => {
+      for (const r of batch) {
+        if (r.batch) this.logBatches.done(block, r.idx, r.batch)
+        else this.done.run(chain, block, r.idx)
+      }
+    }
+    if (this.logBatches && batch.every(row => row.batch)) {
+      this.store.transaction(acknowledge)
+    } else {
+      this.store.deferred?.flush({ seal: false })
+      await this.store.batchWrites(acknowledge)
+    }
     this.work.clear()
   }
   /** V4 pool IDs hash the currencies. Resolve older pools through indexed Initialize logs,
@@ -920,9 +964,11 @@ export class EvmSource {
     )
     await this.store.batchWrites(() => {
       if (initialization || this.poolInfo.get(chain, item.pool)) {
-        for (const log of [initialization, readLog(item.log)].filter(Boolean)) {
-          this.enqueue.run(chain, uint(log.blockNumber), uint(log.logIndex), this.packLog(log))
-        }
+        this.writeLogs(false, insert => {
+          for (const log of [initialization, readLog(item.log)].filter(Boolean)) {
+            insert(uint(log.blockNumber), uint(log.logIndex), log)
+          }
+        })
         this.forget.run(chain, item.pool)
       } else {
         this.store.writer
