@@ -128,9 +128,12 @@ export class Registry {
     this.db = store.writer
     this.writeAsset = this.db.prepare(`INSERT INTO engine_asset_data VALUES (?,?,?,?,?)
       ON CONFLICT(asset) DO UPDATE SET decimals=coalesce(excluded.decimals,decimals),
-      supply=coalesce(excluded.supply,supply), totalSupply=coalesce(excluded.totalSupply,totalSupply), stable=excluded.stable`)
+      supply=coalesce(excluded.supply,supply), totalSupply=coalesce(excluded.totalSupply,totalSupply), stable=excluded.stable
+      WHERE (decimals,supply,totalSupply,stable) IS NOT (coalesce(excluded.decimals,decimals),
+        coalesce(excluded.supply,supply),coalesce(excluded.totalSupply,totalSupply),excluded.stable)`)
     this.writeMarket = this.db.prepare(`INSERT INTO engine_market_data(market,symbol,inverse) VALUES (?,?,?)
-      ON CONFLICT(market) DO UPDATE SET symbol=coalesce(excluded.symbol,symbol), inverse=excluded.inverse`)
+      ON CONFLICT(market) DO UPDATE SET symbol=coalesce(excluded.symbol,symbol), inverse=excluded.inverse
+      WHERE (symbol,inverse) IS NOT (coalesce(excluded.symbol,symbol),excluded.inverse)`)
     this.discoveryCategories = new Map(categorySources.flatMap(s =>
       (s.assetCategories ?? []).filter(a => this.chains.has(a.id.split(':', 1)[0]))
         .map(a => [a.id, categoryLabels[a.category]])))
@@ -293,13 +296,16 @@ export class Registry {
       this.db.prepare('DELETE FROM engine_latest WHERE market=?').run(market.id)
       for (const cleared of this.latestCleared) cleared(market.id)
     }
-    this.store.upsertMarket(market)
-    if (this.assets.has(market.base)) this.store.linkAssetMarket(market.base, market.id)
-    this.writeMarket.run(market.id, market.symbol ?? null, market.inverse ? 1 : 0)
+    this.saveMarket(market)
     this.markets.set(market.id, market)
     return market
   }
-  cex(venueId, baseLabel, quoteLabel, symbol) {
+  saveMarket(market) {
+    this.store.upsertMarket(market)
+    if (this.assets.has(market.base)) this.store.linkAssetMarket(market.base, market.id)
+    this.writeMarket.run(market.id, market.symbol ?? null, market.inverse ? 1 : 0)
+  }
+  cexMarket(venueId, baseLabel, quoteLabel, symbol) {
     const venue = this.venues.get(venueId)
     if (
       !venue ||
@@ -316,14 +322,18 @@ export class Registry {
       if (venue.contracts?.bindings.get(quoteLabel) === quote) quote = 'unresolved:' + venueId + ':' + quoteLabel
     }
     if (!base || !quote || base === quote || base === 'fiat:USD') return null
-    return this.register({
+    return {
       id: 'cex:' + venueId + ':' + baseLabel + '-' + quoteLabel,
       kind: 'cex',
       exchange: venueId,
       base,
       quote,
       symbol,
-    })
+    }
+  }
+  cex(venueId, baseLabel, quoteLabel, symbol) {
+    const market = this.cexMarket(venueId, baseLabel, quoteLabel, symbol)
+    return market && this.register(market)
   }
   /** A CEX market whose venue label the bundle maps explicitly for that venue; a split never detaches it. */
   mapped(market) {
@@ -446,6 +456,10 @@ export class Registry {
   }
   known(id) {
     if (this.markets.has(id)) return this.markets.get(id)
+    const market = this.knownCandidate(id)
+    return market && this.register(market)
+  }
+  knownCandidate(id) {
     const [kind, venue, pair] = id.split(':')
     if (kind !== 'cex' || !pair) return null
     const [base, quote] = pair.split('-')
@@ -458,7 +472,25 @@ export class Registry {
       })
     )
       return null
-    return this.cex(venue, base, quote)
+    return this.cexMarket(venue, base, quote)
+  }
+  acceptObservations(rows) {
+    const pending = new Map()
+    const admitted = rows.map(([id]) => {
+      if (this.markets.has(id) || pending.has(id)) return true
+      const market = this.knownCandidate(id)
+      if (!market) return false
+      if (!this.markets.has(market.id)) pending.set(market.id, market)
+      return true
+    })
+    if (pending.size) {
+      // Keep a failed transaction from publishing partial market identities into the map.
+      this.store.transaction(() => {
+        for (const market of pending.values()) this.saveMarket(market)
+      })
+      for (const [id, market] of pending) this.markets.set(id, market)
+    }
+    return admitted
   }
   pool(discovery, info = {}, fromHint = false) {
     const { chain, pool, token0, token1, dex } = discovery

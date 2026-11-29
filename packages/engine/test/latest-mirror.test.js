@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
+import { statSync } from 'node:fs'
 import test from 'node:test'
 import { EventEmitter } from 'node:events'
 import { loadBundle } from '@gator/bundle'
 import { openStore } from '@gator/store'
 import { migrations as socialMigrations } from '@gator/social'
 import { Engine, migrations } from '../src/index.js'
+import { derivativeJobs } from '../src/sources/derivatives.js'
 
 const start = Date.UTC(2026, 10, 20, 12)
 const DAY = 86400_000
@@ -197,19 +199,65 @@ test('a halt change makes a read start a background rebuild instead of rebuildin
   assert.equal(book.haltRevision, engine.registry.haltRevision)
 })
 
-test('a paced publish yields between wire batches and ingests every row', async t => {
-  const { engine, book, market, now } = await fixture(t)
+test('a paced publish yields between local batches and ingests every row', async t => {
+  const { engine, store, book, market, now } = await fixture(t)
   const btc = market('BTC', 'USD')
-  const rows = Array.from({ length: 250 }, (_, i) => [btc.id, String(100_000 + i), 1, String(100_000 + i), null, null,
-    now() - 250 + i])
+  const rows = Array.from({ length: 650 }, (_, i) => [btc.id, String(100_000 + i), 1, String(100_000 + i), null, null,
+    now() - 650 + i])
   let batches = 0, between = 0
   const batch = engine.obs.publishBatch.bind(engine.obs)
   engine.obs.publishBatch = (...args) => { batches++; setImmediate(() => between++); return batch(...args) }
+  const { writer } = store
+  const { file } = writer.prepare('PRAGMA database_list').get()
+  const { page_size: pageSize } = writer.prepare('PRAGMA page_size').get()
+  writer.exec('PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE)')
   const pending = engine.publishPaced(rows)
-  assert.equal(batches, 1, 'only the first wire batch runs at once')
+  assert.equal(batches, 1, 'only the first local batch runs at once')
   assert.equal(await pending, 1, 'one market: only its newest due row goes on the wire')
   assert.equal(batches, 2)
   assert.ok(between >= 1, 'other work ran between the batches')
+  const frames = (statSync(file + '-wal').size - 32) / (pageSize + 24)
+  assert.ok(frames <= 32, `650 local receipts wrote ${frames} WAL frames`)
   book.refresh()
-  assert.equal(book.latest.get(btc.id).get(engine.transport.publicKey).price, '100249')
+  assert.equal(book.latest.get(btc.id).get(engine.transport.publicKey).price, '100649')
+})
+
+test('a derivatives response commits bounded batches and writes far fewer WAL frames than instruments', async t => {
+  const { engine, store, now } = await fixture(t)
+  const { writer } = store
+  const instruments = Array.from({ length: 850 }, (_, i) => ({ symbol: 'PERP' + i, funding: 0.01, interest: i + 1 }))
+  const venue = { id: 'test', instruments: new Set(), derivatives: [
+    { url: 'https://test.invalid/derivatives', kind: 'fundingRate', field: 'funding' },
+    { url: 'https://test.invalid/derivatives', kind: 'openInterest', field: 'interest' },
+  ] }
+  const [job] = derivativeJobs(venue, { get: async () => instruments }, now, engine.saveDerivative, store.transaction)
+  const { file } = writer.prepare('PRAGMA database_list').get()
+  const { page_size: pageSize } = writer.prepare('PRAGMA page_size').get()
+  writer.exec('PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE)')
+  await job.run()
+  const frames = (statSync(file + '-wal').size - 32) / (pageSize + 24)
+  assert.ok(frames <= 80, `850 derivatives wrote ${frames} WAL frames`)
+  assert.equal(store.reader.prepare('SELECT count(*) n FROM engine_derivatives').get().n, 850)
+  assert.equal(store.reader.prepare('SELECT count(*) n FROM engine_interest_history').get().n, 850)
+})
+
+test('admitting new peer markets rolls back all identities if one market write fails', async t => {
+  const { engine, store } = await fixture(t)
+  const { registry } = engine
+  const { writer } = store
+  const a = registry.registerToken('test', 'first', { symbol: 'GWONE' })
+  const b = registry.registerToken('test', 'second', { symbol: 'GWTWO' })
+  const venue = registry.venues.get('bitstamp')
+  venue.symbolMap = { ...venue.symbolMap, GWONE: a.id, GWTWO: b.id }
+  const first = 'cex:bitstamp:GWONE-EUR', second = 'cex:bitstamp:GWTWO-EUR'
+  const rows = [[first], [second], [first], ['cex:bitstamp:UNKNOWN-USD']]
+  writer.exec(`CREATE TEMP TRIGGER fail_market BEFORE INSERT ON engine_market_data WHEN new.market='${second}'
+    BEGIN SELECT raise(ABORT,'blocked market'); END`)
+  assert.throws(() => registry.acceptObservations(rows), /blocked market/)
+  assert.equal(registry.markets.has(first), false)
+  assert.equal(store.getMarket(first), undefined)
+  writer.exec('DROP TRIGGER fail_market')
+  assert.deepEqual(registry.acceptObservations(rows), [true, true, true, false])
+  assert.ok(registry.markets.has(first))
+  assert.ok(store.getMarket(second))
 })

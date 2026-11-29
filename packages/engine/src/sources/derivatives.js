@@ -18,7 +18,7 @@ const labels = [
 ]
 
 /** A derivative instrument has its own identity and units, even when the underlying has a spot market. */
-function collect(json, fields, requested, save) {
+function* collect(json, fields, requested) {
   const pending = [[json, requested]]
   while (pending.length) {
     const [row, inherited] = pending.pop()
@@ -33,7 +33,7 @@ function collect(json, fields, requested, save) {
       const funding = atPath(row, fields.fundingRate),
         oi = atPath(row, fields.openInterest)
       if ([funding, oi].some((v) => ['string', 'number'].includes(typeof v) && v !== '' && Number.isFinite(+v))) {
-        save(symbol, funding, oi)
+        yield [symbol, funding, oi]
         continue
       }
     }
@@ -54,7 +54,7 @@ export function sameAsTicker(venue, d) {
     JSON.stringify(d.body ?? null) === JSON.stringify(venue.ticker.body ?? null)
 }
 
-export function derivativeJobs(venue, http, clock, save) {
+export function derivativeJobs(venue, http, clock, save, transaction = fn => fn()) {
   const byUrl = Map.groupBy(venue.derivatives.filter((d) => !sameAsTicker(venue, d)), (d) => d.url)
   return [...byUrl].map(([url, descriptions], index) => {
     const spec = descriptions[0],
@@ -70,9 +70,18 @@ export function derivativeJobs(venue, http, clock, save) {
         const symbol = instruments.length ? instruments[cursor % instruments.length] : null
         const now = clock()
         const data = await http.get(formatUrl(url, { symbol, unixMs: now }), venue.rpm, 1, spec.body)
-        collect(data, fields, url.includes('{symbol}') ? symbol : null, (id, f, oi) =>
-          save(venue.id, id, f, oi, now)
-        )
+        let rows = []
+        const flush = () => transaction(() => {
+          for (const [id, funding, interest] of rows) save(venue.id, id, funding, interest, now)
+        })
+        for (const row of collect(data, fields, url.includes('{symbol}') ? symbol : null)) {
+          rows.push(row)
+          if (rows.length === 400) {
+            flush()
+            rows = []
+          }
+        }
+        if (rows.length) flush()
         cursor++
       },
     }

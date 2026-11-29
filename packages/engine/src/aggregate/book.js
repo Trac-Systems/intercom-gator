@@ -75,7 +75,7 @@ function retainComparisons(store) {
       SELECT 1 FROM obs o JOIN engine_last_spot h ON h.market=o.market
       WHERE o.id=c.localId AND h.localId=c.localId AND h.reporter=c.reporter)`).run(cutoff)
     db.prepare(`DELETE FROM engine_checks WHERE obsId IN (
-      SELECT o.id FROM engine_checks c JOIN obs o ON o.id=c.obsId
+      SELECT o.id FROM engine_checks c CROSS JOIN obs o ON o.id=c.obsId
       LEFT JOIN engine_last_spot h ON h.market=o.market AND h.reporter=o.reporter
         AND h.srcTs BETWEEN o.srcTs-30000 AND coalesce(o.lastTs,o.srcTs)+30000
       WHERE coalesce(o.lastTs,o.srcTs)<? AND h.localId IS NULL)`).run(cutoff)
@@ -148,6 +148,10 @@ export class MarketBook {
       VALUES (?,?,?,?)
       ON CONFLICT(market,reporter) DO UPDATE SET srcTs=excluded.srcTs,obsId=excluded.obsId
       WHERE excluded.srcTs > engine_latest.srcTs`)
+    // Most receipts extend a span in place. Its reverse index only needs a write
+    // when the latest pointer changes to a different observation.
+    this.advanceLatest = db.prepare(`UPDATE engine_latest SET srcTs=?
+      WHERE market=? AND reporter=? AND obsId=? AND srcTs<?`)
     // engine_latest joined to its observations, kept in memory as market → reporter → row. Re-reading all of it on every
     // rebuild was ~60% of a 1.1-1.7 s rebuild at 179k rows (owner node 11-20) and blocked every request meanwhile.
     // Every writer mirrors into it: ingest (after its transaction commits), the 24 h prune, a re-mapped market.
@@ -420,7 +424,8 @@ export class MarketBook {
       const activity = new Map()
       const accepted = this.store.insertObservations(rows, row => {
         const { market, srcTs } = row
-        if (this.updateLatest.run(market, reporter, srcTs, row.id).changes) latest.push(row)
+        if ((row.ordinal && this.advanceLatest.run(srcTs, market, reporter, row.id, srcTs).changes) ||
+            this.updateLatest.run(market, reporter, srcTs, row.id).changes) latest.push(row)
         const { base, quote } = this.registry.markets.get(market)
         for (const id of [base, quote]) {
           if (this.registry.assets.has(id)) activity.set(id, Math.max(srcTs, activity.get(id) ?? 0))

@@ -111,6 +111,7 @@ export const WIRE_MOVE = 0.001
 /** Proof of work doubles per KiB of message: 2 KiB messages cost 512 hashes, a full 15 KiB message 65,536. */
 export const WIRE_MESSAGE_BYTES = 2048
 export const WIRE_FLUSH_MS = 10_000
+const LOCAL_BATCH_ROWS = 400
 const WIRE_MIN_FLUSH = 300
 const WIRE_PENDING_CAP = 100_000
 const WIRE_FORGET_MS = 2 * 3_600_000
@@ -202,7 +203,7 @@ export class ObservationExchange {
     clock = Date.now,
     ingest,
     muted = () => false,
-    accepts = () => true,
+    classify = rows => rows.map(() => true),
     canPublish = () => true,
     onUnknown,
     rowLimit,
@@ -210,7 +211,7 @@ export class ObservationExchange {
     wireRate,
   }) {
     if (!/^[a-f0-9]{16}$/.test(digest)) throw new TypeError('Expected 16-hex bundle digest prefix')
-    Object.assign(this, { transport, digest, clock, ingest, muted, accepts, canPublish, onUnknown })
+    Object.assign(this, { transport, digest, clock, ingest, muted, classify, canPublish, onUnknown })
     this.quota = new PeerQuota(clock, rowLimit)
     this.wire = new WireBudget({ clock, info: wireInfo, rate: wireRate })
     this.joined = []
@@ -250,26 +251,38 @@ export class ObservationExchange {
   }
   /** Ingest own rows locally; the due ones go on the wire within the budget. Returns the rows broadcast. */
   publish(rows, localQuoteVolumes) {
-    for (const [channel, msg] of batches(rows, this.digest, this.clock())) this.publishBatch(channel, msg, localQuoteVolumes)
+    for (const batch of this.localBatches(rows)) this.publishBatch(batch, localQuoteVolumes)
     return this.flush()
   }
   /** publish, yielding to the event loop between ingest batches: a venue's whole ticker feed at once blocked the node
    * 0.4-0.85 s (owner node 11-20). The wire round runs once, after every row of the feed had its turn. */
   async publishPaced(rows, localQuoteVolumes, active = () => true) {
     let first = true
-    for (const [channel, msg] of batches(rows, this.digest, this.clock())) {
+    for (const batch of this.localBatches(rows)) {
       if (!first) await new Promise(resolve => setImmediate(resolve))
       first = false
       if (!active()) return 0
-      this.publishBatch(channel, msg, localQuoteVolumes)
+      this.publishBatch(batch, localQuoteVolumes)
     }
     return this.flush()
   }
+  // Keep local transactions in source order and bound the work between event-loop turns.
+  // Wire shards split a single ticker response across up to 16 separate transactions.
+  *localBatches(rows) {
+    const now = this.clock()
+    let batch = []
+    for (const row of rows) {
+      if (!validRow(row, now)) continue
+      batch.push(row)
+      if (batch.length === LOCAL_BATCH_ROWS) { yield batch; batch = [] }
+    }
+    if (batch.length) yield batch
+  }
   /** Ingest a batch of own rows locally and offer the publishable ones to the wire budget. */
-  publishBatch(channel, msg, localQuoteVolumes) {
-    const accepted = msg.o.filter(this.accepts)
-    if (!accepted.length) return
-    this.ingest(this.transport.publicKey, accepted, true, localQuoteVolumes)
+  publishBatch(rows, localQuoteVolumes) {
+    const known = this.classify(rows)
+    const accepted = rows.filter((_, i) => known[i])
+    if (accepted.length) this.ingest(this.transport.publicKey, accepted, true, localQuoteVolumes)
     const now = this.clock()
     for (const row of accepted) if (this.canPublish(row)) this.wire.offer(row, now)
   }
@@ -310,8 +323,9 @@ export class ObservationExchange {
     )
       return
     if (!msg.o.every((row) => validRow(row, now) && channelFor(row[0]) === channel)) return
+    const known = this.classify(msg.o)
     const accepted = [], unknown = []
-    for (const row of msg.o) (this.accepts(row) ? accepted : unknown).push(row)
+    for (const [i, row] of msg.o.entries()) (known[i] ? accepted : unknown).push(row)
     if (unknown.length) this.onUnknown?.(env.from, unknown, msg.b)
     if (accepted.length) this.ingest(env.from, accepted, false)
   }

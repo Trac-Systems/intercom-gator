@@ -189,11 +189,15 @@ export class Engine extends EventEmitter {
     const publish = (rows, localQuoteVolumes) => this.publish(rows, localQuoteVolumes)
     const discover = (discovery) => this.discovery(discovery)
     const save = store.writer.prepare(`INSERT INTO engine_references VALUES (?,?,?,?) ON CONFLICT(asset,provider)
-      DO UPDATE SET price=excluded.price,at=excluded.at WHERE excluded.at>=at`)
+      DO UPDATE SET price=excluded.price,at=excluded.at
+      WHERE excluded.at>=at AND (price,at) IS NOT (excluded.price,excluded.at)`)
     const derivative = store.writer.prepare(`INSERT INTO engine_derivatives VALUES (?,?,?,?,?)
       ON CONFLICT(exchange,symbol) DO UPDATE SET funding=coalesce(excluded.funding,funding),
-      openInterest=coalesce(excluded.openInterest,openInterest),at=excluded.at`)
-    const interest = store.writer.prepare('INSERT OR REPLACE INTO engine_interest_history VALUES (?,?,?,?)')
+      openInterest=coalesce(excluded.openInterest,openInterest),at=excluded.at
+      WHERE (funding,openInterest,at) IS NOT
+        (coalesce(excluded.funding,funding),coalesce(excluded.openInterest,openInterest),excluded.at)`)
+    const interest = store.writer.prepare(`INSERT INTO engine_interest_history VALUES (?,?,?,?)
+      ON CONFLICT(exchange,symbol,hour) DO UPDATE SET value=excluded.value WHERE value IS NOT excluded.value`)
     this.saveDerivative = (venue, symbol, funding, oi, at) => {
       const num = (n) => (['string', 'number'].includes(typeof n) && n !== '' && Number.isFinite(+n) ? +n : null)
       if (typeof symbol === 'string' && symbol.length <= 80 && (num(funding) != null || num(oi) != null)) {
@@ -224,7 +228,7 @@ export class Engine extends EventEmitter {
           ready: () => !!venue.nextSymbol,
           run: () => loadNextSymbol(venue, http, clock),
         })
-      for (const job of derivativeJobs(venue, http, clock, this.saveDerivative)) this.scheduler.add(job)
+      for (const job of derivativeJobs(venue, http, clock, this.saveDerivative, store.transaction)) this.scheduler.add(job)
     }
     for (const chain of this.catalog.chains) {
       if (chain.family !== 'evm' || !chain.deployments.length) continue
@@ -501,7 +505,7 @@ export class Engine extends EventEmitter {
       digest,
       clock: this.clock,
       muted: (k) => this.book.muted(k),
-      accepts: (r) => !!this.registry.known(r[0]),
+      classify: (rows) => this.registry.acceptObservations(rows),
       onUnknown: (key, rows, digest) => this.pendingDexQuotes.remember(key, rows, digest),
       canPublish: ([id]) => {
         const [kind, venue] = id.split(':', 2)

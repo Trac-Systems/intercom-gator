@@ -237,7 +237,7 @@ export class EvmSource {
     this.cacheSeed = db.prepare('INSERT OR REPLACE INTO engine_seed_attempts VALUES (?,?,?)')
     this.expireSeed = db.prepare('DELETE FROM engine_seed_attempts WHERE chain=? AND retryAt<=?')
     this.assetPrice = db.prepare('SELECT priceReal,trust FROM prices WHERE asset=? AND at>=? AND priceReal>0')
-    this.saveDepth = db.prepare('UPDATE pools SET liquidity=? WHERE chain=? AND pool=?')
+    this.saveDepth = db.prepare('UPDATE pools SET liquidity=?1 WHERE chain=?2 AND pool=?3 AND liquidity IS NOT ?1')
     // The deepest funded pool of each token: one fresh pool keeps a token's price confirmed. The 16 deepest pools
     // overall were mostly one token's fee tiers (BSC: USDT/WBNB), and a token's other pools waited for a rotation.
     this.anchors = db.prepare(`WITH funded AS (SELECT p.*,k.spacing,k.stable FROM pools p JOIN engine_market_data d
