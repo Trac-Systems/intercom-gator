@@ -315,6 +315,7 @@ export function pruneAccessors({ writer, transaction, profile: defaultProfile, c
       flushAssetRanks();
       flushCandleProjection();
       flushMarketProjection();
+      evidence?.comparisons?.flushProjection();
       const limits = limitsFor(profile);
       const targetBytes = ceiling = limits.storeBudgetMB * 1024 ** 2;
       const steadyTarget = Math.min(targetBytes, STEADY_BYTES);

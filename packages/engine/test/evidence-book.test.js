@@ -96,6 +96,24 @@ test('a market rebind retires its latest segment quote without losing historical
   assert.equal(book.latest.get(market).get(own).price, '11')
 })
 
+test('ordinary comparison evidence survives restart before its indexes are compacted', t => {
+  const node = setup(t)
+  let { store, book } = node.open()
+  const start = node.clock()
+  node.write(own, '10')
+  node.write(peer, '10.01')
+  store.flushObservations()
+  assert.equal(store.writer.prepare('SELECT count(*) AS n FROM engine_evidence_checks').get().n, 0)
+  assert.equal(store.writer.prepare('SELECT count(*) AS n FROM engine_evidence_batches').get().n, 1)
+  node.close()
+  ;({ store, book } = node.open())
+  assert.deepEqual(store.checkedPrices(market, peer, start, start), ['10.01'])
+  assert.equal(store.evidence.comparisons.latestSpot([market]).price, '10')
+  store.prune({ now: node.clock() })
+  assert.equal(store.writer.prepare('SELECT count(*) AS n FROM engine_evidence_checks').get().n, 1)
+  assert.deepEqual(store.checkedPrices(market, peer, start, start), ['10.01'])
+})
+
 test('the live receive path commits several envelopes together in receive order', async t => {
   const node = setup(t)
   const { store, registry, book } = node.open()

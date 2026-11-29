@@ -1,6 +1,11 @@
+import { gzipSync, gunzipSync } from 'node:zlib';
+
+const MAX_COMPARISONS = 65_536;
+
 // Segment receipts have negative IDs (the negated sequence). Legacy spans keep
 // their positive SQLite IDs and ordinal bitmaps throughout the upgrade window.
-export function evidenceComparisons({ writer, reader, deferred, onPrune, evidence }) {
+export function evidenceComparisons(store) {
+  const { writer, reader, onPrune, evidence } = store;
   writer.exec(`CREATE TABLE IF NOT EXISTS engine_evidence_checks (
     seq INTEGER PRIMARY KEY, market TEXT NOT NULL, reporter TEXT NOT NULL,
     srcTs INTEGER NOT NULL, price TEXT NOT NULL
@@ -23,9 +28,12 @@ export function evidenceComparisons({ writer, reader, deferred, onPrune, evidenc
     localId=excluded.localId,reporter=excluded.reporter,srcTs=excluded.srcTs,seq=excluded.seq
     WHERE (excluded.srcTs,excluded.seq)>(srcTs,seq)
       OR ((excluded.srcTs,excluded.seq)=(srcTs,seq) AND excluded.reporter<reporter)`);
-  const checks = deferred.group('comparison checks', row => putCheck.run(row.seq, row.market, row.reporter, row.srcTs, row.price));
-  const spots = deferred.group('local spot checks', row => putSpot.run(row.localId, row.reporter, row.market, row.srcTs, row.price, row.struck));
-  const last = deferred.group('last spot check', row => putNewest.run(row.market, row.localId, row.reporter, row.srcTs, row.seq));
+  const journal = comparisonJournal(store, {
+    checks: row => putCheck.run(row.seq, row.market, row.reporter, row.srcTs, row.price),
+    spots: row => putSpot.run(row.localId, row.reporter, row.market, row.srcTs, row.price, row.struck),
+    last: row => putNewest.run(row.market, row.localId, row.reporter, row.srcTs, row.seq),
+  });
+  const checks = journal.table('checks'), spots = journal.table('spots'), last = journal.table('last');
   const matching = reader.prepare(`SELECT seq,price FROM engine_evidence_checks WHERE market=? AND reporter=?
     AND srcTs BETWEEN ? AND ? LIMIT 2`);
   const matchingChecks = reader.prepare('SELECT seq FROM engine_evidence_checks WHERE market=? AND srcTs>=? AND srcTs<?');
@@ -49,6 +57,7 @@ export function evidenceComparisons({ writer, reader, deferred, onPrune, evidenc
   };
 
   return {
+    flushProjection: journal.flushProjection,
     check(row) {
       if (checks.get(row.seq) || hasCheck.get(row.seq)) return false;
       checks.set(row.seq, row);
@@ -113,6 +122,87 @@ export function evidenceComparisons({ writer, reader, deferred, onPrune, evidenc
         }
       }
       return best;
+    },
+  };
+}
+function comparisonJournal(store, writers) {
+  const { transaction, inTransaction, writer, deferred, onRollback } = store;
+  writer.exec(`CREATE TABLE IF NOT EXISTS engine_evidence_batches (
+    id INTEGER PRIMARY KEY, data BLOB NOT NULL
+  ) STRICT;`);
+  const append = writer.prepare('INSERT INTO engine_evidence_batches(data) VALUES (?)');
+  const drop = writer.prepare('DELETE FROM engine_evidence_batches');
+  const tables = Object.fromEntries(Object.entries(writers).map(([name, write]) =>
+    [name, { current: new Map(), dirty: new Map(), write }]));
+  let size = 0, batches = 0, started = performance.now(), compacted = false;
+  for (const { data } of writer.prepare('SELECT data FROM engine_evidence_batches ORDER BY id').iterate()) {
+    const frame = JSON.parse(gunzipSync(data, { maxOutputLength: 32 * 1024 ** 2 }));
+    for (const [name, entries] of Object.entries(frame)) {
+      const { current } = tables[name];
+      for (const [key, row] of entries) {
+        if (!current.has(key)) size++;
+        current.set(key, row);
+      }
+    }
+    batches++;
+  }
+
+  function compact() {
+    for (const { current, write } of Object.values(tables)) for (const row of current.values()) write(row);
+    drop.run();
+  }
+  function clear() {
+    for (const { current, dirty } of Object.values(tables)) { current.clear(); dirty.clear(); }
+    size = batches = 0;
+    started = performance.now();
+  }
+  const queued = deferred.group('comparison evidence', () => {
+    const rows = Object.values(tables);
+    if (!rows.some(({ dirty }) => dirty.size)) return;
+    compacted = batches >= 11 || performance.now() - started >= 60_000 || size >= MAX_COMPARISONS / 2;
+    if (compacted) compact();
+    else {
+      const frame = Object.fromEntries(Object.entries(tables).map(([name, { dirty }]) => [name, [...dirty]]));
+      append.run(gzipSync(JSON.stringify(frame), { level: 1 }));
+    }
+    onRollback(() => { compacted = false; });
+  }, () => {
+    if (compacted) { clear(); compacted = false; }
+    else if (Object.values(tables).some(({ dirty }) => dirty.size)) {
+      for (const { dirty } of Object.values(tables)) dirty.clear();
+      batches++;
+    }
+  });
+
+  function table(name) {
+    const { current, dirty, write } = tables[name];
+    return {
+      get: key => current.get(key),
+      values: () => current.values(),
+      set(key, row) {
+        const prior = current.get(key);
+        if (!prior && size >= MAX_COMPARISONS) { write(row); return; }
+        const wasDirty = dirty.get(key);
+        if (!prior) size++;
+        current.set(key, row);
+        dirty.set(key, row);
+        onRollback(() => {
+          if (prior) current.set(key, prior);
+          else { size--; current.delete(key); }
+          if (wasDirty) dirty.set(key, wasDirty);
+          else dirty.delete(key);
+        });
+        if (!queued.get(1)) queued.set(1, true);
+      },
+    };
+  }
+
+  return {
+    table,
+    flushProjection() {
+      if (inTransaction() || (!size && !batches)) return;
+      transaction(compact);
+      clear();
     },
   };
 }
