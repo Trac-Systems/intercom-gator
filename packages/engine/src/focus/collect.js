@@ -13,8 +13,6 @@ const HOUR = 3_600_000;
 export function focusCollectors(engine) {
   const { store, clock, registry, logos } = engine;
   const rotation = new Map(), cooldown = new Map(), offchain = offchainReader(engine);
-  const bar = store.writer.prepare(`INSERT INTO candles(asset,tf,ts,open,high,low,close,samples,firstTs,firstId,lastTs,lastId)
-    VALUES (?,'1h',?,?,?,?,?,1,?,0,?,0) ON CONFLICT DO NOTHING`);
   const setNames = store.writer.prepare(`UPDATE engine_names SET name=?,symbol=?,method=?,block=?,decimals=coalesce(?,decimals),
     failures=0,lastAttempt=?,nextRetry=CASE WHEN coalesce(?,decimals) IS NULL THEN nextRetry ELSE NULL END,publishAt=?
     WHERE asset=? AND coalesce(lastAttempt,0)<=? AND (? IS NULL OR block IS NULL OR block<=?)`);
@@ -25,10 +23,7 @@ export function focusCollectors(engine) {
     async history(asset, active) {
       const to = clock() - clock() % HOUR, limit = 8 * 24;
       const rows = await engine.candles(asset.id, { tf: '1h', from: Math.max(0, to - limit * HOUR), to, limit });
-      let imported = 0;
-      if (active()) store.transaction(() => {
-        for (const r of rows) if (r.source) imported += bar.run(asset.id, r.ts, r.open, r.high, r.low, r.close, r.ts, r.ts + HOUR - 1).changes;
-      });
+      const imported = active() ? store.importHourlyCandles(asset.id, rows) : 0;
       if (imported) engine.book.dirty = true;
       return { imported };
     },

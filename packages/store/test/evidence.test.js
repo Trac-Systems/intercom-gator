@@ -178,3 +178,18 @@ test('durable pending ranks sort the live list before the asset indexes are upda
   s.flushAssetRanks();
   assert.equal(s.writer.prepare('SELECT rank FROM assets WHERE id=?').get(first).rank, 3);
 });
+
+test('hourly imports are durable and an in-flight local candle wins over a venue import', t => {
+  const open = storeOpener(t), options = { segmented: true, clock: () => 10_000_000 };
+  let s = open(options);
+  const asset = 'gw:one', hour = 3_600_000;
+  s.upsertAsset({ id: asset, symbol: 'ONE', name: 'One' });
+  s.recordPrices([{ asset, at: hour + 1000, price: '7' }]);
+  const venue = { source: 'spot', open: '1', high: '5', low: '1', close: '4' };
+  assert.equal(s.importHourlyCandles(asset, [{ ...venue, ts: 0 }, { ...venue, ts: hour }]), 1);
+  assert.equal(s.writer.prepare('SELECT count(*) AS n FROM store_candle_batches').get().n, 1);
+  assert.deepEqual(s.candles({ asset, tf: '1h' }).map(bar => bar.close), ['4', '7']);
+  s.close();
+  s = open(options);
+  assert.deepEqual(s.candles({ asset, tf: '1h' }).map(bar => bar.close), ['4', '7']);
+});

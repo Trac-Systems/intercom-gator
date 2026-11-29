@@ -31,8 +31,6 @@ export function registerHistorySeed(engine, { count = SEED_ASSETS[engine.profile
   const { store, clock } = engine
   const covered = store.reader.prepare("SELECT count(*) AS n FROM candles WHERE asset=? AND tf='1h' AND ts>=? AND ts<?")
   const near = store.reader.prepare("SELECT 1 AS hit FROM candles WHERE asset=? AND tf='1h' AND ts>=? AND ts<=? LIMIT 1")
-  const insert = store.writer.prepare(`INSERT INTO candles(asset,tf,ts,open,high,low,close,samples,firstTs,firstId,lastTs,lastId)
-    VALUES (?,'1h',?,?,?,?,?,1,?,0,?,0) ON CONFLICT(asset,tf,ts) DO NOTHING`)
   /** id -> { hour: UTC hour checked or imported, failures, retryAt } */
   const state = new Map()
   const running = new Set()
@@ -142,13 +140,8 @@ export function registerHistorySeed(engine, { count = SEED_ASSETS[engine.profile
     } finally {
       running.delete(id)
     }
-    let written = 0
-    await store.batchWrites(() => {
-      for (const bar of bars) {
-        if (!bar.source) continue
-        written += insert.run(id, bar.ts, bar.open, bar.high, bar.low, bar.close, bar.ts, bar.ts + HOUR - 1).changes
-      }
-    })
+    store.relieveCandleProjection()
+    const written = await store.batchWrites(() => store.importHourlyCandles(id, bars))
     stats.written += written
     if (written) engine.book.dirty = true
     // Venue bars (even if all hours were already local) settle the hour; none at all (no convertible quote yet,

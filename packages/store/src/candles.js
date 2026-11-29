@@ -166,6 +166,11 @@ function stagedCandles({ transaction, inTransaction, writer, reader, deferred, o
       remove(asset, true);
       if (recorded) append.run(asset, null);
     },
+    has: row => views.has(barKey(row)),
+    import(row) { project(row, true); },
+    persistImports(rows) {
+      if (rows.length) append.run(null, gzipSync(JSON.stringify(rows), { level: 1 }));
+    },
     materialize,
     relieve() { if (views.size >= MAX_BARS * 0.75) materialize(); },
   };
@@ -222,8 +227,29 @@ export function candleAccessors(db) {
     });
   }
 
+  function importHourlyCandles(asset, bars) {
+    staged?.relieve();
+    return transaction(() => {
+      const imported = [];
+      for (const bar of bars) {
+        if (!bar.source) continue;
+        const ts = integer(bar.ts, 'ts');
+        const delta = { asset, tf: '1h', ts, open: decimal(bar.open), high: decimal(bar.high),
+          low: decimal(bar.low), close: decimal(bar.close), samples: 1,
+          firstTs: ts, firstId: 0, lastTs: ts + FRAMES['1h'] - 1, lastId: 0 };
+        if (staged?.has(delta) || current.get(asset, '1h', ts)) continue;
+        if (staged) staged.import(delta);
+        else saveBar(delta);
+        imported.push(delta);
+      }
+      staged?.persistImports(imported);
+      return imported.length;
+    });
+  }
+
   return {
     recordPrices,
+    importHourlyCandles,
     flushCandleProjection() { staged?.materialize(); },
     relieveCandleProjection() { staged?.relieve(); },
     clearCandles(asset) {
