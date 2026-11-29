@@ -45,6 +45,26 @@ function eachFrame(delta, visit) {
 function candleOverlay(reader) {
   const first = '(d.firstTs,d.firstId)<(c.firstTs,c.firstId)';
   const last = '(d.lastTs,d.lastId)>(c.lastTs,c.lastId)';
+  const fields = {
+    asset: 'd.asset', tf: 'd.tf', ts: 'd.ts',
+    open: `CASE WHEN c.asset IS NULL OR ${first} THEN d.open ELSE c.open END`,
+    high: 'CASE WHEN c.asset IS NULL OR segment_candle_compare(d.high,c.high)>0 THEN d.high ELSE c.high END',
+    low: 'CASE WHEN c.asset IS NULL OR segment_candle_compare(d.low,c.low)<0 THEN d.low ELSE c.low END',
+    close: `CASE WHEN c.asset IS NULL OR ${last} THEN d.close ELSE c.close END`,
+    samples: 'd.samples+coalesce(c.samples,0)',
+    firstTs: `CASE WHEN c.asset IS NULL OR ${first} THEN d.firstTs ELSE c.firstTs END`,
+    firstId: `CASE WHEN c.asset IS NULL OR ${first} THEN d.firstId ELSE c.firstId END`,
+    lastTs: `CASE WHEN c.asset IS NULL OR ${last} THEN d.lastTs ELSE c.lastTs END`,
+    lastId: `CASE WHEN c.asset IS NULL OR ${last} THEN d.lastId ELSE c.lastId END`,
+  };
+  const range = table => `${table}.asset=:asset AND ${table}.tf=:tf AND ${table}.ts>=:from AND ${table}.ts<:to`;
+  const combine = (columns, ranged) => `
+    SELECT ${columns.map(name => 'c.' + name)} FROM main.candles c
+    WHERE ${ranged ? range('c') + ' AND ' : ''}NOT EXISTS (
+      SELECT 1 FROM candle_buffer.deltas d WHERE d.asset=c.asset AND d.tf=c.tf AND d.ts=c.ts
+    ) UNION ALL SELECT ${columns.map(name => fields[name] + ' AS ' + name)}
+    FROM candle_buffer.deltas d LEFT JOIN main.candles c USING(asset,tf,ts)
+    ${ranged ? 'WHERE ' + range('d') : ''}`;
   reader.function('segment_candle_compare', (a, b) => b === null ? 0 : compareDecimal(a, b));
   reader.exec(`PRAGMA query_only=OFF;
     ATTACH DATABASE ':memory:' AS candle_buffer;
@@ -54,26 +74,18 @@ function candleOverlay(reader) {
       firstTs INTEGER NOT NULL, firstId INTEGER NOT NULL, lastTs INTEGER NOT NULL, lastId INTEGER NOT NULL,
       PRIMARY KEY(asset,tf,ts)
     ) STRICT, WITHOUT ROWID;
-    CREATE TEMP VIEW candles AS
-    SELECT c.* FROM main.candles c WHERE NOT EXISTS (
-      SELECT 1 FROM candle_buffer.deltas d WHERE d.asset=c.asset AND d.tf=c.tf AND d.ts=c.ts
-    ) UNION ALL SELECT d.asset,d.tf,d.ts,
-      CASE WHEN c.asset IS NULL OR ${first} THEN d.open ELSE c.open END,
-      CASE WHEN c.asset IS NULL OR segment_candle_compare(d.high,c.high)>0 THEN d.high ELSE c.high END,
-      CASE WHEN c.asset IS NULL OR segment_candle_compare(d.low,c.low)<0 THEN d.low ELSE c.low END,
-      CASE WHEN c.asset IS NULL OR ${last} THEN d.close ELSE c.close END,
-      d.samples+coalesce(c.samples,0),
-      CASE WHEN c.asset IS NULL OR ${first} THEN d.firstTs ELSE c.firstTs END,
-      CASE WHEN c.asset IS NULL OR ${first} THEN d.firstId ELSE c.firstId END,
-      CASE WHEN c.asset IS NULL OR ${last} THEN d.lastTs ELSE c.lastTs END,
-      CASE WHEN c.asset IS NULL OR ${last} THEN d.lastId ELSE c.lastId END
-    FROM candle_buffer.deltas d LEFT JOIN main.candles c USING(asset,tf,ts);`);
+    CREATE TEMP VIEW candles AS ${combine(Object.keys(fields), false)};`);
+  // Place the range on both ordered inputs so SQLite can merge them by
+  // timestamp instead of sorting the union into a temporary B-tree.
+  const publicFields = ['asset','tf','ts','open','high','low','close','samples'];
+  const list = reader.prepare(combine(publicFields, true) + ' ORDER BY ts LIMIT :limit OFFSET :offset');
   const upsert = reader.prepare(`INSERT OR REPLACE INTO candle_buffer.deltas
     VALUES (:asset,:tf,:ts,:open,:high,:low,:close,:samples,:firstTs,:firstId,:lastTs,:lastId)`);
   const drop = reader.prepare('DELETE FROM candle_buffer.deltas WHERE asset=? AND tf=? AND ts=?');
   return {
     show: row => upsert.run(row),
     hide: row => drop.run(row.asset, row.tf, row.ts),
+    list,
   };
 }
 
@@ -224,6 +236,7 @@ function stagedCandles({ transaction, inTransaction, writer, reader, deferred, o
       if (recorded) append.run(asset, null, null, null, null);
     },
     has: row => views.has(barKey(row)),
+    list: overlay.list,
     import(row) { project(row, true); },
     persistImports(rows) {
       if (rows.length) appendBars(rows);
@@ -251,7 +264,7 @@ export function candleAccessors(db) {
       bar.firstTs, bar.firstId, bar.lastTs, bar.lastId);
   }
   const staged = deferred && stagedCandles(db, saveBar);
-  const candles = reader.prepare(`SELECT asset,tf,ts,open,high,low,close,samples FROM candles
+  const candles = !staged && reader.prepare(`SELECT asset,tf,ts,open,high,low,close,samples FROM candles
     WHERE asset=? AND tf=? AND ts>=? AND ts<? ORDER BY ts LIMIT ? OFFSET ?`);
 
   // Apply only the new minute contributions. Reapplying a whole minute to its
@@ -319,7 +332,8 @@ export function candleAccessors(db) {
     },
     candles({ asset, tf = '1m', ...options }) {
       if (!Object.hasOwn(FRAMES, tf)) throw new RangeError('Unknown candle timeframe');
-      return candles.all(asset, tf, ...timeRange(options), ...page(options));
+      const [from, to] = timeRange(options), [limit, offset] = page(options);
+      return staged ? staged.list.all({ asset, tf, from, to, limit, offset }) : candles.all(asset, tf, from, to, limit, offset);
     },
   };
 }
