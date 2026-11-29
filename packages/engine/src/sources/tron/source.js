@@ -97,7 +97,7 @@ export class TronSource {
     const { registry, store, clock } = this.engine
     const readings = await snapshots(pools, this.client, registry, peer)
     const rows = [], discoveries = [], now = clock()
-    store.transaction(() => {
+    await store.batchWrites(() => {
       for (const [i, p] of pools.entries()) {
         const { state, at, info } = readings[i]
         const known = this.pool.get(p.pool)

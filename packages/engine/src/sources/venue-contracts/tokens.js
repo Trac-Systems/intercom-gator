@@ -35,7 +35,7 @@ export async function registerVenueTokens(engine, chain, ids, stillWanted, reads
     const raw = engine.bundle.chains.find(c => c.id === chain.id)
     rows = [await contractName(raw, assets[0], engine.http, reads, rotation, async () => null)]
   }
-  engine.store.transaction(() => {
+  await engine.store.batchWrites(() => {
     for (const [i, asset] of assets.entries()) {
       const row = rows[i], fields = labels(row, asset.address)
       if (!fields || !Number.isInteger(row.decimals) || row.decimals < 0 || row.decimals > 77 || !stillWanted(asset.id)) continue

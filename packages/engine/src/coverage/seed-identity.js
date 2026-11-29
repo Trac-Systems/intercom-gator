@@ -46,7 +46,7 @@ export async function verifySeedIdentity(source, hint, rpc, cache) {
   const [state] = await source.snapshots([candidate], read)
   if (!(state?.liquidity >= MARKET_POLICY.minPoolLiquidityUsd)) return null
   candidate.liquidity = state.liquidity
-  return source.store.transaction(() => {
+  return source.store.batchWrites(() => {
     // A local creation may have completed while the public reads were in flight.
     if (source.registry.markets.has('dex:' + hint.chain + ':' + hint.pool)) return true
     const market = source.registry.pool(candidate, { token0: source.metadata(hint.token0),

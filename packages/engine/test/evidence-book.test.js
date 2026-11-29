@@ -8,6 +8,7 @@ import { MarketBook } from '../src/aggregate/book.js'
 import { ObservationExchange, channelFor } from '../src/obs/index.js'
 import { Registry } from '../src/registry/index.js'
 import { migrations } from '../src/schema.js'
+import { seedMemo, seedMemoKey } from '../src/sources/seed-memo.js'
 
 const own = 'a'.repeat(64), peer = 'b'.repeat(64)
 const asset = 'bitcoin:native', second = 'other:native'
@@ -122,5 +123,30 @@ test('the live receive path commits several envelopes together in receive order'
   assert.equal(store.nearestObservation(market, peer, start, 0), undefined)
   await exchange.stop()
   assert.equal(transactions, 1)
-  assert.deepEqual(store.observations({ market }).map(row => row.price), ['10', '11'])
+  assert.deepEqual(store.observations({ market }).map(row => [row.at, row.price]), [[start, '10'], [start + 50, '11']])
+})
+
+test('factory seed retries stay exact through the compact memo and restart', t => {
+  const node = setup(t)
+  let { store } = node.open()
+  let memo = seedMemo(store)
+  const now = node.clock(), keys = Array.from({ length: 256 }, (_, i) => seedMemoKey('probe-' + i))
+  for (const [i, key] of keys.entries()) memo.record('chain', key, now, now + 7000 + i)
+  assert.equal(memo.retryAt('chain', keys[10], now), now + 7010)
+  assert.throws(() => store.transaction(() => {
+    memo.record('chain', keys[10], now, now + 20_000)
+    throw new Error('rollback')
+  }), /rollback/)
+  assert.equal(memo.retryAt('chain', keys[10], now), now + 7010)
+  store.flushObservations()
+  const frame = store.reader.prepare('SELECT count(*) AS n,total(length(payload)) AS bytes FROM engine_seed_memo_frames').get()
+  assert.equal(frame.n, 1)
+  assert.ok(frame.bytes < 6000, 'a page of probes is one compact write')
+  node.close()
+
+  ;({ store } = node.open())
+  memo = seedMemo(store)
+  assert.deepEqual(keys.map(key => memo.retryAt('chain', key, now)), keys.map((_, i) => now + 7000 + i))
+  assert.equal(memo.retryAt('chain', seedMemoKey('not present'), now), undefined)
+  assert.equal(memo.nextRetry('chain', now + 7100), now + 7101)
 })

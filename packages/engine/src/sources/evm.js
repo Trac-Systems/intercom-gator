@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto'
 import { address, decodeEvent, field, multiRead, poolStateCalls, poolStateValue, STATE_KINDS,
   swapValue, v4PoolId, v4StateCall, word, ZERO } from './evm-abi.js'
 import { resolveCurveCreations, identifyCurvePools } from './curve.js'
@@ -6,6 +5,7 @@ import { MARKET_POLICY } from '../../../store/src/markets.js'
 import { decimal } from '../obs/index.js'
 import { logWindow } from './bundle-adapter.js'
 import { RateLimited } from '../scheduler/index.js'
+import { seedMemo, seedMemoKey } from './seed-memo.js'
 
 // One address/ID chunk per trade job. Reserve queue capacity for factory discoveries.
 // seed: probes per seed page (one Multicall3 eth_call per 128 lookups, so a page costs the same RPCs at any size);
@@ -25,17 +25,6 @@ const DEEP_POOLS = 16
 // Hot seed pages of all chains together may spend this share of the profile's minute budget.
 export const SEED_SHARE = 0.25
 const seedSpend = new WeakMap()
-const memoKey = probe => 'h:' + createHash('sha256').update(probe).digest('base64url')
-const seedWrites = new WeakMap()
-function queuedSeedAttempts(store, save) {
-  if (!store.deferred) return
-  let pending = seedWrites.get(store.writer)
-  if (!pending) {
-    pending = store.deferred.group('seed attempts', ({ chain, key, retryAt }) => save.run(chain, key, retryAt))
-    seedWrites.set(store.writer, pending)
-  }
-  return pending
-}
 function recentSeedSpend(rpc, now) {
   const log = seedSpend.get(rpc) ?? []
   while (log.length && log[0] <= now - 60_000) log.shift()
@@ -250,7 +239,7 @@ export class EvmSource {
       WHERE chain=? AND probe>='0x' AND probe<'0y' LIMIT 1`).get(chain.id)
     this.cacheSeed = db.prepare(`INSERT INTO engine_seed_attempts VALUES (?,?,?) ON CONFLICT(chain,probe)
       DO UPDATE SET retryAt=excluded.retryAt WHERE excluded.retryAt IS NOT retryAt`)
-    this.seedAttempts = queuedSeedAttempts(store, this.cacheSeed)
+    this.seedAttempts = seedMemo(store)
     this.expireSeed = db.prepare('DELETE FROM engine_seed_attempts WHERE chain=? AND retryAt<=?')
     this.assetPrice = db.prepare('SELECT priceReal,trust FROM prices WHERE asset=? AND at>=? AND priceReal>0')
     this.saveDepth = db.prepare('UPDATE pools SET liquidity=?1 WHERE chain=?2 AND pool=?3 AND liquidity IS NOT ?1')
@@ -1022,11 +1011,12 @@ export class EvmSource {
       const pair = pairs[Math.floor(pos / methods.length)], method = methods[pos++ % methods.length]
       const p = probe(pair, method)
       if (!p) continue
-      p.cacheKey = memoKey(p.key)
-      const cached = this.seedAttempts?.get(this.chain.id + ':' + p.cacheKey) ??
-        this.seedMemo.get(this.chain.id, p.cacheKey) ??
-        (this.legacySeedMemo ? this.seedMemo.get(this.chain.id, p.key) : undefined)
-      if (!(cached?.retryAt > now)) batch.push(p)
+      const chain = this.chain.id
+      p.cacheKey = this.seedAttempts && seedMemoKey(p.key)
+      const retryAt = (p.cacheKey && (this.seedAttempts.retryAt(chain, p.cacheKey, now) ??
+        this.seedMemo.get(chain, 'h:' + p.cacheKey)?.retryAt)) ??
+        ((!p.cacheKey || this.legacySeedMemo) ? this.seedMemo.get(chain, p.key)?.retryAt : undefined)
+      if (!(retryAt > now)) batch.push(p)
     }
     this.seedHot = pos < this.plan.hot
     return { batch, next: pos % total, end: pos === total, layout: this.planVersion }
@@ -1103,16 +1093,16 @@ export class EvmSource {
     this.store.transaction(() => {
       for (const p of batch) {
         const retryAt = now + (retry.get(p.key) ?? 6 * 3600_000)
-        if (this.seedAttempts) this.seedAttempts.set(chain + ':' + p.cacheKey, { chain, key: p.cacheKey, retryAt })
-        else this.cacheSeed.run(chain, p.cacheKey, retryAt)
+        if (!this.seedAttempts?.record(chain, p.cacheKey, now, retryAt)) {
+          this.cacheSeed.run(chain, p.cacheKey ? 'h:' + p.cacheKey : p.key, retryAt)
+        }
       }
       let wake = 0
       if (work.end) {
         if (!this.expireSeed.run(chain, now).changes) {
           wake = this.store.writer.prepare('SELECT min(retryAt) AS at FROM engine_seed_attempts WHERE chain=?').get(chain).at ?? 0
-          for (const row of this.seedAttempts?.values() ?? []) {
-            if (row.chain === chain && row.retryAt > now) wake = Math.min(wake || row.retryAt, row.retryAt)
-          }
+          const pending = this.seedAttempts?.nextRetry(chain, now)
+          if (pending) wake = Math.min(wake || pending, pending)
         }
         this.plan = null // refresh ranked membership at the next pass
       }

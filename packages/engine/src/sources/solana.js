@@ -89,29 +89,30 @@ export async function fetchSolana(options, page = 1, after = null) {
 }
 
 export function recordSolanaPools({ source, registry, publish, discover, clock, chain, fromHint = false }, pools) {
-  const rows = []
-  for (const p of pools) {
-    const now = clock()
-    const discovery = {
-      chain,
-      dex: source.id,
-      pool: p.address,
-      kind: p.kind ?? 'pool',
-      token0: p.a.address,
-      token1: p.b.address,
-      firstSeen: now,
-      liquidity: Number(p.liquidity) || null,
+  const rows = [], discoveries = []
+  registry.store.transaction(() => {
+    for (const p of pools) {
+      const now = clock()
+      const discovery = {
+        chain,
+        dex: source.id,
+        pool: p.address,
+        kind: p.kind ?? 'pool',
+        token0: p.a.address,
+        token1: p.b.address,
+        firstSeen: now,
+        liquidity: Number(p.liquidity) || null,
+      }
+      const exists = registry.markets.has('dex:' + chain + ':' + p.address)
+      const market = registry.pool(discovery, { token0: p.a, token1: p.b }, fromHint)
+      if (!market) continue
+      if (!exists) discoveries.push(discovery)
+      // Wrapped SOL resolves to solana:native, so a raw mint comparison can invert a SOL price.
+      const price = market.base === registry.token(chain, p.a.address).id ? p.price : 1 / Number(p.price)
+      // Directories publish USD turnover. Base turnover is unknown.
+      rows.push([market.id, decimal(price), '0', decimal(p.volume), null, null, Number.isFinite(p.at) ? p.at : now])
     }
-    const exists = registry.markets.has('dex:' + chain + ':' + p.address)
-    const market = registry.pool(discovery, { token0: p.a, token1: p.b }, fromHint)
-    if (!market) continue
-    if (!exists) discover(discovery)
-    // Compare resolved asset ids: wrapped SOL resolves to solana:native, so a raw mint comparison inverted every SOL
-    // pool (SOL at $0.0134 = 1/75, and SOL flipped between +1.5% and -100%).
-    const price = market.base === registry.token(chain, p.a.address).id ? p.price : 1 / Number(p.price)
-    const usdVolume = decimal(p.volume)
-    // Directories publish USD turnover; zero is the conservative lower bound on unknown base turnover.
-    rows.push([market.id, decimal(price), '0', usdVolume, null, null, Number.isFinite(p.at) ? p.at : now])
-  }
+  })
+  for (const discovery of discoveries) discover(discovery)
   publish(rows)
 }
