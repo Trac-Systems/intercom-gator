@@ -17,21 +17,53 @@ export const migrations = [{
   },
 }];
 
+const discoveryWrites = new WeakMap();
+
 /** Persist peer observations apart from the engine's locally resolved pool/market registry. */
 export function discoveryState(store) {
   const { reader, writer } = store;
   const all = reader.prepare('SELECT * FROM intel_discoveries ORDER BY firstSeen, market');
-  const upsert = writer.prepare(`INSERT INTO intel_discoveries(market,firstSeen,message,reporters) VALUES (?,?,?,?)
-    ON CONFLICT(market) DO UPDATE SET reporters=excluded.reporters,message=excluded.message,firstSeen=excluded.firstSeen`);
+  const insert = writer.prepare('INSERT INTO intel_discoveries VALUES (?,?,?,?) ON CONFLICT(market) DO NOTHING');
+  const body = writer.prepare(`UPDATE intel_discoveries SET message=?1,reporters=?2
+    WHERE market=?3 AND (message,reporters) IS NOT (?1,?2)`);
+  const seen = writer.prepare('UPDATE intel_discoveries SET firstSeen=?1 WHERE market=?2 AND firstSeen IS NOT ?1');
   const remove = writer.prepare('DELETE FROM intel_discoveries WHERE market=?');
+  const write = ({ market, firstSeen, message, reporters }) => {
+    if (message === undefined) remove.run(market);
+    else if (!insert.run(market, firstSeen, message, reporters).changes) {
+      body.run(message, reporters, market);
+      seen.run(firstSeen, market);
+    }
+  };
+  let pending = discoveryWrites.get(writer);
+  if (!pending && store.deferred) {
+    pending = store.deferred.group('market discoveries', write);
+    discoveryWrites.set(writer, pending);
+  }
   const graduated = reader.prepare('SELECT 1 FROM intel_graduated WHERE asset=?');
   const graduate = writer.prepare('INSERT OR IGNORE INTO intel_graduated(asset,at) VALUES (?,?)');
   return {
-    load: () => all.all().map(r => ({ ...r, message: JSON.parse(r.message), reporters: JSON.parse(r.reporters) })),
+    load() {
+      const rows = new Map(all.all().map(row => [row.market, row]));
+      for (const row of pending?.values() ?? []) {
+        if (row.message === undefined) rows.delete(row.market);
+        else rows.set(row.market, row);
+      }
+      return [...rows.values()].sort((a, b) => a.firstSeen - b.firstSeen ||
+        (a.market < b.market ? -1 : Number(a.market !== b.market)))
+        .map(r => ({ ...r, message: JSON.parse(r.message), reporters: JSON.parse(r.reporters) }));
+    },
     save(row, evicted) {
       store.transaction(() => {
-        if (evicted) remove.run(evicted);
-        upsert.run(row.market, row.firstSeen, JSON.stringify(row.message), JSON.stringify([...row.reporters]));
+        const update = { market: row.market, firstSeen: row.firstSeen,
+          message: JSON.stringify(row.message), reporters: JSON.stringify([...row.reporters]) };
+        if (pending) {
+          if (evicted) pending.set(evicted, { market: evicted });
+          pending.set(update.market, update);
+        } else {
+          if (evicted) remove.run(evicted);
+          write(update);
+        }
       });
     },
     graduated: asset => Boolean(graduated.get(asset)),

@@ -126,6 +126,22 @@ test('the live receive path commits several envelopes together in receive order'
   assert.deepEqual(store.observations({ market }).map(row => [row.at, row.price]), [[start, '10'], [start + 50, '11']])
 })
 
+test('peer market identities can wait for a batch, and accepted quotes persist their market atomically', t => {
+  const node = setup(t)
+  const { store, registry, book } = node.open()
+  const now = node.clock(), added = 'cex:spot:OTHER-USD', idle = 'cex:spot:BTC-OTHER'
+  const accepted = [added, '2', '100', '200', null, null, now]
+  assert.deepEqual(registry.acceptObservations([accepted, [idle]]), [true, true])
+  assert.equal(store.getMarket(added), undefined)
+  assert.equal(store.getMarket(idle), undefined)
+  book.ingest(peer, [accepted], false)
+  assert.equal(store.getMarket(added).base, second)
+  assert.equal(store.nearestObservation(added, peer, now, 0).price, '2')
+  assert.equal(store.getMarket(idle), undefined)
+  store.flushObservations()
+  assert.equal(store.getMarket(idle).quote, second)
+})
+
 test('factory seed retries stay exact through the compact memo and restart', t => {
   const node = setup(t)
   let { store } = node.open()

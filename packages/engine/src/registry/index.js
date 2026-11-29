@@ -126,6 +126,7 @@ export class Registry {
     this.nativeSymbols = new Map(catalog.assets.filter(a => a.address === 'native' &&
       this.chains.get(a.chain)?.family === 'cex-only').map(a => [a.symbol.toUpperCase(), a.id]))
     this.db = store.writer
+    this.wireMarkets = store.deferred?.group('wire market identities', market => this.saveMarket(market))
     this.writeAsset = this.db.prepare(`INSERT INTO engine_asset_data VALUES (?,?,?,?,?)
       ON CONFLICT(asset) DO UPDATE SET decimals=coalesce(excluded.decimals,decimals),
       supply=coalesce(excluded.supply,supply), totalSupply=coalesce(excluded.totalSupply,totalSupply), stable=excluded.stable
@@ -302,6 +303,7 @@ export class Registry {
         this.db.prepare('DELETE FROM engine_latest WHERE market=?').run(market.id)
       }
       this.saveMarket(market)
+      this.wireMarkets?.delete(market.id)
       if (rebinding) for (const cleared of this.latestCleared) cleared(market.id)
     }
     if (this.store.inTransaction?.()) save()
@@ -362,10 +364,18 @@ export class Registry {
       const quote = managesQuote && quoteLabel === label ? asset : market.quote
       if (market.base === base && market.quote === quote) continue
       const next = { ...market, base, quote }
+      if (this.wireMarkets?.get(market.id)) {
+        this.wireMarkets.set(market.id, next)
+        this.markets.set(market.id, next)
+        this.store.onRollback(() => this.markets.set(market.id, market))
+        changed.push(market.id)
+        continue
+      }
       if (market.base !== base) this.db.prepare('DELETE FROM asset_markets WHERE asset=? AND market=?').run(market.base, market.id)
       this.store.rebindMarketPair(market.id, base, quote)
       if (market.base !== base && this.assets.has(base)) this.store.linkAssetMarket(base, market.id)
       this.markets.set(market.id, next)
+      this.store.onRollback?.(() => this.markets.set(market.id, market))
       changed.push(market.id)
     }
     return changed
@@ -496,7 +506,10 @@ export class Registry {
     if (pending.size) {
       // Keep a failed transaction from publishing partial market identities into the map.
       this.store.transaction(() => {
-        for (const market of pending.values()) this.saveMarket(market)
+        for (const market of pending.values()) {
+          if (this.wireMarkets) this.wireMarkets.set(market.id, market)
+          else this.saveMarket(market)
+        }
       })
       for (const [id, market] of pending) {
         this.markets.set(id, market)
@@ -504,6 +517,15 @@ export class Registry {
       }
     }
     return admitted
+  }
+  persistAcceptedMarkets(rows) {
+    if (!this.wireMarkets) return
+    for (const { market } of rows) {
+      const candidate = this.wireMarkets.get(market)
+      if (!candidate) continue
+      this.saveMarket(candidate)
+      this.wireMarkets.delete(market)
+    }
   }
   pool(discovery, info = {}, fromHint = false) {
     if (this.store.inTransaction?.()) return this.registerPool(discovery, info, fromHint)

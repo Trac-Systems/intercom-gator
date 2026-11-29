@@ -358,7 +358,6 @@ export function segmentObservations(db, legacy, clock) {
     insertObservations, nearestObservation, latestQuotes, clearLatest, rawRows, observations, expire, prepareIngest,
     close: () => files.close(),
     latestByMarket,
-    appliedReceipts: () => seq,
     recoverActivity(record) {
       if (!recovered.size) return;
       const assets = writer.prepare('SELECT base,quote FROM markets WHERE id=?');

@@ -444,6 +444,7 @@ export class MarketBook {
     })
     const latest = []
     this.store.transaction(() => {
+      this.registry.persistAcceptedMarkets?.(rows)
       const activity = new Map()
       const accepted = this.store.insertObservations(rows, row => {
         const { market, srcTs } = row

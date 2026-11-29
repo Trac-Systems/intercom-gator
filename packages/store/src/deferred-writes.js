@@ -13,6 +13,12 @@ export function deferredWrites({ transaction, inTransaction, onRollback }) {
     return {
       get: key => rows.get(key),
       values: () => rows.values(),
+      delete(key) {
+        const old = rows.get(key);
+        if (!rows.delete(key)) return;
+        count--;
+        onRollback(() => { rows.set(key, old); count++; });
+      },
       set(key, row) {
         const had = rows.has(key), old = rows.get(key);
         if (!had && count >= MAX_WRITES) throw new Error('Deferred store write limit reached');
