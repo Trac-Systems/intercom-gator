@@ -41,6 +41,8 @@ test('loopback sign-in, Host, origin, CSP, body limits, private credentials and 
   const headers = { Authorization: 'Bearer ' + token };
   const shell = await get('/');
   assert.match(shell.headers.get('content-security-policy'), /script-src 'self';/);
+  assert.match(shell.headers.get('content-security-policy'), /frame-ancestors 'none';/);
+  assert.equal(shell.headers.get('x-frame-options'), 'DENY');
   assert.match(await shell.text(), /<!doctype html>/i);
   assert.equal((await get('/js/main.js')).status,200);
   const denied = await get('/api/v1/me');
@@ -97,6 +99,24 @@ test('loopback sign-in, Host, origin, CSP, body limits, private credentials and 
   }
   for (const name of ['api-token','dashboard-token','stop-token','config.json','keys/peer.json','keys/swarm.json']) {
     if (process.platform !== 'win32') assert.equal(statSync(join(app.dataDir,name)).mode & 0o077,0);
+  }
+});
+
+test('dashboard framing permits only the loopback AgentHub origin configured at startup', async t => {
+  for (const hubOrigin of ['http://127.0.0.1:4317', 'http://localhost:4317', 'http://127.0.0.1:65536', 'http://127.0.0.1:4317; *']) {
+    const saved = process.env.AGENT_HUB_ORIGIN;
+    process.env.AGENT_HUB_ORIGIN = hubOrigin;
+    let app;
+    try { app = await fixture(t).start('frame-policy'); }
+    finally {
+      if (saved === undefined) delete process.env.AGENT_HUB_ORIGIN;
+      else process.env.AGENT_HUB_ORIGIN = saved;
+    }
+    const response = await fetch(`http://127.0.0.1:${app.port}/`, { method: 'HEAD' });
+    const allowed = hubOrigin === 'http://127.0.0.1:4317';
+    const expected = allowed ? "frame-ancestors 'self' http://127.0.0.1:4317" : "frame-ancestors 'none'";
+    assert.ok(response.headers.get('content-security-policy').split('; ').includes(expected));
+    assert.equal(response.headers.get('x-frame-options'), allowed ? null : 'DENY');
   }
 });
 

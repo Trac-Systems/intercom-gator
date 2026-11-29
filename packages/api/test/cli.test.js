@@ -45,6 +45,16 @@ test('executable uses the daemon port and private data directory across CLI and 
   await main([...args,'open','--print'],{ stdin:tty,stdout:tty,launch:assert.fail,log:line => printed.push(line) });
   assert.equal((await fetch(new URL(printed[0]),{ redirect:'manual' })).status,303);
   await assert.rejects(run('open','--print'),e => e.stderr.includes('interactive terminal') && !e.stdout.includes('auth'));
+  const hubTicketArgs = ['open','--json','--for','agent-hub'];
+  for (const invalid of [['open','--json'], ['open','--for','agent-hub'], ['open','--json','--for','other-app'],
+    [...hubTicketArgs,'--print'], ['status',...hubTicketArgs.slice(1)]]) {
+    await assert.rejects(run(...invalid), e => e.stderr.includes('open --json --for agent-hub') && e.stdout === '');
+  }
+  const hubTicket = JSON.parse(await run(...hubTicketArgs));
+  assert.equal(hubTicket.expiresIn,60);
+  assert.equal(new URL(hubTicket.url).origin,url.origin);
+  assert.equal((await fetch(hubTicket.url,{ redirect:'manual' })).status,303);
+  assert.equal((await fetch(hubTicket.url,{ redirect:'manual' })).status,401);
   await assert.rejects(run('post','Refused'),err => err.stderr.includes('agent posting is disabled'));
   const owner = httpClient(app.dataDir,{ owner:true });
   await owner('PUT','/settings',{},{ agent:{ agentPosting:true, agentFollow:true } });
@@ -67,6 +77,7 @@ test('executable uses the daemon port and private data directory across CLI and 
   // stop uses its own credential: without the owner token it still stops the daemon.
   const ownerFile = join(app.dataDir,'dashboard-token');
   renameSync(ownerFile,ownerFile + '.away');
+  await assert.rejects(run(...hubTicketArgs), e => e.stdout === '');
   assert.deepEqual(JSON.parse(await run('stop')),{ stopping:true });
   renameSync(ownerFile + '.away',ownerFile);
   await app.close();

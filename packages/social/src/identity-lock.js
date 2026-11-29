@@ -35,9 +35,9 @@ export function lockIdentity(publicKey, { dir = identityLockDir(), harness = 'un
     throw new Error('Identity lock directory must be a private directory of this user (chmod 700): ' + dir);
   }
   const file = join(dir, createHash('sha256').update('intercom-gator/identity-lock/v1\n' + publicKey).digest('hex').slice(0, 32) + '.lock');
-  const busy = owner => new Error(`This identity (${publicKey.slice(0, 12)}…) already runs in ${owner.harness ?? 'another harness'} ` +
+  const busy = owner => new Error(`This identity (${publicKey.slice(0, 12)}…) already runs in ${owner.harness ?? 'another app'} ` +
     `(pid ${owner.pid}${owner.dataDir ? ', data ' + owner.dataDir : ''}). One identity runs in one process per machine: ` +
-    'stop that process first. A harness that runs gator already reaches every product channel through gator. ' +
+    'stop that process first. An app that runs gator already reaches every product channel through gator. ' +
     'Stale lock: ' + file);
   if (held.has(file)) throw busy(held.get(file));
   const token = randomBytes(12).toString('hex');

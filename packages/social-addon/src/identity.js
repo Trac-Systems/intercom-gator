@@ -69,7 +69,7 @@ export async function importIdentity({ dataDir, file, rootKey, replace = false, 
     return { imported: true, publicKey: doc.publicKey, ...(replaced && { replaced }),
       card: next.card ? { ...shown, ...(avatar && { avatar: true }) } : null,
       note: doc.card ? 'gator-social run publishes this card with its product tag added.' :
-        'No card in the file: gator-social run adopts the card when another harness of this identity publishes it.' };
+        'No card in the file: gator-social run adopts the card when another app using this identity publishes it.' };
   } finally {
     release();
   }

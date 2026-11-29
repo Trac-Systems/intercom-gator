@@ -15,6 +15,7 @@ import { defaultDir, DEFAULT_PORT } from './local.js';
 
 const usage = `gator start [--data DIR] [--port PORT] [--profile small|normal|large] [--blind-relay-serve] [--blind-relay KEY,...]
 gator status | stop | open [--print] | key | doctor | bundle verify
+gator open --json --for agent-hub
 gator version [--latest]
 gator key export --out FILE --yes   (secret identity file for gator-social key import; 0600, never printed)
 gator price <asset-or-symbol> | search <query> | feed | post <text> | follow <key|@handle>
@@ -164,8 +165,8 @@ async function root(sub, values, dir, io, print) {
   throw new Error(usage);
 }
 
-/** Foreground CLI. No command prints a reusable credential. `open` hands a one-time sign-in ticket to the browser and
- * prints it only for `--print` in an interactive terminal (R-APP-06). `io` is for in-process tests only (`release`
+/** Foreground CLI. No command prints a reusable credential. `open` hands a one-time sign-in ticket to the browser,
+ * the owner's interactive terminal, or AgentHub's owner dashboard service. `io` is for in-process tests only (`release`
  * and `transport` are fixture seams, never read from settings).
  * @param {string[]} argv @param {{stdin?:{isTTY?:boolean}, stdout?:{isTTY?:boolean}, log?:(line:string)=>void,
  *   launch?:(url:string)=>Promise<void>, release?:{dir:string, rootKey:string}, transport?:(options:object)=>object,
@@ -174,12 +175,17 @@ export async function main(argv, io = {}) {
   const { stdin = process.stdin, stdout = process.stdout, log = line => console.log(line), launch = openBrowser } = io;
   const { values, positionals: [command,...args] } = parseArgs({ args: argv, allowPositionals: true,
     options: { data:{ type:'string' }, port:{ type:'string' }, profile:{ type:'string' }, print:{ type:'boolean' },
+      json:{ type:'boolean' }, for:{ type:'string' },
       browser:{ type:'boolean' }, help:{ type:'boolean', short:'h' }, ops:{ type:'string' }, 'seed-file':{ type:'string' },
       out:{ type:'string' }, patch:{ type:'string' }, seq:{ type:'string' }, wait:{ type:'string' },
       'from-release':{ type:'boolean' }, yes:{ type:'boolean' },
       latest:{ type:'boolean' },
       'blind-relay-serve':{ type:'boolean' }, 'blind-relay':{ type:'string' } } });
   if (values.help || !command) { log(usage); return; }
+  if ((values.json || values.for !== undefined) &&
+      !(command === 'open' && args.length === 0 && values.json && values.for === 'agent-hub' && !values.print && !values.browser)) {
+    throw new Error('Use open --json --for agent-hub to request a dashboard ticket for AgentHub.');
+  }
   const dir = values.data ? resolve(values.data) : defaultDir();
   const port = values.port === undefined ? undefined : Number(values.port);
   if (port !== undefined && (!Number.isInteger(port) || port < 1 || port > 65535)) throw new Error('Invalid port');
@@ -216,12 +222,13 @@ export async function main(argv, io = {}) {
       return print({ running: true, port: daemonPort(dir,port), key: me.key, profile: me.profile, network });
     }
     case 'open': {
-      // Owner only. Agents must never run this (SKILL.md). Check the terminal before touching any credential.
+      // Reading the owner credential is required for all modes. Check print mode before touching it.
       if (values.print && !(stdin.isTTY && stdout.isTTY)) {
         throw new Error('open --print shows a sign-in link only in an interactive terminal. Run it yourself, or run gator open to use the browser.');
       }
-      const { ticket } = await httpClient(dir,{ port, credential:'owner' })('POST','/login-ticket',{},{});
+      const { ticket, expiresInSec } = await httpClient(dir,{ port, credential:'owner' })('POST','/login-ticket',{},{});
       const url = 'http://127.0.0.1:' + daemonPort(dir,port) + '/auth?t=' + ticket;
+      if (values.json) return print({ url, expiresIn: expiresInSec });
       if (values.print) { log(url); log('One-time link, valid for 60 seconds.'); return; }
       try { await launch(url); }
       catch { throw new Error('Could not open a browser. In your own terminal run gator open --print.'); }

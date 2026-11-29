@@ -43,7 +43,7 @@ function endpoints(s) {
 function budget(s, net) {
   const max = s.profiles[s.profile];
   const det = ORDER.indexOf(s.profileDetected);
-  return `<section class="sect" id="budget"><h2>Budget</h2><p class="sub">Every harness brings data. You can lower this, never switch it off.</p>` +
+  return `<section class="sect" id="budget"><h2>Budget</h2><p class="sub">Every node brings data. You can lower this, never switch it off.</p>` +
     `<div class="rowset"><span class="k">Machine profile<small>Detected: ${esc(cap(s.profileDetected))}</small></span><span class="v"><span class="seg3" role="group" aria-label="Machine profile">${ORDER.map((p, i) => `<button data-prof="${p}" aria-pressed="${s.profile === p}"${i > det ? ' disabled title="Above what this machine was detected as"' : ''}>${cap(p)}</button>`).join('')}</span></span></div>` +
     `<div class="rowset"><label class="k" for="bud">Requests<small>All sources together</small></label><span class="v"><input type="range" id="bud" min="10" max="${max.budgetPerMin}" step="10" value="${s.budgetPerMin}" style="flex:1;min-width:160px"><output for="bud" id="bud-o" class="n">${s.budgetPerMin} / min</output></span></div>` +
     `<div class="rowset"><span class="k">Used now</span><span class="v"><span class="meter"><i style="width:${Math.round(net.myBudgetUsed * 100)}%"></i></span><span class="n">${Math.round(net.myBudgetUsed * 100)}%</span></span></div>` +

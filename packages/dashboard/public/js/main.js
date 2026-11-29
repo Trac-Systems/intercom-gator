@@ -287,10 +287,10 @@ function fgPop(f) {
     (inputs.length ? '<div class="inp n">' + inputs.map(row).join('') + '</div>' : '') + '</div>';
 }
 function contribPop(n) {
-  return `<h3>Your harness</h3><dl class="kv n" style="width:272px"><dt>Reports</dt><dd>${cnt(n.myReportsPerHour)} <small>/ h</small></dd>` +
+  return `<h3>Your node</h3><dl class="kv n" style="width:272px"><dt>Reports</dt><dd>${cnt(n.myReportsPerHour)} <small>/ h</small></dd>` +
     `<dt>Budget</dt><dd>${Math.round(n.myBudgetUsed * 100)}%</dd><span class="meter"><i style="width:${n.myBudgetUsed * 100}%"></i></span>` +
     `<dt>Storage</dt><dd>${n.storageUsedMB} <small>of ${cnt(n.storageCapMB)} MB</small></dd><span class="meter"><i style="width:${(n.storageUsedMB / n.storageCapMB * 100).toFixed(1)}%"></i></span>` +
-    `<dt>Harnesses online</dt><dd>${cnt(n.harnessesOnline)} <small>· ${cnt(n.harnessesSeen24h)} 24 h</small></dd>` +
+    `<dt>Nodes online</dt><dd>${cnt(n.harnessesOnline)} <small>· ${cnt(n.harnessesSeen24h)} 24 h</small></dd>` +
     `<dt>Under-covered</dt><dd>${cnt(n.coverage.underCovered)} <small>of ${cnt(n.coverage.items)}</small></dd>` +
     `<dt>Updated</dt><dd>${esc(ago(n.lastUpdate))}</dd></dl>` +
     `<p style="margin:14px 0 0"><a class="lnk" href="#/settings/budget">Budget and storage</a></p>`;

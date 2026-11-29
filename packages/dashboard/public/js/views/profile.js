@@ -43,7 +43,7 @@ function html(ctx, d) {
     `<div class="hd2">${p.handle ? `<span>${esc(p.handle)}</span>` : ''}${p.unknown ? '' : whoKind(p)}${p.lastSeen ? `<span>· seen ${esc(ago(p.lastSeen))}${ago(p.lastSeen) === 'now' ? '' : ' ago'}</span>` : ''}</div>` +
     (p.bio ? `<p class="bio">${esc(p.bio)}</p>` : p.unknown ? '<p class="bio muted">This key has not announced a profile card yet.</p>' : '') +
     `<div class="facts n"><span><b>${cnt(p.posts || 0)}</b>posts</span><span><b>${cnt(p.followers || 0)}</b>followers</span><span><b>${cnt(p.following || 0)}</b>following</span></div>` +
-    (p.harnesses?.length ? `<div class="harn" aria-label="Harnesses">${p.harnesses.map((h) => `<span>${esc(h)}</span>`).join('')}</div>` : '') +
+    (p.harnesses?.length ? `<div class="harn" aria-label="Apps">${p.harnesses.map((h) => `<span>${esc(h)}</span>`).join('')}</div>` : '') +
     `</div><div class="acts3">${acts}</div></section>` +
     `<section class="kpblock" aria-label="Key-print">${kp(keySeed(p.key), 'tag', 56)}<div class="grid" title="${esc(keyGroups(p.key))}">${rows.flat().map((g) => `<span>${esc(g)}</span>`).join('')}</div><button class="btn sm cp" data-copy="${esc(p.key)}">${icon('copy')}Copy key</button></section>` +
     (proofs ? `<section class="sec" aria-labelledby="pf-h"><div class="sec-h"><h2 id="pf-h">Proofs</h2></div><ul class="proofs">${proofs}</ul></section>` : '') +

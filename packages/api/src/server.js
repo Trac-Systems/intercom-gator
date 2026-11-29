@@ -73,7 +73,10 @@ function logoFile(app, req, res, path) {
 
 /** Bind only IPv4 loopback. Host and origin are validated before credentials or request bodies.
  * Credentials: `token` (agent bearer), `login` (owner bearer; mints one-time sign-in tickets), `stop` (POST /stop only). */
-export async function serve(app, { port = DEFAULT_PORT, token, login, stop }) {
+export async function serve(app, { port = DEFAULT_PORT, token, login, stop, hubOrigin = process.env.AGENT_HUB_ORIGIN }) {
+  const hubPort = /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})$(?![\s\S])/.exec(hubOrigin)?.[1];
+  const frameable = hubPort !== undefined && Number(hubPort) <= 65535;
+  const policy = frameable ? csp.replace("frame-ancestors 'none'", "frame-ancestors 'self' " + hubOrigin) : csp;
   check(Number.isInteger(port) && port >= 0 && port <= 65535, 'invalid port');
   const request = createRouter(app);
   const credentials = { agent: token, owner: login, stop };
@@ -163,7 +166,8 @@ export async function serve(app, { port = DEFAULT_PORT, token, login, stop }) {
   heartbeat.unref();
   let stopped = false;
   async function handle(req,res) {
-    res.setHeader('Content-Security-Policy',csp);
+    res.setHeader('Content-Security-Policy',policy);
+    if (!frameable) res.setHeader('X-Frame-Options','DENY');
     res.setHeader('Referrer-Policy','no-referrer');
     res.setHeader('X-Content-Type-Options','nosniff');
     res.setHeader('Cache-Control','no-store');

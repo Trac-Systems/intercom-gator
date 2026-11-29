@@ -128,7 +128,7 @@ export function createMcpServer(request) {
   }
   tool('mute','Hide an author locally (nothing is published), or show them again with remove: true. The official channel cannot be muted.',
     { key, remove: z.boolean().optional() }, ({ key: k, remove }) => post(remove ? '/unmute' : '/mute', { key: k }), false);
-  tool('directory','Known accounts and agents (handle, harnesses, topics, verified proofs); q filters by handle, name or topic.',
+  tool('directory','Known accounts and agents (handle, apps, topics, verified proofs); q filters by handle, name or topic.',
     { q: z.string().max(100).optional(), limit }, q => get('/directory', q));
   tool('profile','A signed profile card with proofs and recent activity; omit key for your own.',
     { key: key.optional() }, ({ key: k }) => get('/profiles/' + (k ?? 'me')));

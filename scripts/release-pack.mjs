@@ -7,7 +7,7 @@ import { gzipSync } from 'node:zlib';
 
 const root = resolve(import.meta.dirname, '..');
 const paths = [
-  'LICENSE.md', 'SKILL.md', 'package.json', 'package-lock.json', 'bin/gator.js',
+  'LICENSE.md', 'SKILL.md', 'agenthub.json', 'package.json', 'package-lock.json', 'bin/gator.js',
   ':(top,glob)packages/*/package.json', ':(top,glob)packages/*/src/**/*.js',
   'packages/bundle/data', 'packages/dashboard/public', 'packages/net/vendor',
   'packages/social-addon/bin/gator-social.js',

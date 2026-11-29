@@ -1,0 +1,227 @@
+{
+  "spec": 1,
+  "id": "intercom-gator",
+  "name": "Gator",
+  "version": "0.1.23",
+  "description": "Your own market-data node: prices with trust evidence, pools, new tokens, risk flags and a signed feed.",
+  "toolPrefix": "gator",
+  "publisher": {
+    "name": "Trac Systems"
+  },
+  "homepage": "https://github.com/Trac-Systems/intercom-gator",
+  "license": "MIT",
+  "source": {
+    "type": "github",
+    "repo": "Trac-Systems/intercom-gator",
+    "tag": "v0.1.23",
+    "sha256": "TO_BE_FILLED_BY_REGISTRY_BUILD"
+  },
+  "runtime": {
+    "node": ">=22.13",
+    "install": "npm-ci"
+  },
+  "paths": {
+    "data": "{home}/.intercom-gator"
+  },
+  "skill": "SKILL.md",
+  "run": {
+    "start": {
+      "argv": [
+        "{node}",
+        "{app}/bin/gator.js",
+        "start",
+        "--data",
+        "{data}"
+      ],
+      "mode": "foreground"
+    },
+    "stop": {
+      "argv": [
+        "{node}",
+        "{app}/bin/gator.js",
+        "stop",
+        "--data",
+        "{data}"
+      ]
+    },
+    "status": {
+      "argv": [
+        "{node}",
+        "{app}/bin/gator.js",
+        "status",
+        "--data",
+        "{data}"
+      ],
+      "json": true,
+      "running": "running"
+    },
+    "logs": {
+      "captured": true
+    },
+    "health": {
+      "argv": [
+        "{node}",
+        "{app}/bin/gator.js",
+        "status",
+        "--data",
+        "{data}"
+      ],
+      "expect": "running"
+    }
+  },
+  "mcp": {
+    "transport": "stdio",
+    "argv": [
+      "{node}",
+      "{app}/bin/gator.js",
+      "mcp",
+      "--data",
+      "{data}"
+    ],
+    "startsApp": false
+  },
+  "dashboard": {
+    "ticket": [
+      "{node}",
+      "{app}/bin/gator.js",
+      "open",
+      "--data",
+      "{data}",
+      "--json",
+      "--for",
+      "agent-hub"
+    ]
+  },
+  "secrets": [],
+  "permissions": {
+    "network": [
+      "p2p",
+      "localhost",
+      "api.github.com",
+      "api.ston.fi",
+      "bridge.tapscope.io",
+      "tap-reader-tw.tap-hosting.xyz",
+      "tapscope.io",
+      "raw.githubusercontent.com",
+      "www.binance.com",
+      "api.exchange.coinbase.com",
+      "*.kucoin.com",
+      "*.coinw.com",
+      "node1.hyperdht.org",
+      "node2.hyperdht.org",
+      "node3.hyperdht.org",
+      "88.99.3.86",
+      "142.93.90.113",
+      "138.68.147.8",
+      "www.tradingview.com",
+      {
+        "fromFile": "packages/bundle/data/chains.json",
+        "jsonPath": "$[*].endpoints[*].url"
+      },
+      {
+        "fromFile": "packages/bundle/data/chains.json",
+        "jsonPath": "$[*].endpoints[*].wss"
+      },
+      {
+        "fromFile": "packages/bundle/data/apis.json",
+        "jsonPath": "$[*].base"
+      },
+      {
+        "fromFile": "packages/bundle/data/exchanges.json",
+        "jsonPath": "$[*].restBase"
+      },
+      {
+        "fromFile": "packages/bundle/data/exchanges.json",
+        "jsonPath": "$[*].websocket.url"
+      },
+      {
+        "fromFile": "packages/bundle/data/exchanges.json",
+        "jsonPath": "$[*].websocket.bootstrap.url"
+      },
+      {
+        "fromFile": "packages/bundle/data/exchanges.json",
+        "jsonPath": "$[*].symbols.url"
+      },
+      {
+        "fromFile": "packages/bundle/data/exchanges.json",
+        "jsonPath": "$[*].derivatives.fundingRate.url"
+      },
+      {
+        "fromFile": "packages/bundle/data/exchanges.json",
+        "jsonPath": "$[*].derivatives.openInterest.url"
+      },
+      {
+        "fromFile": "packages/bundle/data/exchanges.json",
+        "jsonPath": "$[*].candles.path"
+      }
+    ],
+    "money": false,
+    "moneyTools": [],
+    "files": [
+      "~/.intercom-locks"
+    ],
+    "processes": [
+      "open",
+      "xdg-open",
+      "cmd.exe"
+    ],
+    "installScripts": [
+      "sodium-native",
+      "udx-native"
+    ]
+  },
+  "panels": [
+    {
+      "type": "number",
+      "title": "Peers",
+      "source": {
+        "status": "network.peers"
+      }
+    },
+    {
+      "type": "list",
+      "title": "Watchlist",
+      "source": {
+        "tool": "watchlist",
+        "args": {},
+        "path": "items"
+      }
+    }
+  ],
+  "install": {
+    "agentGuide": "SKILL.md#install-with-agenthub-recommended",
+    "checks": [
+      {
+        "label": "Release bundle verifies",
+        "argv": [
+          "{node}",
+          "{app}/bin/gator.js",
+          "bundle",
+          "verify"
+        ],
+        "expect": "verified"
+      },
+      {
+        "label": "Node answers",
+        "argv": [
+          "{node}",
+          "{app}/bin/gator.js",
+          "status",
+          "--data",
+          "{data}"
+        ],
+        "expect": "running"
+      }
+    ]
+  },
+  "update": {
+    "agentGuide": "SKILL.md#update-with-agenthub",
+    "channel": "github-releases",
+    "keepPrevious": true,
+    "whenIdle": false
+  },
+  "compat": {
+    "hub": ">=0.1 <1",
+    "peers": "Nodes of 0.1.x share prices and the feed; the signed coin list never changes in a release."
+  }
+}

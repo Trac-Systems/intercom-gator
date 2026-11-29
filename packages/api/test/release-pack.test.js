@@ -37,7 +37,7 @@ test('the unpacked release contains the complete runtime and only its distributi
     .split(/\r?\n/).filter(path => !path.endsWith('/'));
   const tracked = execFileSync('git', ['ls-tree', '-rz', '--name-only', 'HEAD'], { cwd: root, encoding: 'utf8' }).split('\0');
   const expected = tracked.filter(path => [
-    /^(LICENSE\.md|SKILL\.md|package(-lock)?\.json|bin\/gator\.js)$/,
+    /^(LICENSE\.md|SKILL\.md|agenthub\.json|package(-lock)?\.json|bin\/gator\.js)$/,
     /^packages\/[^/]+\/(package\.json|src\/.+\.js)$/,
     /^packages\/(bundle\/data|dashboard\/public|net\/vendor)\//,
     /^packages\/social-addon\/bin\/gator-social\.js$/,

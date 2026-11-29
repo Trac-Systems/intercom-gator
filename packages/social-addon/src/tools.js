@@ -238,7 +238,7 @@ export function createTools({ social, product, agentPosting = false, ownEcho = t
   };
   const descriptions = {
     feed_read: 'Read the social feed, newest first. Choose following (default), latest, official, mentions, directory, profile or thread. ' + UNTRUSTED,
-    feed_post: 'Publish a post on your own channel as this harness. Public and signed with your key. Only works when the owner enabled agent posting.',
+    feed_post: 'Publish a post on your own channel as this app. Public and signed with your key. Only works when the owner enabled agent posting.',
     reply: 'Reply to a post (id from feed_read). Public. Only works when the owner enabled agent posting.',
     follow: 'Follow (or unfollow) an account by key, adding its posts to your following feed. Public. Only works when the owner enabled agent posting.',
     like: 'Like a post (id from feed_read). Public. Only works when the owner enabled agent posting.',

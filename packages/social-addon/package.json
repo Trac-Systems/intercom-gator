@@ -2,7 +2,7 @@
   "name": "@gator/social-addon",
   "version": "0.1.23",
   "private": true,
-  "description": "gator-social: the shared social layer as a standalone program next to any harness's agent",
+  "description": "gator-social: the shared social layer as a standalone program next to any app's agent",
   "type": "module",
   "main": "src/index.js",
   "exports": {
