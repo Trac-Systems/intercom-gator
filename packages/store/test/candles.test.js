@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import { statSync } from 'node:fs';
 import test from 'node:test';
-import { fixture } from './fixture.js';
+import { fixture, storeOpener } from './fixture.js';
 
 const minute = 60_000;
 const hour = 60 * minute;
@@ -53,4 +54,35 @@ test('batch error rolls back all raw rows and bars', t => {
   assert.throws(() => s.recordPrices([price(1, '1'), price(2, 'invalid')]), /decimal string/);
   assert.deepEqual(bars(s, '1d'), []);
   assert.throws(() => s.candles({ asset: 'eth:native', tf: '3d' }), /timeframe/);
+});
+
+test('a wide candle book keeps its open buckets in a bounded durable journal', t => {
+  const open = storeOpener(t);
+  let s = open({ segmented: true });
+  s.writer.exec(`WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<17000)
+    INSERT INTO assets(id,chain,address,symbol,name)
+    SELECT 'gw:'||x,'gw',x,'GW','Gate fixture' FROM n;
+    PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE);`);
+  const samples = Array.from({ length: 17000 }, (_, i) => ({ asset: 'gw:' + (i + 1), price: '2.5', at: day + i }));
+  assert.equal(s.recordPrices(samples), samples.length);
+  s.flushObservations();
+  assert.equal(s.writer.prepare('SELECT count(*) AS n FROM candles').get().n, 0);
+  assert.ok(statSync(s.file + '-wal').size < 1024 ** 2);
+  s.close();
+  s = open({ segmented: true });
+  assert.equal(s.candles({ asset: 'gw:17000', tf: '1d' })[0].close, '2.5');
+});
+
+test('historical close picks the latest eligible bucket across packed and active candles', t => {
+  const s = fixture(t, { segmented: true });
+  markets(s);
+  s.importHourlyCandles('eth:native', Array.from({ length: 16 }, (_, i) => ({
+    ts: (i + 1) * hour, open: '2', high: '4', low: '2', close: '3', source: 'fixture',
+  })));
+  s.recordPrices([price(15 * hour + 30, '5'), price(17 * hour + 30, '7')]);
+  const close = at => s.candleClose({ asset: 'eth:native', tf: '1h', at, from: 14 * hour, to: 18 * hour })?.close;
+  assert.equal(close(15 * hour + 10), '2');
+  assert.equal(close(16 * hour + 10), '2');
+  assert.equal(close(17 * hour + 10), '3');
+  assert.equal(close(17 * hour + 30), '7');
 });

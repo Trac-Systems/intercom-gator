@@ -8,8 +8,11 @@ export const DAY = 24 * 60 * MINUTE;
 const FRAMES = { '1m': MINUTE, '5m': 5 * MINUTE, '1h': 60 * MINUTE, '1d': DAY };
 const bucket = (ts, width) => ts - ts % width;
 const barKey = ({ asset, tf, ts }) => asset + ':' + tf + ':' + ts;
-const MAX_BARS = 65_536;
+// A live price book can cover tens of thousands of assets, each with four
+// open bars. Leave room for the previous buckets during a wide rebuild.
+const MAX_BARS = 393_216;
 const MAX_JOURNAL_ROWS = 512;
+const CANDLE_FRAME_ROWS = 4096;
 
 // A stable sample order breaks ties and preserves high/low at full decimal precision.
 function mergeBar(bar, delta) {
@@ -71,12 +74,12 @@ function candleOverlay(reader, packs) {
   const unmerged = `NOT EXISTS (
       SELECT 1 FROM candle_buffer.deltas d WHERE d.asset=c.asset AND d.tf=c.tf AND d.ts=c.ts
     )`;
-  const combine = (columns, ranged, includePacks) => `
+  const combine = (columns, ranged, includePacks, asOf = false) => `
     SELECT ${columns.map(name => 'c.' + name)} FROM main.candles c
-    WHERE ${ranged ? range('c') + ' AND ' : ''}${unmerged}
+    WHERE ${ranged ? range('c') + ' AND ' : ''}${asOf ? 'c.firstTs<=:at AND ' : ''}${unmerged}
     UNION ALL SELECT ${columns.map(name => fields[name] + ' AS ' + name)}
     FROM candle_buffer.deltas d LEFT JOIN main.candles c USING(asset,tf,ts)
-    ${ranged ? 'WHERE ' + range('d') : ''}
+    ${ranged ? 'WHERE ' + range('d') : ''}${asOf ? ' AND ' + fields.firstTs + '<=:at' : ''}
     ${includePacks ? `UNION ALL SELECT ${columns.map(name => 'c.' + name)} FROM candle_pack_rows c
       WHERE ${ranged ? range('c') + ' AND c.packLast>=:from AND c.packFirst<:to AND ' : ''}
       ${packs.valid} AND ${packs.unshadowed} AND ${unmerged}` : ''}`;
@@ -97,9 +100,11 @@ function candleOverlay(reader, packs) {
   const list = reader.prepare(combine(publicFields, true, false) + order);
   const hourly = reader.prepare(combine(publicFields, true, true) + order);
   const historical = ['ts','firstTs','lastTs','open','close'];
-  const closest = includePacks => reader.prepare(`SELECT CASE WHEN lastTs<=:at THEN close ELSE open END AS close
-    FROM (${combine(historical, true, includePacks)}) WHERE firstTs<=:at ORDER BY ts DESC LIMIT 1`);
-  const nearest = closest(false), nearestHour = closest(true);
+  const nearest = reader.prepare(combine(historical, true, false, true) + ' ORDER BY ts DESC LIMIT 1');
+  const nearestPack = reader.prepare(`SELECT ${historical.map(name => 'c.' + name)}
+    FROM candle_pack_rows c WHERE ${range('c')} AND c.ts>:after AND c.firstTs<=:at
+    AND c.packLast>=:from AND c.packFirst<:to AND ${packs.valid} AND ${packs.unshadowed} AND ${unmerged}
+    ORDER BY c.ts DESC LIMIT 1`);
   const upsert = reader.prepare(`INSERT OR REPLACE INTO candle_buffer.deltas
     VALUES (:asset,:tf,:ts,:open,:high,:low,:close,:samples,:firstTs,:firstId,:lastTs,:lastId)`);
   const drop = reader.prepare('DELETE FROM candle_buffer.deltas WHERE asset=? AND tf=? AND ts=?');
@@ -107,7 +112,13 @@ function candleOverlay(reader, packs) {
     show: row => upsert.run(row),
     hide: row => drop.run(row.asset, row.tf, row.ts),
     list: args => (args.tf === '1h' ? hourly : list).all(args),
-    closeBefore: args => (args.tf === '1h' ? nearestHour : nearest).get(args),
+    closeBefore(args) {
+      let row = nearest.get(args);
+      if (args.tf === '1h' && (!row || row.ts + 1 < args.to)) {
+        row = nearestPack.get({ ...args, after: row?.ts ?? -1 }) ?? row;
+      }
+      return row && { close: row.lastTs <= args.at ? row.close : row.open };
+    },
   };
 }
 
@@ -170,13 +181,16 @@ function stagedCandles({ transaction, inTransaction, writer, reader, deferred, o
   }
 
   function appendBars(rows) {
-    const { tf, ts } = rows[0];
-    let first = ts, last = ts;
-    for (const row of rows) {
-      first = Math.min(first, row.ts);
-      last = Math.max(last, row.ts);
+    for (let i = 0; i < rows.length; i += CANDLE_FRAME_ROWS) {
+      const frame = rows.slice(i, i + CANDLE_FRAME_ROWS);
+      const { tf, ts } = frame[0];
+      let first = ts, last = ts;
+      for (const row of frame) {
+        first = Math.min(first, row.ts);
+        last = Math.max(last, row.ts);
+      }
+      append.run(null, gzipSync(JSON.stringify(frame), { level: 1 }), tf, first, last);
     }
-    append.run(null, gzipSync(JSON.stringify(rows), { level: 1 }), tf, first, last);
   }
   function appendActive(cutoffs) {
     const active = new Map();
