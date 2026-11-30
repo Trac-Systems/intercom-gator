@@ -141,7 +141,9 @@ export function registerHistorySeed(engine, { count = SEED_ASSETS[engine.profile
       running.delete(id)
     }
     store.relieveCandleProjection()
-    const written = await store.batchWrites(() => store.importHourlyCandles(id, bars))
+    // The store can commit venue history straight to its final packs in an
+    // outer transaction. Batching here would journal and then repack it.
+    const written = store.importHourlyCandles(id, bars)
     stats.written += written
     if (written) engine.book.dirty = true
     // Venue bars (even if all hours were already local) settle the hour; none at all (no convertible quote yet,

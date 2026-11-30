@@ -6,10 +6,11 @@ import { registerHistorySeed } from '../src/candles/seed.js'
 
 const HOUR = 3_600_000
 
-test('history seed fills missing hours from venue bars once per hour and never overwrites local bars', async (t) => {
-  const store = openStore({ file: ':memory:', migrations })
-  t.after(() => store.close())
+for (const segmented of [false, true]) test('history seed fills missing hours and preserves local bars (' +
+    (segmented ? 'packed store' : 'legacy store') + ')', async (t) => {
   let now = 1740000000000 + 30 * 60_000
+  const store = openStore({ file: ':memory:', migrations, segmented, clock: () => now })
+  t.after(() => store.close())
   store.trackMarketActivity(() => now, store.onPrune)
   const hour = now - (now % HOUR)
   for (const [id, rank] of [['a:native', 1], ['b:native', 2]]) {
@@ -47,6 +48,10 @@ test('history seed fills missing hours from venue bars once per hour and never o
   assert.equal(seed.due(), 'b:native')
   assert.equal(await seed.run(), 8 * 24)
   assert.equal(calls.length, 2)
+  if (segmented) {
+    assert.equal(store.writer.prepare('SELECT count(*) AS n FROM store_candle_batches').get().n, 0)
+    assert.ok(store.writer.prepare('SELECT 1 FROM store_candle_packs LIMIT 1').get())
+  }
   // Covered assets cost no request; the next hour re-checks without re-fetching complete history.
   assert.equal(seed.due(), undefined)
   now += HOUR
