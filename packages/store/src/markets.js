@@ -315,6 +315,7 @@ export function marketAccessors(db) {
     },
     getAsset: (id, now = clock()) => asset.get(now, id),
     recordView: id => view.run(id).changes,
+    effectiveAssetRank: ranks.get,
     setAssetRank: ranks.set,
     flushAssetRanks: ranks.materialize,
     flushMarketProjection() { projected?.materialize(); },

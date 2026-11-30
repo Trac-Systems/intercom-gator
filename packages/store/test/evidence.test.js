@@ -269,6 +269,38 @@ test('durable pending ranks sort the live list before the asset indexes are upda
   assert.equal(s.writer.prepare('SELECT rank FROM assets WHERE id=?').get(first).rank, 3);
 });
 
+test('rank compaction packs the current values and restores them without rewriting asset indexes', t => {
+  const open = storeOpener(t);
+  let s = open();
+  const ids = Array.from({ length: 2048 }, (_, i) => 'gw:rank' + i);
+  s.transaction(() => {
+    for (const id of ids) s.upsertAsset({ id, symbol: 'T', name: 'Token', rank: 1 });
+  });
+  s.close();
+  s = open({ segmented: true });
+  s.transaction(() => {
+    for (const id of ids) s.setAssetRank(id, 2);
+  });
+  s.flushObservations();
+  for (let rank = 3; rank <= 36; rank++) {
+    s.setAssetRank(ids[0], rank);
+    s.flushObservations();
+  }
+  s.writer.exec('PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE)');
+  s.setAssetRank(ids[0], null);
+  s.flushObservations();
+  assert.ok(statSync(s.file + '-wal').size < 128 * 1024);
+  assert.equal(s.writer.prepare('SELECT count(*) AS n FROM assets WHERE rank=1').get().n, ids.length);
+  assert.equal(s.writer.prepare('SELECT count(*) AS n FROM store_rank_batches').get().n, 1);
+  s.close();
+
+  s = open({ segmented: true });
+  assert.equal(s.getAsset(ids[0]).rank, null);
+  assert.equal(s.getAsset(ids[1]).rank, 2);
+  s.flushAssetRanks();
+  assert.equal(s.writer.prepare('SELECT count(*) AS n FROM assets WHERE rank=2').get().n, ids.length - 1);
+});
+
 test('hourly imports are durable and an in-flight local candle wins over a venue import', t => {
   const open = storeOpener(t), options = { segmented: true, clock: () => 10_000_000 };
   let s = open(options);

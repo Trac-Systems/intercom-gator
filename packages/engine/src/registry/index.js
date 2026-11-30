@@ -168,7 +168,9 @@ export class Registry {
       FROM assets a LEFT JOIN engine_asset_data d ON d.asset=a.id`)
     // SQLite yields null-prototype dictionaries. Keep a regular object shape
     // for the rows retained in the registry for the life of the daemon.
-    for (const asset of savedAssets.iterate()) this.indexAsset({ ...asset })
+    for (const asset of savedAssets.iterate()) {
+      this.indexAsset({ ...asset, rank: store.effectiveAssetRank(asset.id, asset.rank) })
+    }
     const catalogueAliases = readCatalogAliases(this.db)
     const savedMarkets = this.db.prepare(`SELECT m.*,d.symbol,d.inverse,d.fromHint
       FROM markets m LEFT JOIN engine_market_data d ON d.market=m.id ORDER BY m.id`)
