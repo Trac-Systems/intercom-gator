@@ -60,7 +60,7 @@ const SLICE_MS = 25
 const STALE_SLICE_MS = 100
 // A background rebuild waits at most this long for its spacing, so a long first (cold) rebuild cannot push the next one
 // past READ_LIMIT_MS (bench 11-20: 15.6 s -> one read rebuilt at once, 578 ms).
-const SPACING_CAP_MS = 5_000
+const SPACING_CAP_MS = 10_000
 const retaining = new WeakSet()
 
 function retainComparisons(store) {
@@ -650,9 +650,12 @@ export class MarketBook {
       // A changed halt set (venue reads flip halts constantly with ~80 venues) starts a background rebuild at once; it
       // used to force a synchronous rebuild into the read (owner node 11-20: 0.8-1.3 s requests). So does a rebuild
       // older than READ_LIMIT_MS: the read still answers from the last one instead of freezing the daemon.
+      // 11-30: a halt change no longer skips the spacing. Halts flip many times a minute, so "at once" kept a rebuild
+      // running back to back (profile: 37% of the main thread vs the 20% target; dashboards took seconds to load).
+      // It now waits like any other change; prices are still never older than READ_LIMIT_MS.
       const age = now - this.refreshed
-      if (halted || age >= READ_LIMIT_MS) this.scheduleRebuild(true)
-      else if (age >= (this.dirty ? this.maxStaleMs : 1000)) this.scheduleRebuild()
+      if (age >= READ_LIMIT_MS) this.scheduleRebuild(true)
+      else if (halted || age >= (this.dirty ? this.maxStaleMs : 1000)) this.scheduleRebuild()
       return this.snapshots
     }
     if (!halted && now - this.refreshed < (this.dirty ? this.maxStaleMs : 1000)) return this.snapshots

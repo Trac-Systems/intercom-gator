@@ -199,6 +199,27 @@ test('a halt change makes a read start a background rebuild instead of rebuildin
   assert.equal(book.haltRevision, engine.registry.haltRevision)
 })
 
+test('a halt change waits for the rebuild spacing instead of starting the next rebuild at once', async t => {
+  const { engine, book, market, row } = await fixture(t)
+  engine.publish([row(market('BTC', 'USD'), 100_000)])
+  book.maxStaleMs = 4000
+  book.refreshed = -Infinity
+  book.refresh()
+  await settle(book)
+  // The last rebuild took 2 s of main thread: the next one may start 4 x 2 s after it, halt change or not.
+  book.rebuildMs = 2000
+  book.refreshed = Date.now()
+  let rebuilds = 0
+  const rank = engine.registry.rankMarkets.bind(engine.registry)
+  engine.registry.rankMarkets = (...args) => { rebuilds++; return rank(...args) }
+  engine.registry.haltRevision++
+  book.refresh()
+  await new Promise(resolve => setTimeout(resolve, 50))
+  assert.equal(rebuilds, 0, 'no back-to-back rebuild for a halt change')
+  assert.ok(book.rebuildTimer, 'a spaced rebuild is scheduled')
+  book.stop()
+})
+
 test('a paced publish yields between local batches and ingests every row', async t => {
   const { engine, store, book, market, now } = await fixture(t)
   const btc = market('BTC', 'USD')
