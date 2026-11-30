@@ -13,6 +13,10 @@ export const rewrites = [
   ["from 'trac-peer/src/artifacts/feature.js'", "from './feature.js'"],
   ["from '../../node_modules/compact-encoding/index.js'", "from 'compact-encoding'"],
 ];
+export const patches = {
+  'seen.js': 'scripts/patches/seen-windows.patch',
+  'managed.js': 'scripts/patches/managed-leave.patch',
+};
 
 export const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
@@ -21,10 +25,11 @@ export function upstream(checkout, revision, path) {
 }
 
 /** Apply (or reverse, for the audit test) the tracked downstream patch, outside the checkout. */
-export function patchSeen(contents, reverse = false) {
+export function patchVendor(name, contents, reverse = false) {
+  if (!Object.hasOwn(patches, name)) return contents;
   const dir = mkdtempSync(join(tmpdir(), 'gator-vendor-'));
-  const file = join(dir, 'seen.js');
-  const patch = fileURLToPath(new URL('./patches/seen-windows.patch', import.meta.url));
+  const file = join(dir, name);
+  const patch = fileURLToPath(new URL('../' + patches[name], import.meta.url));
   try {
     writeFileSync(file, contents);
     execFileSync('git', ['-c', 'core.autocrlf=false', 'apply', '--no-index', ...(reverse ? ['--reverse'] : []), patch],
@@ -43,9 +48,9 @@ function sync(checkout, revision) {
     const original = upstream(checkout, commit, 'features/sidechannel/' + name);
     let copy = original.toString('utf8');
     for (const [before, after] of rewrites) copy = copy.replaceAll(before, after);
-    if (name === 'seen.js') copy = patchSeen(copy);
+    copy = patchVendor(name, copy);
     manifest.files[name] = { upstreamSha256: sha256(original), vendoredSha256: sha256(copy) };
-    if (name === 'seen.js') manifest.files[name].patch = 'scripts/patches/seen-windows.patch';
+    if (Object.hasOwn(patches, name)) manifest.files[name].patch = patches[name];
     writeFileSync(join(destination, name), copy);
   }
   writeFileSync(join(destination, 'LICENSE.md'), upstream(checkout, commit, 'LICENSE.md'));

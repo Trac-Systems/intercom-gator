@@ -8,7 +8,8 @@
     },
     "managed.js": {
       "upstreamSha256": "d989866543e8f8d15600d8aca31ee85eb6cdfffaf3ca62084e88572c5883141e",
-      "vendoredSha256": "a1e38b5997bee113acff329f64e59dbbd52ea5acb8dd4aa790d515c60f429906"
+      "vendoredSha256": "b0298f4635b888923a7e1bcb107515b0293a7b0f222c5a792d098cace3c2fc5d",
+      "patch": "scripts/patches/managed-leave.patch"
     },
     "channel-options.js": {
       "upstreamSha256": "b6abc1eff47c4a9b82d14958a7ba422b818afb979242f3c453b0425fb6f64eca",
