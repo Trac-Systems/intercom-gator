@@ -94,6 +94,8 @@ function derivativeAssets(registry, snapshots) {
 }
 
 /** Sample-data shapes with explicit nulls for measurements the node hasn't seen. */
+const UNDER_COVERED_TTL_MS = 15_000
+
 export class Queries {
   constructor(engine) {
     this.engine = engine
@@ -711,11 +713,18 @@ export class Queries {
         counts.lastUpdate = Math.max(counts.lastUpdate ?? 0, row.at)
       }
     }
-    let underCovered = 0
-    for (const market of registry.markets.values()) {
-      const target = coverageTarget(registry.marketRank(market), scheduler.targets)
-      if (book.coverage(market.id, target.window) < target.count) underCovered++
+    // Walking every market costs ~160 ms on a large node, and each open dashboard polls this (profile 11-30: 14% of the
+    // main thread, dashboards slow to load). Book coverage itself only refreshes every 15 s, so count at most that often.
+    let cached = this.underCoveredCache
+    if (!cached || now - cached.at >= UNDER_COVERED_TTL_MS || now < cached.at || cached.items !== registry.markets.size) {
+      let underCovered = 0
+      for (const market of registry.markets.values()) {
+        const target = coverageTarget(registry.marketRank(market), scheduler.targets)
+        if (book.coverage(market.id, target.window) < target.count) underCovered++
+      }
+      cached = this.underCoveredCache = { at: now, underCovered, items: registry.markets.size }
     }
+    const { underCovered } = cached
     return {
       ...counts,
       myReportsPerHour: store.reportsSince(transport.publicKey, now - 3_600_000),

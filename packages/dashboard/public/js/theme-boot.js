@@ -9,4 +9,7 @@
   // Left nav collapsed to icons by the owner (lib/navpref.js).
   var nav = null; try { nav = localStorage.getItem('gator-nav'); } catch (e) {}
   if (nav === 'min') document.documentElement.setAttribute('data-nav', 'min');
+  // Inside AgentHub (or any frame) the hub shows the Gator icon and name: hide the page's own logo.
+  var framed = true; try { framed = window.top !== window.self; } catch (e) {}
+  if (framed) document.documentElement.classList.add('embedded');
 })();
