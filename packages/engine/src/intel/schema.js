@@ -24,15 +24,15 @@ export function discoveryState(store) {
   const { reader, writer } = store;
   const all = reader.prepare('SELECT * FROM intel_discoveries ORDER BY firstSeen, market');
   const insert = writer.prepare('INSERT INTO intel_discoveries VALUES (?,?,?,?) ON CONFLICT(market) DO NOTHING');
-  const body = writer.prepare(`UPDATE intel_discoveries SET message=?1,reporters=?2
-    WHERE market=?3 AND (message,reporters) IS NOT (?1,?2)`);
-  const seen = writer.prepare('UPDATE intel_discoveries SET firstSeen=?1 WHERE market=?2 AND firstSeen IS NOT ?1');
+  const body = writer.prepare(`UPDATE intel_discoveries SET message=:message,reporters=:reporters
+    WHERE market=:market AND (message,reporters) IS NOT (:message,:reporters)`);
+  const seen = writer.prepare('UPDATE intel_discoveries SET firstSeen=:firstSeen WHERE market=:market AND firstSeen IS NOT :firstSeen');
   const remove = writer.prepare('DELETE FROM intel_discoveries WHERE market=?');
   const write = ({ market, firstSeen, message, reporters }) => {
     if (message === undefined) remove.run(market);
     else if (!insert.run(market, firstSeen, message, reporters).changes) {
-      body.run(message, reporters, market);
-      seen.run(firstSeen, market);
+      body.run({ message, reporters, market });
+      seen.run({ firstSeen, market });
     }
   };
   let pending = discoveryWrites.get(writer);

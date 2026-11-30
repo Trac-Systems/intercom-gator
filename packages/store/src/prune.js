@@ -168,10 +168,10 @@ export function pruneAccessors({ writer, transaction, profile: defaultProfile, c
   const kept = `WITH kept(asset) AS (SELECT id FROM (${highestRanked})
     UNION SELECT asset FROM watchlist UNION SELECT asset FROM portfolio UNION ${liveAssets})`;
   const cap = writer.prepare(kept + ' DELETE FROM candles WHERE asset NOT IN (SELECT asset FROM kept)');
-  const pinned = evidence && writer.prepare(`SELECT 1 FROM watchlist WHERE asset=?1
-    UNION ALL SELECT 1 FROM portfolio WHERE asset=?1 LIMIT 1`);
+  const pinned = evidence && writer.prepare(`SELECT 1 FROM watchlist WHERE asset=:asset
+    UNION ALL SELECT 1 FROM portfolio WHERE asset=:asset LIMIT 1`);
   const retainedCandles = evidence && candleRetention({ writer, transaction, lifetime, highestRanked,
-    protectedAsset: (asset, at) => !!pinned.get(asset) || getAsset(asset, at)?.visibility === 'live',
+    protectedAsset: (asset, at) => !!pinned.get({ asset }) || getAsset(asset, at)?.visibility === 'live',
   });
   const evictedPacks = packs && writer.prepare(kept +
     ' SELECT DISTINCT asset FROM store_candle_packs WHERE asset NOT IN (SELECT asset FROM kept)');

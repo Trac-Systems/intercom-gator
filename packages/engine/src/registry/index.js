@@ -137,8 +137,8 @@ export class Registry {
       WHERE (symbol,inverse) IS NOT (coalesce(excluded.symbol,symbol),excluded.inverse)`)
     this.marketSymbols = store.deferred?.group('venue market symbols', market =>
       this.writeMarket.run(market.id, market.symbol, market.inverse ? 1 : 0))
-    this.verifyPool = this.db.prepare(`UPDATE pools SET token0=?1,token1=?2,dex=?3,kind=?4,block=?5,tx=?6
-      WHERE chain=?7 AND pool=?8 AND (token0,token1,dex,kind,block,tx) IS NOT (?1,?2,?3,?4,?5,?6)`)
+    this.verifyPool = this.db.prepare(`UPDATE pools SET token0=:token0,token1=:token1,dex=:dex,kind=:kind,block=:block,tx=:tx
+      WHERE chain=:chain AND pool=:pool AND (token0,token1,dex,kind,block,tx) IS NOT (:token0,:token1,:dex,:kind,:block,:tx)`)
     this.discoveryCategories = new Map(categorySources.flatMap(s =>
       (s.assetCategories ?? []).filter(a => this.chains.has(a.id.split(':', 1)[0]))
         .map(a => [a.id, categoryLabels[a.category]])))
@@ -582,7 +582,8 @@ export class Registry {
     if (existing && (existing.base !== base || existing.quote !== quote)) return null
     this.store.upsertPool(discovery)
     // A discovery hint may precede local verification. Persist the verified identity in the shared row.
-    if (!existing) this.verifyPool.run(token0, token1, dex, discovery.kind, discovery.block ?? null, discovery.tx ?? null, chain, pool)
+    if (!existing) this.verifyPool.run({ token0, token1, dex, kind: discovery.kind,
+      block: discovery.block ?? null, tx: discovery.tx ?? null, chain, pool })
     const market = this.register({ id, base, quote, chain, exchange: dex, kind: 'dex', inverse })
     // Preserve public-only enrichment across restart until an independent scan sees this pool.
     const origin = Number(fromHint && (!existing || existing.fromHint === 1))

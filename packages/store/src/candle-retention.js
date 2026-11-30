@@ -12,8 +12,9 @@ export function candleRetention({ writer, transaction, lifetime, highestRanked, 
     asset TEXT NOT NULL DEFAULT '', resume INTEGER NOT NULL DEFAULT 0, nextAt INTEGER, nextProfile TEXT
   ) STRICT`);
   const job = writer.prepare('SELECT * FROM store_candle_prune WHERE id=1');
-  const request = writer.prepare(`INSERT INTO store_candle_prune(id,at,profile) VALUES (1,?1,?2)
-    ON CONFLICT(id) DO UPDATE SET nextAt=?1,nextProfile=?2 WHERE ?1>=coalesce(nextAt,at)`);
+  const request = writer.prepare(`INSERT INTO store_candle_prune(id,at,profile) VALUES (1,?,?)
+    ON CONFLICT(id) DO UPDATE SET nextAt=excluded.at,nextProfile=excluded.profile
+    WHERE excluded.at>=coalesce(nextAt,store_candle_prune.at)`);
   const advance = writer.prepare('UPDATE store_candle_prune SET asset=?,resume=? WHERE id=1');
   const finish = writer.prepare('DELETE FROM store_candle_prune WHERE id=1');
   const restart = writer.prepare(`UPDATE store_candle_prune

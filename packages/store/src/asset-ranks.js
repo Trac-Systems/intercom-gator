@@ -7,8 +7,8 @@ const COMPACT_MS = 3 * MINUTE;
 /** Current rankings remain visible while their compact durable changes are
  * folded into the asset indexes on a slower cadence. */
 export function assetRanks({ writer, reader, transaction, inTransaction, onRollback, deferred }) {
-  const save = writer.prepare('UPDATE assets SET rank=?1 WHERE id=?2 AND rank IS NOT ?1');
-  if (!deferred) return { set: (asset, rank) => save.run(rank, asset), materialize() {} };
+  const save = writer.prepare('UPDATE assets SET rank=:rank WHERE id=:asset AND rank IS NOT :rank');
+  if (!deferred) return { set: (asset, rank) => save.run({ asset, rank }), materialize() {} };
 
   writer.exec(`CREATE TABLE IF NOT EXISTS store_rank_batches (
     id INTEGER PRIMARY KEY, data BLOB NOT NULL
@@ -29,7 +29,7 @@ export function assetRanks({ writer, reader, transaction, inTransaction, onRollb
   writer.function('segment_asset_rank', rank);
 
   function compact() {
-    for (const [asset, rank] of current) save.run(rank, asset);
+    for (const [asset, rank] of current) save.run({ asset, rank });
     erase.run();
   }
   function clear() {
@@ -54,7 +54,7 @@ export function assetRanks({ writer, reader, transaction, inTransaction, onRollb
     if (!old || old.rank === next) return;
     // This ceiling also bounds the amount decoded during restart.
     if (!current.has(asset) && current.size >= MAX_RANKS) {
-      save.run(next, asset);
+      save.run({ asset, rank: next });
       return;
     }
     const committed = current.has(asset), previous = staged.get(asset), dirty = staged.has(asset);

@@ -7,6 +7,23 @@ import { detectProfile, limitsFor } from './profile.js';
 /** @typedef {import('node:sqlite').DatabaseSync} DatabaseSync */
 /** @typedef {ReturnType<typeof openDatabase>} StoreDatabase */
 
+const iteratorStatement = Symbol('iterator statement');
+function retainIteratorStatements(db) {
+  if (!process.versions.node.startsWith('23.')) return;
+  // Node 23 can finalize a statement while its iterator is still live.
+  const prepare = db.prepare;
+  db.prepare = function (sql) {
+    const statement = prepare.call(this, sql);
+    const iterate = statement.iterate;
+    statement.iterate = function (...args) {
+      const rows = iterate.apply(this, args);
+      rows[iteratorStatement] = this;
+      return rows;
+    };
+    return statement;
+  };
+}
+
 /** Run synchronous work on the single writer, nesting via savepoints.
  * @param {DatabaseSync} writer */
 function transactions(writer) {
@@ -71,8 +88,9 @@ export function retirePriceIndexes(db) {
   const maxPages = db.prepare('PRAGMA secure_delete').get().secure_delete === 0 ? 16_384 : 256;
   const pages = db.prepare('PRAGMA module_list').all().some(row => row.name === 'dbstat') &&
     db.prepare(`SELECT count(*) AS n FROM (SELECT pgsize FROM dbstat WHERE name=? LIMIT ${maxPages + 1})`);
+  const smallDatabase = !pages && db.prepare('PRAGMA page_count').get().page_count <= maxPages;
   for (const { name } of names) {
-    if (pages ? pages.get(name).n <= maxPages : !small.get()) db.exec(`DROP INDEX ${name}`);
+    if (pages ? pages.get(name).n <= maxPages : smallDatabase || !small.get()) db.exec(`DROP INDEX ${name}`);
   }
 }
 
@@ -103,6 +121,7 @@ export function openDatabase({ file, profile, migrations = [], segmented = false
     // Profile-only commands do not load SQLite. On open, Node owns its warning stream.
     const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
     writer = new DatabaseSync(file);
+    retainIteratorStatements(writer);
     // New daemons mostly write small, scattered source and projection rows.
     // Smaller pages reduce their WAL and checkpoint cost. Keep the page size
     // of existing stores so an upgrade never has to rewrite the database.
@@ -127,6 +146,7 @@ export function openDatabase({ file, profile, migrations = [], segmented = false
     // still opens the main database read-only, including with query_only off.
     reader = segmented ? new DatabaseSync(pathToFileURL(file).href + '?mode=ro') :
       new DatabaseSync(file, { readOnly: true });
+    retainIteratorStatements(reader);
     reader.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA query_only = ON');
     return { writer, reader, profile, limits, ...tx, file, fileBytes: () => statSync(file).size, close };
   } catch (error) {

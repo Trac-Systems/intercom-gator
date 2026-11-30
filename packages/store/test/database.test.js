@@ -107,3 +107,25 @@ test('temporary WAL store cleans up on close and keeps warnings off normal outpu
   assert.equal(run.stdout.trim(), '42');
   assert.deepEqual(readdirSync(dir), []);
 });
+
+test('streaming SQLite rows keep their statement live through garbage collection', () => {
+  const entry = new URL('../src/index.js', import.meta.url).href;
+  const source = `
+    import assert from 'node:assert/strict';
+    import { openStore } from ${JSON.stringify(entry)};
+    const store = openStore({ file: ':memory:', segmented: true });
+    function rows(db) {
+      const statement = db.prepare('SELECT 1 AS n UNION ALL SELECT 2');
+      return statement.iterate();
+    }
+    try {
+      for (const db of [store.writer, store.reader]) {
+        const iterator = rows(db);
+        global.gc();
+        assert.deepEqual([...iterator].map(row => row.n), [1, 2]);
+      }
+    } finally { store.close(); }
+  `;
+  const run = spawnSync(process.execPath, ['--expose-gc', '--input-type=module', '-e', source], { encoding: 'utf8' });
+  assert.equal(run.status, 0, run.stderr);
+});

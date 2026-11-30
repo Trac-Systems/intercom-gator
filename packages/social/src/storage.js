@@ -178,7 +178,8 @@ export class FeedStore {
     this.trimDirectory();
   }
   refreshAnnounce(e, now) {
-    this.sql('UPDATE directory SET last_seen=?1 WHERE key=?2 AND id=?3 AND last_seen<?1').run(now, e.from, e.id);
+    this.sql('UPDATE directory SET last_seen=:now WHERE key=:key AND id=:id AND last_seen<:now')
+      .run({ now, key: e.from, id: e.id });
   }
   trimDirectory() {
     const excess = this.sql('SELECT count(*) AS n FROM directory').get().n - this.limits.directoryCap;
