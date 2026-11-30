@@ -5,9 +5,8 @@ const MAX_PACKED_LOGS = 8192
 const queues = new WeakMap()
 const logKey = (block, idx) => block + ':' + idx
 
-// The scan commits a packed batch and its cursor together. Decoders acknowledge
-// individual logs in memory after publishing. The next store flush persists the
-// acknowledgements, so an interruption can repeat work but cannot skip it.
+// Publish before acknowledging. The durable flush advances scan cursors, saves
+// pending trades, and writes only batches that still have work to decode.
 export function packedLogQueue(store, chain) {
   let database = queues.get(store.writer)
   if (!database) {
@@ -25,22 +24,37 @@ export function packedLogQueue(store, chain) {
     const forget = writer.prepare('DELETE FROM engine_log_batches WHERE id=?')
     const mark = writer.prepare(`INSERT INTO engine_log_batch_acks VALUES (?,?)
       ON CONFLICT(id) DO UPDATE SET ack=excluded.ack`)
-    const pending = deferred.group('EVM log acknowledgements', batch => {
-      if (batch.remaining) mark.run(batch.id, batch.ack)
+    const persisted = new Set()
+    const pending = deferred.group('EVM log batches', batch => {
+      if (batch.id == null) {
+        const { chain, rows } = batch
+        batch.id = append.run(chain, gzipSync(JSON.stringify(rows), { level: 1 })).lastInsertRowid
+        persisted.add(batch)
+        onRollback(() => { batch.id = null; persisted.delete(batch) })
+        if (batch.remaining !== rows.length) mark.run(batch.id, batch.ack)
+      } else if (batch.remaining) mark.run(batch.id, batch.ack)
       else forget.run(batch.id)
+    }, () => {
+      for (const batch of persisted) batch.rows = null
+      persisted.clear()
     })
-    database = { append, load, pending, onRollback, chains: new Map() }
+    const head = writer.prepare('INSERT OR REPLACE INTO engine_heads VALUES (?,?)')
+    const track = writer.prepare('INSERT OR REPLACE INTO engine_pool_scans VALUES (?,?,?,?)')
+    const heads = deferred.group('EVM creation scan progress', ({ chain, block }) => head.run(chain, block))
+    const scans = deferred.group('EVM pool scan progress', ({ chain, pool, scanned, polled }) =>
+      track.run(chain, pool, scanned, polled))
+    database = { load, pending, heads, scans, onRollback, chains: new Map() }
     queues.set(writer, database)
   }
 
-  const { append, load, pending, onRollback, chains } = database
+  const { load, pending, heads, scans, onRollback, chains } = database
   if (chains.has(chain)) return chains.get(chain)
   const entries = new Map()
   const sizes = [0, 0]
   let chars = 0
   function addBatch(id, rows, ack) {
     ack ??= Buffer.alloc(Math.ceil(rows.length / 8))
-    const batch = { id, ack, remaining: 0 }
+    const batch = { id, chain, rows: id == null ? rows : null, ack, remaining: 0 }
     for (const [i, row] of rows.entries()) {
       if (ack[i >> 3] & (1 << (i % 8))) continue
       const [block, idx, creation, log] = row
@@ -51,6 +65,7 @@ export function packedLogQueue(store, chain) {
       batch.remaining++
       onRollback(() => { entries.delete(key); sizes[creation]--; chars -= log.length })
     }
+    return batch
   }
   for (const { id, data, ack } of load.iterate(chain)) {
     addBatch(id, JSON.parse(gunzipSync(data, { maxOutputLength: 16 * 1024 ** 2 })), ack)
@@ -59,11 +74,14 @@ export function packedLogQueue(store, chain) {
   const queue = {
     size: creation => creation === undefined ? entries.size : sizes[creation] ?? 0,
     has: (block, idx) => entries.has(logKey(block, idx)),
+    head: () => heads.get(chain),
+    advance: block => heads.set(chain, { chain, block }),
+    scan: pool => scans.get(chain + ':' + pool),
+    track: (pool, scanned, polled) => scans.set(chain + ':' + pool, { chain, pool, scanned, polled }),
     append(rows) {
       for (let i = 0; i < rows.length; i += CHUNK) {
-        const chunk = rows.slice(i, i + CHUNK)
-        const { lastInsertRowid } = append.run(chain, gzipSync(JSON.stringify(chunk), { level: 1 }))
-        addBatch(lastInsertRowid, chunk)
+        const batch = addBatch(null, rows.slice(i, i + CHUNK))
+        pending.set(batch, batch)
       }
     },
     room: () => ({ rows: MAX_PACKED_LOGS - entries.size, chars: 8 * 1024 ** 2 - chars }),
@@ -95,7 +113,8 @@ export function packedLogQueue(store, chain) {
         sizes[creation]++
         chars += row.log.length
       })
-      pending.set(batch.id, batch)
+      if (batch.id == null && !batch.remaining) pending.delete(batch)
+      else pending.set(batch, batch)
     },
   }
   chains.set(chain, queue)

@@ -214,14 +214,19 @@ export class EvmSource {
     this.done = db.prepare('DELETE FROM engine_logs WHERE chain=? AND block=? AND idx=?')
     if (store.deferred) {
       this.logBatches = packedLogQueue(store, this.chain.id)
+      const head = this.cursor
+      this.cursor = { get: id => (id === this.chain.id ? this.logBatches.head() : undefined) ?? head.get(id) }
       this.legacyLog = db.prepare('SELECT 1 FROM engine_logs WHERE chain=? AND block=? AND idx=?')
       this.legacyBlock = db.prepare('SELECT * FROM engine_logs WHERE chain=? AND block=? ORDER BY idx')
     }
     this.poolInfo = db.prepare(`SELECT p.*,k.stable,k.spacing,d.fromHint FROM pools p JOIN engine_market_data d
       ON d.market='dex:'||p.chain||':'||p.pool LEFT JOIN engine_pool_parameters k USING(chain,pool)
       WHERE p.chain=? AND p.pool=?`)
-    this.saveParams = db.prepare('INSERT OR REPLACE INTO engine_pool_parameters VALUES (?,?,?,?)')
-    this.saveCreation = db.prepare('INSERT OR REPLACE INTO engine_pool_history(chain,pool,at,verified) VALUES (?,?,?,1)')
+    this.saveParams = db.prepare(`INSERT INTO engine_pool_parameters VALUES (?,?,?,?) ON CONFLICT(chain,pool)
+      DO UPDATE SET stable=excluded.stable,spacing=excluded.spacing
+      WHERE (stable,spacing) IS NOT (excluded.stable,excluded.spacing)`)
+    this.saveCreation = db.prepare(`INSERT INTO engine_pool_history(chain,pool,at,verified) VALUES (?,?,?,1)
+      ON CONFLICT(chain,pool) DO UPDATE SET at=excluded.at,verified=1 WHERE at IS NOT excluded.at OR verified<>1`)
     this.addTrade = trades.save
     this.volume = db.prepare(store.deferred
       ? `SELECT coalesce(sum(baseVolume),0) AS v FROM (
@@ -464,11 +469,18 @@ export class EvmSource {
     if (!this.creators.length) return
     const chain = this.chain.id
     await this.scan(this.cursor.get(chain)?.block, this.creationFilter, true,
-      (decoded, event) => !!this.deployment(decoded.emitter, event), to => this.advance.run(chain, to))
+      (decoded, event) => !!this.deployment(decoded.emitter, event), to => {
+        if (this.logBatches) this.logBatches.advance(to)
+        else this.advance.run(chain, to)
+      })
   }
   async trades() {
     const chain = this.chain.id
     const tracked = this.coverage?.trades(this) ?? this.tracked.all(this.clock() - DAY, this.clock() - MARKET_POLICY.maxPriceAge, chain, this.limits.tracked)
+    if (this.logBatches) for (const p of tracked) {
+      const pending = this.logBatches.scan(p.pool)
+      if (pending) ({ scanned: p.scanned, polled: p.polled } = pending)
+    }
     // Keep priority order among equally overdue pools, and visit the least recently polled group first.
     tracked.sort((a, b) => (a.polled ?? -1) - (b.polled ?? -1))
     // A tracked pool without any swap scan leaves its token without 24 h turnover, which hides it as dust.
@@ -493,7 +505,11 @@ export class EvmSource {
     await this.scan(previous.length ? Math.min(...previous) : null, filter, false,
       (s, e, b) => selected.get(s.pool)?.topics.includes(e.topic) && (selected.get(s.pool).scanned ?? -1) < b &&
         (emitter ? s.emitter === emitter : e.emitter === 'pool'), to => {
-        for (const p of group) this.trackCursor.run(chain, p.pool, Math.max(to, p.scanned ?? 0), this.clock())
+        for (const p of group) {
+          const scanned = Math.max(to, p.scanned ?? 0), polled = this.clock()
+          if (this.logBatches) this.logBatches.track(p.pool, scanned, polled)
+          else this.trackCursor.run(chain, p.pool, scanned, polled)
+        }
       }, group.some(p => p.fromHint) ? this.rpc.publicOnly : this.rpc)
     await this.lookback(tracked)
   }
@@ -569,7 +585,7 @@ export class EvmSource {
   }
   finishLookback(job) {
     const done = (this.store.getSetting(this.lookbackKey) ?? []).filter(p => !job.group.includes(p))
-    this.store.setSetting(this.lookbackKey, [...done, ...job.group].slice(-1024))
+    this.store.setSetting(this.lookbackKey, [...done, ...job.group].slice(-1024), { background: true })
     this.lookbackJob = null
   }
   deployment(emitter, event) {

@@ -163,7 +163,8 @@ export function sourcesReport(engine) {
     return last
   }
   for (const [chain, source] of engine.evm) {
-    const cursor = engine.store.reader.prepare('SELECT block FROM engine_heads WHERE chain=?').get(chain)?.block ?? null
+    const cursor = source.logBatches?.head()?.block ??
+      engine.store.reader.prepare('SELECT block FROM engine_heads WHERE chain=?').get(chain)?.block ?? null
     const head = source.latest?.tip ?? null
     const lagBlocks = head != null && cursor != null ? Math.max(0, head - cursor) : null
     const lagSeconds = lagBlocks == null ? null : Math.round(lagBlocks * (source.chain.blockTime ?? 0) / 1000)

@@ -10,18 +10,64 @@ import { packedLogQueue } from '../src/sources/evm-log-queue.js'
 import { evmTrades } from '../src/sources/evm-trades.js'
 
 const market = 'dex:eth:pool'
-function setup(t) {
+function setup(t, legacyPages = false) {
   const dir = mkdtempSync(join(tmpdir(), 'gator-source-writes-'))
   const clock = () => 1_790_000_000_000
   let store
   const open = () => {
+    if (legacyPages) {
+      const initial = openStore({ file: join(dir, 'gator.db'), migrations, clock })
+      initial.close()
+      legacyPages = false
+    }
     store = openStore({ file: join(dir, 'gator.db'), migrations, segmented: true, clock })
     store.upsertMarket({ id: market, kind: 'dex', chain: 'eth', base: 'eth:one', quote: 'eth:two' })
     return { store }
   }
-  t.after(() => { try { store?.close() } finally { rmSync(dir, { force: true, recursive: true }) } })
-  return { open, clock, close: () => store.close() }
+  const close = () => { store?.close(); store = undefined }
+  t.after(() => { try { close() } finally { rmSync(dir, { force: true, recursive: true }) } })
+  return { open, clock, close }
 }
+
+test('decoded EVM logs skip payload writes and the remaining queue commits with scan progress', t => {
+  const node = setup(t, true)
+  let { store } = node.open()
+  let queue = packedLogQueue(store, 'eth')
+  const { writer } = store
+  writer.exec('PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE)')
+  const rows = Array.from({ length: 128 }, (_, idx) => [1, idx, 1,
+    JSON.stringify({ data: 'raw log '.repeat(96), idx })])
+  store.transaction(() => {
+    queue.append(rows)
+    queue.advance(1)
+    for (const log of queue.next([], () => [])) queue.done(log.block, log.idx, log.batch)
+  })
+  assert.equal(queue.head().block, 1)
+  assert.equal(writer.prepare('SELECT block FROM engine_heads').get(), undefined)
+  store.flushObservations()
+  assert.equal(writer.prepare('SELECT count(*) AS n FROM engine_log_batches').get().n, 0)
+  assert.equal(writer.prepare('SELECT block FROM engine_heads').get().block, 1)
+  assert.ok(statSync(store.file + '-wal').size <= 16 * 1024)
+
+  store.transaction(() => {
+    queue.append([[2, 0, 1, '{}'], [2, 1, 1, '{}']])
+    queue.advance(2)
+    const [log] = queue.next([], () => [])
+    queue.done(log.block, log.idx, log.batch)
+  })
+  writer.exec(`CREATE TEMP TRIGGER reject_head BEFORE INSERT ON engine_heads
+    BEGIN SELECT RAISE(ABORT,'test scan rollback'); END`)
+  assert.throws(() => store.flushObservations(), /test scan rollback/)
+  assert.equal(writer.prepare('SELECT count(*) AS n FROM engine_log_batches').get().n, 0)
+  assert.equal(writer.prepare('SELECT block FROM engine_heads').get().block, 1)
+  assert.equal(queue.head().block, 2)
+  writer.exec('DROP TRIGGER reject_head')
+  node.close()
+  ;({ store } = node.open())
+  queue = packedLogQueue(store, 'eth')
+  assert.equal(store.reader.prepare('SELECT block FROM engine_heads').get().block, 2)
+  assert.deepEqual(queue.next([], () => []).map(row => [row.block, row.idx]), [[2, 1]])
+})
 
 test('packed EVM logs bound WAL writes and replay only unacknowledged entries', t => {
   const node = setup(t)
