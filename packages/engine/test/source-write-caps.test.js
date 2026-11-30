@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { gunzipSync } from 'node:zlib'
 import { openStore } from '@gator/store'
 import { migrations } from '../src/schema.js'
 import { derivativeSnapshots } from '../src/sources/derivative-snapshots.js'
@@ -50,7 +51,7 @@ test('decoded EVM logs skip payload writes and the remaining queue commits with 
   assert.ok(statSync(store.file + '-wal').size <= 16 * 1024)
 
   store.transaction(() => {
-    queue.append([[2, 0, 1, '{}'], [2, 1, 1, '{}']])
+    queue.append([[2, 0, 1, '{}'], [2, 1, 1, '{}'], [2, 2, 1, '{}']])
     queue.advance(2)
     const [log] = queue.next([], () => [])
     queue.done(log.block, log.idx, log.batch)
@@ -62,11 +63,16 @@ test('decoded EVM logs skip payload writes and the remaining queue commits with 
   assert.equal(writer.prepare('SELECT block FROM engine_heads').get().block, 1)
   assert.equal(queue.head().block, 2)
   writer.exec('DROP TRIGGER reject_head')
+  store.flushObservations()
+  const packed = writer.prepare('SELECT data FROM engine_log_batches').get().data
+  assert.deepEqual(JSON.parse(gunzipSync(packed)), [[2, 1, 1, '{}'], [2, 2, 1, '{}']])
+  const [log] = queue.next([], () => [])
+  store.transaction(() => queue.done(log.block, log.idx, log.batch))
   node.close()
   ;({ store } = node.open())
   queue = packedLogQueue(store, 'eth')
   assert.equal(store.reader.prepare('SELECT block FROM engine_heads').get().block, 2)
-  assert.deepEqual(queue.next([], () => []).map(row => [row.block, row.idx]), [[2, 1]])
+  assert.deepEqual(queue.next([], () => []).map(row => [row.block, row.idx]), [[2, 2]])
 })
 
 test('packed EVM logs bound WAL writes and replay only unacknowledged entries', t => {

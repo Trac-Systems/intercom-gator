@@ -4,6 +4,7 @@ const CHUNK = 128
 const MAX_PACKED_LOGS = 8192
 const queues = new WeakMap()
 const logKey = (block, idx) => block + ':' + idx
+const acknowledged = (ack, i) => ack[i >> 3] & (1 << (i % 8))
 
 // Publish before acknowledging. The durable flush advances scan cursors, saves
 // pending trades, and writes only batches that still have work to decode.
@@ -24,18 +25,18 @@ export function packedLogQueue(store, chain) {
     const forget = writer.prepare('DELETE FROM engine_log_batches WHERE id=?')
     const mark = writer.prepare(`INSERT INTO engine_log_batch_acks VALUES (?,?)
       ON CONFLICT(id) DO UPDATE SET ack=excluded.ack`)
-    const persisted = new Set()
+    const persisted = new Map()
     const pending = deferred.group('EVM log batches', batch => {
       if (batch.id == null) {
-        const { chain, rows } = batch
+        const rows = batch.rows.filter((_, i) => !acknowledged(batch.ack, i))
+        const { chain } = batch
         batch.id = append.run(chain, gzipSync(JSON.stringify(rows), { level: 1 })).lastInsertRowid
-        persisted.add(batch)
+        persisted.set(batch, rows)
         onRollback(() => { batch.id = null; persisted.delete(batch) })
-        if (batch.remaining !== rows.length) mark.run(batch.id, batch.ack)
       } else if (batch.remaining) mark.run(batch.id, batch.ack)
       else forget.run(batch.id)
     }, () => {
-      for (const batch of persisted) batch.rows = null
+      for (const [batch, rows] of persisted) batch.reindex(rows)
       persisted.clear()
     })
     const head = writer.prepare('INSERT OR REPLACE INTO engine_heads VALUES (?,?)')
@@ -54,9 +55,16 @@ export function packedLogQueue(store, chain) {
   let chars = 0
   function addBatch(id, rows, ack) {
     ack ??= Buffer.alloc(Math.ceil(rows.length / 8))
-    const batch = { id, chain, rows: id == null ? rows : null, ack, remaining: 0 }
+    const batch = {
+      id, chain, rows: id == null ? rows : null, ack, remaining: 0,
+      reindex(saved) {
+        batch.rows = null
+        batch.ack = Buffer.alloc(Math.ceil(saved.length / 8))
+        for (const [i, [block, idx]] of saved.entries()) entries.get(logKey(block, idx)).i = i
+      },
+    }
     for (const [i, row] of rows.entries()) {
-      if (ack[i >> 3] & (1 << (i % 8))) continue
+      if (acknowledged(ack, i)) continue
       const [block, idx, creation, log] = row
       const key = logKey(block, idx)
       entries.set(key, { block, idx, creation, log, batch, i })
