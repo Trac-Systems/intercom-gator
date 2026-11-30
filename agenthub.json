@@ -24,6 +24,7 @@
     "data": "{home}/.intercom-gator"
   },
   "skill": "SKILL.md",
+  "icon": "packages/dashboard/public/favicon.svg",
   "keys": [
     {
       "id": "signing",
