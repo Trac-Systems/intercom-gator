@@ -6,4 +6,7 @@
   var t = (q === 'dark' || q === 'light') ? q : (saved || sys);
   document.documentElement.setAttribute('data-theme', t);
   document.documentElement.setAttribute('data-theme-src', (q === 'dark' || q === 'light') ? 'url' : saved ? 'user' : 'system');
+  // Left nav collapsed to icons by the owner (lib/navpref.js).
+  var nav = null; try { nav = localStorage.getItem('gator-nav'); } catch (e) {}
+  if (nav === 'min') document.documentElement.setAttribute('data-nav', 'min');
 })();

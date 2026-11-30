@@ -9,6 +9,7 @@ import { tokMark } from './lib/logo.js';
 import { tickers } from './lib/text.js';
 import { icon, ch24, loadingHTML, errorHTML, flagPop, tokId } from './ui/components.js';
 import { ribbon } from './ui/ribbon.js';
+import { navCollapsed, saveNavCollapsed, navToggleAttrs } from './lib/navpref.js';
 
 import markets from './views/markets.js';
 import token from './views/token.js';
@@ -405,12 +406,30 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
+/* ---------------- nav collapse ---------------- */
+// From 1560 px the nav shows labels; the owner may collapse it to icons there (below 1560 px it is icons anyway,
+// below 1000 px it moves to the top bar and bottom bar). The freed width goes to the page.
+function storage() { try { return localStorage; } catch { return undefined; } }
+function setNav(collapsed) {
+  if (collapsed) document.documentElement.setAttribute('data-nav', 'min');
+  else document.documentElement.removeAttribute('data-nav');
+  const b = $('#navtog'), a = navToggleAttrs(collapsed);
+  if (b) { b.setAttribute('aria-expanded', a.expanded); b.setAttribute('aria-label', a.label); b.title = a.title; }
+}
+setNav(navCollapsed(storage()));
+
 /* ---------------- clicks ---------------- */
 document.addEventListener('click', async (e) => {
   const t = /** @type {HTMLElement} */ (e.target);
   let el;
   if (popFor && !popEl.contains(t) && !popFor.contains(t)) closePop();
   if (!t.closest('.search')) closeSR();
+  if ((el = t.closest('#navtog'))) {
+    const on = document.documentElement.getAttribute('data-nav') !== 'min';
+    saveNavCollapsed(storage(), on); setNav(on); hideTip();
+    requestAnimationFrame(() => { if (cur?.v.onResize) cur.v.onResize(ctx); placeInd(); });
+    return;
+  }
   if ((el = t.closest('[data-star]'))) {
     const id = el.dataset.star, on = !ctx.watch.has(id);
     on ? ctx.watch.add(id) : ctx.watch.delete(id);
