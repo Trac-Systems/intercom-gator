@@ -1,4 +1,5 @@
 import { gzipSync, gunzipSync } from 'node:zlib';
+import { PROJECTION_COMPACT_BATCHES, PROJECTION_COMPACT_MS } from './deferred-writes.js';
 
 export const PRICE_FIELDS = ['asset','price','at','change1h','change24h','change7d','volume24h','marketCap',
   'fdv','trust','agents','exchanges','trending','floor','floorCurrency'];
@@ -67,7 +68,8 @@ export function priceProjection({ writer, reader, deferred, onRollback, transact
   }
   const queue = deferred.group('price snapshots', () => {
     if (!dirty.size) return;
-    compacted = batches >= 35 || performance.now() - started >= 180_000 || count >= MAX_ASSETS * 0.75;
+    compacted = batches >= PROJECTION_COMPACT_BATCHES || performance.now() - started >= PROJECTION_COMPACT_MS ||
+      count >= MAX_ASSETS * 0.75;
     if (compacted) compact();
     else {
       const assets = [...dirty].sort();

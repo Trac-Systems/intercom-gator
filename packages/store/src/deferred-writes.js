@@ -1,6 +1,10 @@
 import { EVIDENCE_FRAME_MS } from './evidence-segments.js';
 
 const MAX_WRITES = 65_536;
+// Live projections are durable on each flush. Allow repeated updates to share
+// an index write, with a separate cap for callers that flush ahead of the timer.
+export const PROJECTION_COMPACT_MS = 300_000;
+export const PROJECTION_COMPACT_BATCHES = PROJECTION_COMPACT_MS / EVIDENCE_FRAME_MS - 1;
 // Pending entries are visible to synchronous readers. A failed nested or
 // outer transaction restores them alongside SQLite's savepoint or rollback.
 export function deferredWrites({ transaction, inTransaction, onRollback }) {

@@ -120,7 +120,7 @@ test('comparison compaction appends packed rows and retains the last displayed e
   const start = node.clock()
   const markets = Array.from({ length: 256 }, (_, i) => market + i)
   store.writer.exec('PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE)')
-  for (let batch = 0; batch < 36; batch++) {
+  for (let batch = 0; batch < 60; batch++) {
     node.advance(5000)
     store.transaction(() => {
       for (const [i, id] of markets.entries()) {

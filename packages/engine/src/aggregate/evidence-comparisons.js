@@ -1,8 +1,8 @@
 import { gzipSync, gunzipSync } from 'node:zlib';
+import { PROJECTION_COMPACT_BATCHES, PROJECTION_COMPACT_MS } from '../../../store/src/deferred-writes.js';
 import { comparisonPacks } from './comparison-packs.js';
 
 const MAX_COMPARISONS = 65_536;
-const COMPACT_MS = 180_000;
 
 // Segment receipts have negative IDs (the negated sequence). Legacy spans keep
 // their positive SQLite IDs and ordinal bitmaps throughout the upgrade window.
@@ -202,7 +202,8 @@ function comparisonJournal(store, writers, pack) {
   const queued = deferred.group('comparison evidence', () => {
     const rows = Object.values(tables);
     if (!rows.some(({ dirty }) => dirty.size)) return;
-    compacted = batches >= 35 || performance.now() - started >= COMPACT_MS || size >= MAX_COMPARISONS / 2;
+    compacted = batches >= PROJECTION_COMPACT_BATCHES || performance.now() - started >= PROJECTION_COMPACT_MS ||
+      size >= MAX_COMPARISONS / 2;
     if (compacted) compact(true);
     else {
       const frame = Object.fromEntries(Object.entries(tables).map(([name, { dirty }]) => [name, [...dirty]]));

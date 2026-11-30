@@ -214,7 +214,7 @@ test('active candles stay in the compressed journal during scheduled compaction'
     for (const id of assets) s.upsertAsset({ id, name: id, symbol: id });
   });
   s.writer.exec('PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE)');
-  for (let i = 0; i < 36; i++) {
+  for (let i = 0; i < 60; i++) {
     s.recordPrices(assets.map(asset => ({ asset, at: now + i, price: String(i + 1) })));
     s.flushObservations();
   }
@@ -222,11 +222,11 @@ test('active candles stay in the compressed journal during scheduled compaction'
   assert.equal(s.writer.prepare('SELECT count(*) AS n FROM store_candle_batches WHERE id=1').get().n, 1);
   assert.ok(statSync(s.file + '-wal').size < 768 * 1024);
   const query = () => s.candles({ asset: assets[0], tf: '1m' })[0];
-  assert.equal(query().samples, 36);
+  assert.equal(query().samples, 60);
   s.close();
   s = open(options);
-  assert.equal(query().samples, 36);
-  assert.equal(query().close, '36');
+  assert.equal(query().samples, 60);
+  assert.equal(query().close, '60');
 });
 
 test('Round 2 candle batches stay readable and can be folded with new batches', t => {
