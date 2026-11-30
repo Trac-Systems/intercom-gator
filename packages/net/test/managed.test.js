@@ -64,6 +64,23 @@ for (const kind of ['Swarm', 'Memory']) {
   });
 }
 
+test('shutdown leaves a channel without waiting for discovery in other channels', async t => {
+  const hub = createMemoryHub();
+  const transport = new MemoryTransport({ hub });
+  const [swarm] = hub;
+  const flush = swarm.flush;
+  t.after(async () => { swarm.flush = flush; await transport.close(); });
+  assert.ok(await transport.join('soc/all'));
+  assert.ok(await transport.join('gator/new'));
+  let flushes = 0;
+  swarm.flush = async () => { flushes++; };
+  assert.ok(await transport.leave('soc/all', { flush: false }));
+  assert.equal(flushes, 0);
+  assert.deepEqual(transport.channels(), ['gator/new']);
+  assert.ok(await transport.leave('gator/new'));
+  assert.equal(flushes, 1);
+});
+
 test('peers joining a channel on an existing connection answer each other without waiting out retries', async t => {
   const hub = createMemoryHub();
   const a = new MemoryTransport({ hub, skipPow: true });

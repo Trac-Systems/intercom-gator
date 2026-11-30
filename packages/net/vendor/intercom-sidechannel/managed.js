@@ -964,7 +964,7 @@ export class ManagedSidechannel extends Sidechannel {
     return true;
   }
 
-  async removeChannel(name) {
+  async removeChannel(name, { flush = true } = {}) {
     const channel = String(name || '').trim();
     if (!channel) return false;
     if (this._isEntry(channel)) return false; // Entry rendezvous is global; do not leave it dynamically.
@@ -1018,11 +1018,11 @@ export class ManagedSidechannel extends Sidechannel {
     if (wasAnnounced && this.peer?.swarm) {
       try {
         if (typeof this.peer.swarm.leave === 'function') {
-          this.peer.swarm.leave(entry.topic);
+          this.peer.swarm.leave(entry.topic)?.catch?.(() => {});
         }
       } catch (_e) {}
       try {
-        await this._flushSwarm();
+        if (flush) await this._flushSwarm();
       } catch (_e) {}
     }
 

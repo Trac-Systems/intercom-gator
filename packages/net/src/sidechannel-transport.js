@@ -177,10 +177,10 @@ export class SidechannelTransport extends EventEmitter {
     return this.#side.addChannel(channel, policy);
   }
 
-  async leave(channel) {
+  async leave(channel, options) {
     await this.#starting;
     if (this.#closing || typeof channel !== 'string' || channel.trim() !== channel) return false;
-    return this.#side.removeChannel(channel);
+    return this.#side.removeChannel(channel, options);
   }
 
   /** On success the complete signed envelope is also emitted locally as 'message'(channel, envelope), once,

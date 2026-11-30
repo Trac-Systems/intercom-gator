@@ -31,7 +31,7 @@ const PUBLIC_SEEN_CAP = 1024;
  * @typedef {{id:string, channel:string, from:string, ts:number, message:object, sig?:string,
  *   origin?:string, ttl?:number, pow?:object}} Envelope
  * @typedef {EventEmitter & {publicKey:string, join:(channel:string, policy:object)=>Promise<boolean>,
- *   leave:(channel:string)=>Promise<boolean>, send:(channel:string, message:object)=>boolean,
+ *   leave:(channel:string, options?:{flush?:boolean})=>Promise<boolean>, send:(channel:string, message:object)=>boolean,
  *   rebroadcast:(envelope:Envelope)=>boolean, channels:()=>string[], peerCount?:()=>number, setRelayTtl?:(ttl:number)=>void}} Transport
  * @typedef {import('node:sqlite').DatabaseSync} Database
  * @typedef {{writer:Database, reader:Database, profile:string, transaction:Function, onPrune?:Function, onEvict?:Function}} Store
@@ -173,8 +173,8 @@ export class Social extends EventEmitter {
       if (!await this.transport.join(channel, policy)) throw new Error('Social channel join failed: ' + channel);
     } catch (err) { this.#joined.delete(channel); throw err; }
   }
-  async #leave(channel) {
-    if (!await this.transport.leave(channel) && this.transport.channels().includes(channel)) {
+  async #leave(channel, options) {
+    if (!await this.transport.leave(channel, options) && this.transport.channels().includes(channel)) {
       throw new Error('Social channel leave failed: ' + channel);
     }
     this.#joined.delete(channel);
@@ -535,7 +535,11 @@ export class Social extends EventEmitter {
         this.#unregisterEvict?.();
         for (const timer of this.#transient.values()) clearTimeout(timer);
         this.#transient.clear();
-        for (const channel of this.#joined.keys()) await this.#leave(channel);
+        // Removing a subscription releases its local state immediately. A
+        // network-wide discovery flush on each leave can outlive shutdown.
+        const results = await Promise.allSettled([...this.#joined.keys()].map(channel => this.#leave(channel, { flush: false })));
+        const failures = results.filter(result => result.status === 'rejected').map(result => result.reason);
+        if (failures.length) throw new AggregateError(failures, 'Social channel shutdown failed');
       });
     }
     return this.#closing;
