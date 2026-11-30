@@ -241,7 +241,7 @@ test('placement verification coalesces concurrent reads, bounds per-key work and
   assert.equal(f.engine.hints.rank(peer), previous);
 });
 
-for (const reason of ['graduation', 'focus']) test('pool re-announcements after ' + reason + ' survive restart and require creation receipts', async t => {
+for (const reason of ['graduation', 'focus', 'cex listing']) test('pool re-announcements after ' + reason + ' survive restart and require creation receipts', async t => {
   const sender = fixture(t), receiver = fixture(t);
   const source = sender.engine.evm.get('ethereum');
   const [deployment] = source.chain.deployments, [quote] = source.chain.quotes;
@@ -258,12 +258,25 @@ for (const reason of ['graduation', 'focus']) test('pool re-announcements after 
     }] });
     return p;
   }
+  // A market on a venue that publishes market data qualifies the base asset; any other venue does not.
+  const listCex = (asset, published) => {
+    const venue = [...sender.engine.registry.venues.values()].find(v => Boolean(v.publishMarketData) === published).id;
+    const id = 'cex:' + venue + ':' + asset;
+    sender.store.writer.prepare('INSERT INTO markets(id,kind,exchange,base,quote) VALUES (?,?,?,?,?)').run(id, 'cex', venue, asset, 'usd');
+    sender.store.writer.prepare('INSERT INTO asset_markets VALUES (?,?)').run(asset, id);
+  };
+  sender.engine.registry.registerToken('ethereum', addr(601), { decimals: 6 });
+  listCex('ethereum:' + addr(601), false);
   if (reason === 'graduation') sender.store.writer.prepare('INSERT INTO intel_graduated VALUES (?,?)').run(assetId, epoch - DAY);
-  else {
+  else if (reason === 'cex listing') {
+    sender.purchase = null;
+    sender.engine.registry.registerToken('ethereum', token, { decimals: 6 });
+    listCex(assetId, true);
+  } else {
     sender.purchase = null;
     await sender.engine.focus.set(assetId);
   }
-  pool(1, addr(601)); // An unlisted, ungraduated DEX token.
+  pool(1, addr(601)); // An ungraduated DEX token listed only on a venue that does not publish market data.
   pool(2, token, null); // State seed without a creation proof.
   receipts.get(pool(3, token).tx).logs = []; // Legacy row with a transaction that did not create this pool.
   const pools = Array.from({ length: 65 }, (_, i) => pool(4 + i, token));

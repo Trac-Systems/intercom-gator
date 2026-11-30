@@ -311,9 +311,12 @@ export function poolAnnouncementJob(engine) {
         AND (m.base IN (SELECT asset FROM intel_graduated) OR m.quote IN (SELECT asset FROM intel_graduated)
           OR m.base IN (SELECT value FROM json_each(:seeds))
           OR EXISTS (SELECT 1 FROM engine_placement_assets l WHERE l.asset IN (m.base,m.quote) AND l.keepUntil>:time)
-          OR EXISTS (SELECT 1 FROM asset_markets a JOIN markets c ON c.id=a.market
-            WHERE a.asset=m.base AND c.kind='cex' AND c.exchange IN (SELECT value FROM json_each(:venues))))))`
-  const select = `SELECT p.*, r.attemptedAt AS announcedAt, r.retryAt AS announceRetry FROM pools p
+          OR m.base IN (SELECT asset FROM cex_assets))))`
+  // The CEX-listed assets are read once per statement: a per-row EXISTS walked every market of popular base assets
+  // (WETH and friends), 35 s per rebuild and single 1000-pool batches of 6-14 s on a busy node (11-30 profile).
+  const select = `WITH cex_assets(asset) AS MATERIALIZED (SELECT DISTINCT a.asset FROM asset_markets a
+      JOIN markets c ON c.id=a.market WHERE c.kind='cex' AND c.exchange IN (SELECT value FROM json_each(:venues)))
+    SELECT p.*, r.attemptedAt AS announcedAt, r.retryAt AS announceRetry FROM pools p
     JOIN markets m ON m.id='dex:'||p.chain||':'||p.pool
     LEFT JOIN engine_pool_announcements r ON r.chain=p.chain AND r.pool=p.pool AND r.tx=p.tx`
   const batchEnd = store.reader.prepare(`SELECT chain, pool FROM pools WHERE (chain,pool)>(:chain,:pool)
