@@ -43,8 +43,12 @@ test('the segmented store open rewrites a legacy store and a leftover copy is re
   raw.close();
   new DatabaseSync(file + '.pages-1k').close(); // an interrupted earlier run
   const store = openStore({ file, profile: 'small', segmented: true });
-  t.after(() => store.close());
-  assert.equal(store.reader.prepare('PRAGMA page_size').get().page_size, 1024);
-  assert.equal(store.reader.prepare("SELECT symbol FROM assets WHERE id='gw:one'").get().symbol, 'ONE');
-  assert.equal(existsSync(file + '.pages-1k'), false);
+  try {
+    assert.equal(store.reader.prepare('PRAGMA page_size').get().page_size, 1024);
+    assert.equal(store.reader.prepare("SELECT symbol FROM assets WHERE id='gw:one'").get().symbol, 'ONE');
+    assert.equal(existsSync(file + '.pages-1k'), false);
+  } finally {
+    // Close before the directory is removed (Windows refuses to delete an open database).
+    store.close();
+  }
 });
