@@ -337,6 +337,28 @@ test('venue candle compaction writes packed chunks for thousands of historical h
   assert.equal(s.reader.prepare('SELECT count(*) AS n FROM candles').get().n, 12_288);
 });
 
+test('bulk venue history shares source commits and skips the import journal', async t => {
+  const open = storeOpener(t), legacy = open();
+  const assets = Array.from({ length: 32 }, (_, i) => 'gw:venue-' + i);
+  legacy.transaction(() => {
+    for (const id of assets.slice(1)) legacy.upsertAsset({ id, name: id, symbol: id });
+  });
+  legacy.close();
+  const s = open({ segmented: true });
+  t.after(() => s.close());
+  s.writer.exec('PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE)');
+  const bars = Array.from({ length: 96 }, (_, i) => ({
+    ts: i * 3_600_000, open: '3.13', high: '6.33', low: '2.78', close: String(3 + i / 1000), source: 'fixture',
+  }));
+  const [missing, ...imports] = await Promise.allSettled(assets.map(id => s.batchImportHourlyCandles(id, bars)));
+  assert.equal(missing.status, 'rejected');
+  assert.match(missing.reason.message, /FOREIGN KEY/);
+  assert.deepEqual(imports.map(result => result.value), Array(31).fill(96));
+  assert.equal(s.reader.prepare('SELECT count(*) AS n FROM candles').get().n, 31 * 96);
+  assert.equal(s.writer.prepare('SELECT count(*) AS n FROM store_candle_batches').get().n, 0);
+  assert.ok(statSync(s.file + '-wal').size < 256 * 1024);
+});
+
 test('market activity and same-time visibility updates remain visible through the durable batch', t => {
   const open = storeOpener(t), now = 10_000, options = { segmented: true, clock: () => now };
   let s = open(options);

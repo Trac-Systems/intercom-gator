@@ -343,35 +343,41 @@ export function candleAccessors(db) {
     });
   }
 
-  function importHourlyCandles(asset, bars) {
-    staged?.relieve();
-    const nested = db.inTransaction();
-    return transaction(() => {
-      const imported = [], seen = new Set();
-      for (const bar of bars) {
-        if (!bar.source) continue;
-        const ts = integer(bar.ts, 'ts');
-        const delta = { asset, tf: '1h', ts, open: decimal(bar.open), high: decimal(bar.high),
-          low: decimal(bar.low), close: decimal(bar.close), samples: 1,
-          firstTs: ts, firstId: 0, lastTs: ts + FRAMES['1h'] - 1, lastId: 0 };
-        if (seen.has(ts) || staged?.has(delta) || current.get(asset, '1h', ts) || packs?.has(asset, ts)) continue;
-        if (staged && imported.length >= MAX_BARS) throw new RangeError('Candle projection limit reached');
-        if (!staged) saveBar(delta);
-        seen.add(ts);
-        imported.push(delta);
-      }
-      if (staged && !nested && imported.length >= 16) packs.append(asset, imported);
-      else if (staged) {
-        for (const row of imported) staged.import(row);
-        staged.persistImports(imported);
-      }
-      return imported.length;
-    });
+  function writeHourlyCandles(asset, bars, pack) {
+    const imported = [], seen = new Set();
+    for (const bar of bars) {
+      if (!bar.source) continue;
+      const ts = integer(bar.ts, 'ts');
+      const delta = { asset, tf: '1h', ts, open: decimal(bar.open), high: decimal(bar.high),
+        low: decimal(bar.low), close: decimal(bar.close), samples: 1,
+        firstTs: ts, firstId: 0, lastTs: ts + FRAMES['1h'] - 1, lastId: 0 };
+      if (seen.has(ts) || staged?.has(delta) || current.get(asset, '1h', ts) || packs?.has(asset, ts)) continue;
+      if (staged && imported.length >= MAX_BARS) throw new RangeError('Candle projection limit reached');
+      if (!staged) saveBar(delta);
+      seen.add(ts);
+      imported.push(delta);
+    }
+    if (staged && pack && imported.length >= 16) packs.append(asset, imported);
+    else if (staged) {
+      for (const row of imported) staged.import(row);
+      staged.persistImports(imported);
+    }
+    return imported.length;
   }
 
   return {
     recordPrices,
-    importHourlyCandles,
+    importHourlyCandles(asset, bars) {
+      staged?.relieve();
+      const pack = !db.inTransaction();
+      return transaction(() => writeHourlyCandles(asset, bars, pack));
+    },
+    batchImportHourlyCandles(asset, bars) {
+      staged?.relieve();
+      // Source callers read after the batch commits, so bulk imports can skip
+      // the journal without giving up the shared transaction.
+      return db.batchWrites(() => writeHourlyCandles(asset, bars, true));
+    },
     candleClose: staged?.closeBefore,
     flushCandleProjection() { staged?.materialize(); },
     relieveCandleProjection() { staged?.relieve(); },
