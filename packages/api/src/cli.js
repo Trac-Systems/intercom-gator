@@ -14,6 +14,7 @@ import { daemonPort, httpClient } from './client.js';
 import { defaultDir, DEFAULT_PORT } from './local.js';
 
 const usage = `gator start [--data DIR] [--port PORT] [--profile small|normal|large] [--blind-relay-serve] [--blind-relay KEY,...]
+gator relay [--data DIR]        run only a blind relay (no node, no market data) with this data directory's network key
 gator status | stop | open [--print] | key | doctor | bundle verify
 gator open --json --for agent-hub
 gator version [--latest]
@@ -213,6 +214,27 @@ export async function main(argv, io = {}) {
       const app = await createGator({ dataDir: dir, port: port ?? DEFAULT_PORT, config: values.profile ? { profile: values.profile } : {},
         blindRelayServe, blindRelays });
       log('Gator listening on http://127.0.0.1:' + app.port + '. Run gator open to sign in.');
+      return;
+    }
+    // Relay-only: forwards encrypted connections for any Intercom app (Gator, Rocket); runs until SIGINT/SIGTERM.
+    case 'relay': {
+      if (args.length) break;
+      const { startRelayOnly } = await import('@gator/net');
+      const relay = await startRelayOnly({ dataDir: dir });
+      log('Blind relay ' + relay.key + ' is serving.');
+      const report = setInterval(() => {
+        const s = relay.stats();
+        log(`relay connections=${s.connections} sessions=${s.sessions} pairs=${s.active_pairs} relayed=${s.pairs_relayed} ` +
+          `bytes=${s.bytes} rejected=${s.sessions_rejected + s.pairs_rejected} rate_limited=${s.rate_limited}`);
+      }, 600_000);
+      report.unref();
+      await new Promise(resolve => {
+        for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, resolve);
+        io.relayStop?.then(resolve);
+      });
+      clearInterval(report);
+      await relay.close();
+      log('Blind relay stopped.');
       return;
     }
     // Its own credential: stopping (for example before an update) never needs the owner token.
