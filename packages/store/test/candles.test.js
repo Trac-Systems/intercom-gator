@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { statSync } from 'node:fs';
 import test from 'node:test';
 import { fixture, storeOpener } from './fixture.js';
+import { PROJECTION_COMPACT_BATCHES } from '../src/deferred-writes.js';
 
 const minute = 60_000;
 const hour = 60 * minute;
@@ -85,4 +86,29 @@ test('historical close picks the latest eligible bucket across packed and active
   assert.equal(close(16 * hour + 10), '2');
   assert.equal(close(17 * hour + 10), '3');
   assert.equal(close(17 * hour + 30), '7');
+});
+
+test('scheduled candle compaction retires one sealed period while the other periods remain readable', t => {
+  const open = storeOpener(t);
+  let s = open({ segmented: true });
+  s.writer.exec(`WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<1024)
+    INSERT INTO assets(id,chain,address,symbol,name)
+    SELECT 'gw:'||x,'gw',x,'GW','Gate fixture' FROM n;`);
+  const assets = Array.from({ length: 1024 }, (_, i) => 'gw:' + (i + 1));
+  for (const at of [2 * minute, 3 * minute, 4 * minute]) {
+    s.recordPrices(assets.map(asset => ({ asset, price: '2.5', at })));
+  }
+  for (let i = 0; i < PROJECTION_COMPACT_BATCHES; i++) {
+    s.recordPrices([{ asset: assets[0], price: '3', at: 10 * minute + i }]);
+    s.flushObservations();
+  }
+  s.writer.exec('PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE)');
+  s.recordPrices([{ asset: assets[0], price: '4', at: 10 * minute + PROJECTION_COMPACT_BATCHES }]);
+  s.flushObservations();
+  const { count, oldest, newest } = s.writer.prepare('SELECT count(*) AS count,min(ts) AS oldest,max(ts) AS newest FROM candles').get();
+  assert.deepEqual([count, oldest, newest], [1024, 2 * minute, 2 * minute]);
+  assert.ok(statSync(s.file + '-wal').size < 256 * 1024);
+  s.close();
+  s = open({ segmented: true });
+  assert.deepEqual(s.candles({ asset: assets[0], tf: '1m' }).map(row => row.close), ['2.5', '2.5', '2.5', '4']);
 });

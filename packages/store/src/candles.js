@@ -13,6 +13,7 @@ const barKey = ({ asset, tf, ts }) => asset + ':' + tf + ':' + ts;
 const MAX_BARS = 393_216;
 const MAX_JOURNAL_ROWS = 512;
 const CANDLE_FRAME_ROWS = 4096;
+const CANDLE_COMPACT_GAP_MS = 15_000;
 
 // A stable sample order breaks ties and preserves high/low at full decimal precision.
 function mergeBar(bar, delta) {
@@ -146,7 +147,7 @@ function stagedCandles({ transaction, inTransaction, writer, reader, deferred, o
     AND id < coalesce((SELECT min(id) FROM store_candle_batches WHERE data IS NOT NULL),9223372036854775807)`);
   const overlay = candleOverlay(reader, packs);
   const views = new Map(), deltas = new Map();
-  let batches = 0, started = performance.now(), newest = 0, compacted;
+  let batches = 0, started = performance.now(), newest = 0, compacted, nextSlice = null;
 
   function project(row, tentative) {
     const key = barKey(row), old = views.get(key);
@@ -205,7 +206,8 @@ function stagedCandles({ transaction, inTransaction, writer, reader, deferred, o
   }
   function compact(all, crowded = false) {
     const closed = [], imports = new Map();
-    const cutoffs = Object.fromEntries(Object.entries(FRAMES).map(([tf, width]) => [tf, newest - MINUTE - width]));
+    let cutoffs = Object.fromEntries(Object.entries(FRAMES).map(([tf, width]) => [tf, newest - MINUTE - width]));
+    let more = false;
     if (!all) {
       const periods = ranges.all().sort((a, b) => b.lastBucket - a.lastBucket);
       for (const { tf, firstBucket, lastBucket } of periods) {
@@ -219,6 +221,32 @@ function stagedCandles({ transaction, inTransaction, writer, reader, deferred, o
         const active = periods.filter(period => period.lastBucket > cutoffs[period.tf]).length;
         const resets = countBatches.get().n - periods.length;
         all = active + resets >= MAX_JOURNAL_ROWS * 0.75;
+      }
+      if (!all && !crowded) {
+        // Retire one sealed period per ordinary pass. An entire five-minute
+        // backlog can otherwise push a legacy WAL through a large checkpoint
+        // in the same commit. Include any journal frame that spans the cut.
+        let oldest;
+        for (const row of views.values()) {
+          if (row.ts <= cutoffs[row.tf] && (!oldest || row.ts + FRAMES[row.tf] < oldest.ts + FRAMES[oldest.tf])) {
+            oldest = row;
+          }
+        }
+        if (oldest) {
+          const { tf, ts } = oldest;
+          let end = ts;
+          const spans = periods.filter(period => period.tf === tf).sort((a, b) => a.firstBucket - b.firstBucket);
+          for (const span of spans) {
+            if (span.firstBucket > end) break;
+            end = Math.max(end, span.lastBucket);
+          }
+          const sliced = Object.fromEntries(Object.keys(FRAMES).map(frame => [frame, -1]));
+          sliced[tf] = Math.min(end, cutoffs[tf]);
+          for (const row of views.values()) {
+            if (row.ts <= cutoffs[row.tf] && row.ts > sliced[row.tf]) { more = true; break; }
+          }
+          cutoffs = sliced;
+        }
       }
     }
     for (const delta of views.values()) {
@@ -238,9 +266,9 @@ function stagedCandles({ transaction, inTransaction, writer, reader, deferred, o
       clearResets.run();
       appendActive(cutoffs);
     }
-    return closed;
+    return { closed, more };
   }
-  function finish(closed) {
+  function finish({ closed, more }) {
     for (const row of closed) {
       views.delete(barKey(row));
       overlay.hide(row);
@@ -248,12 +276,16 @@ function stagedCandles({ transaction, inTransaction, writer, reader, deferred, o
     deltas.clear();
     batches = 0;
     started = performance.now();
+    nextSlice = more ? started + CANDLE_COMPACT_GAP_MS : null;
   }
   const queued = deferred.group('candle samples', () => {
     if (!deltas.size) return;
     const pressure = views.size >= MAX_BARS * 0.75;
     const crowded = countBatches.get().n >= MAX_JOURNAL_ROWS;
-    if (pressure || crowded || batches >= PROJECTION_COMPACT_BATCHES || performance.now() - started >= PROJECTION_COMPACT_MS) {
+    const now = performance.now();
+    const due = nextSlice === null ? batches >= PROJECTION_COMPACT_BATCHES || now - started >= PROJECTION_COMPACT_MS
+      : now >= nextSlice;
+    if (pressure || crowded || due) {
       compacted = compact(pressure, crowded);
     } else appendActive();
     onRollback(() => { compacted = undefined; });
