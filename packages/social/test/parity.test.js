@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createMemoryHub, keyFromSeed, MemoryTransport } from '@gator/net';
-import { cardProblem, cleanTopics, editCard, identityDocument, lockIdentity, migrations, proofSteps,
+import { cardProblem, cleanTopics, editCard, identityDocument, lockSwarmKey, migrations, proofSteps,
   readIdentityDocument, Social, withHarness } from '../src/index.js';
 
 const ROOT = keyFromSeed('11'.repeat(32)).publicKey.toString('hex');
@@ -80,19 +80,19 @@ test('cardProblem names the broken field; topics and proof steps are shared too'
   });
 });
 
-test('one identity per local process: the identity lock refuses a second holder and takes over stale locks', t => {
+test('one local holder per network key: the swarm lock refuses a second holder and takes over stale locks', t => {
   const dir = join(scratch(t), 'locks');
-  const release = lockIdentity(KEY, { dir, harness: 'gator', dataDir: '/data/a' });
-  assert.throws(() => lockIdentity(KEY, { dir, harness: 'gator-social (dex)' }), /already runs in gator \(pid \d+, data \/data\/a\)/);
-  const other = lockIdentity('cd'.repeat(32), { dir });
+  const release = lockSwarmKey(KEY, { dir, app: 'Gator', dataDir: '/data/a' });
+  assert.throws(() => lockSwarmKey(KEY, { dir, app: 'gator-social' }), /already in use by Gator \(pid \d+, data \/data\/a\)/);
+  const other = lockSwarmKey('cd'.repeat(32), { dir });
   release();
-  lockIdentity(KEY, { dir })(); // free again
+  lockSwarmKey(KEY, { dir })(); // free again
   other();
   // A lock of another live process is refused; one left by a process that died is taken over.
   const file = join(dir, createHash('sha256').update('intercom-gator/identity-lock/v1\n' + KEY).digest('hex').slice(0, 32) + '.lock');
   writeFileSync(file, JSON.stringify({ pid: 999999, harness: 'gator', dataDir: '/data/b', token: 'x' }));
-  assert.throws(() => lockIdentity(KEY, { dir, isAlive: () => true }), /already runs in gator \(pid 999999/);
-  const taken = lockIdentity(KEY, { dir, isAlive: () => false });
+  assert.throws(() => lockSwarmKey(KEY, { dir, isAlive: () => true }), /already in use by Gator \(pid 999999/);
+  const taken = lockSwarmKey(KEY, { dir, isAlive: () => false });
   assert.equal(JSON.parse(readFileSync(file, 'utf8')).pid, process.pid);
   taken();
   assert.equal(existsSync(file), false);
@@ -164,11 +164,11 @@ test('identity locks only reclaim a PID that the OS reports missing', t => {
   });
   for (const probe of ['EPERM', 'UNKNOWN']) {
     code = probe;
-    assert.throws(() => lockIdentity(KEY, { dir }), /already runs/);
+    assert.throws(() => lockSwarmKey(KEY, { dir }), /already in use/);
     assert.equal(readFileSync(file, 'utf8'), record);
   }
   code = 'ESRCH';
-  const release = lockIdentity(KEY, { dir });
+  const release = lockSwarmKey(KEY, { dir });
   release();
   assert.equal(existsSync(file), false);
 });

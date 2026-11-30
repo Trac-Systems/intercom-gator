@@ -1,4 +1,4 @@
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import DHT from 'hyperdht';
 import Hyperswarm from 'hyperswarm';
 import { loadOrCreateSwarmKeyPair } from './keys.js';
@@ -33,5 +33,10 @@ export class SwarmTransport extends SidechannelTransport {
     });
     /** The Noise/DHT public key peers see on connections (hex). Not the identity in `publicKey`. */
     this.swarmPublicKey = keyPair.publicKey.toString('hex');
+    if (dataDir != null && swarmKeyPair == null) {
+      this.swarmKeyDataDir = resolve(dataDir);
+      this.withSwarmKeyPair = pair => new SwarmTransport({ dataDir, wallet, bootstrap, seenDir, relayTtl, maxChannels,
+        rootKey, blindRelay, swarmKeyPair: pair });
+    }
   }
 }

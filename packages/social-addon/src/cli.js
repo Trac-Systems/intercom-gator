@@ -39,7 +39,7 @@ export const HELP = `gator-social ${VERSION} — the intercom-gator social feed 
                                    owner only, while stopped: sign as the identity from \`gator key export\`.
                                    Its newest card (handle, name, avatar, links, proofs, topics) comes along.
                                    --replace keeps an existing other identity aside (keys/peer.<key>.json).
-                                   One identity runs in one process per machine.
+                                   Apps can run together with the same signing identity.
 
   --data <dir>   data directory (default $GATOR_SOCIAL_DATA or ~/.gator-social)
 

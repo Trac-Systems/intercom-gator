@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { closeSync, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync,
-  readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+  readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import DHT from 'hyperdht';
@@ -223,4 +223,19 @@ export function loadOrCreateSwarmKeyPair(dataDir) {
     unlinkSync(temp);
   }
   return readSwarmKey(file);
+}
+
+/** Preserve a copied key and generate a replacement. The caller holds the data-directory lock. */
+export function replaceSharedSwarmKeyPair(dataDir) {
+  const file = join(dataDir, 'keys', 'swarm.json');
+  let timestamp = Date.now();
+  while (lstatSync(file + '.shared-' + timestamp, { throwIfNoEntry: false })) timestamp++;
+  const backup = file + '.shared-' + timestamp;
+  renameSync(file, backup); // The validated original was opened and set to 0600 by loadOrCreateSwarmKeyPair.
+  try {
+    return loadOrCreateSwarmKeyPair(dataDir);
+  } catch (error) {
+    if (!lstatSync(file, { throwIfNoEntry: false })) renameSync(backup, file);
+    throw error;
+  }
 }

@@ -5,7 +5,7 @@ import { avatarRoom, parseAvatar } from './avatar.js';
 import { CardProofs } from './proofs.js';
 import { BOUNDS, DAY, FOLLOW_CAP, HOUR, PRODUCTS, isKey, lane, policyFor, settingsFor } from './policy.js';
 import { LANE_LIMITS } from './retention.js';
-import { FeedStore } from './storage.js';
+import { FeedStore, sendBucket } from './storage.js';
 import { isCard, validEnvelope, validMessage } from './validate.js';
 
 export { migrations } from './schema.js';
@@ -13,7 +13,8 @@ export { AGENT_HEADER, AGENT_SECTION_MARKER } from './agents.js';
 export { extractText } from './validate.js';
 export { AVATAR_MAX_BYTES, AVATAR_RULE, AVATAR_SIZE, avatarHash, avatarRoom, imageInfo, isAvatar, parseAvatar, readAvatarFile } from './avatar.js';
 export { cardProblem, cleanTopics, defaultHandle, editCard, MAX_HARNESSES, proofSteps, withHarness } from './card.js';
-export { identityLockDir, lockIdentity } from './identity-lock.js';
+export { claimCustomSwarmKey, claimSwarmKey, identityLockDir, lockSwarmKey } from './identity-lock.js';
+export { openSendLedger } from './send-ledger.js';
 export { IDENTITY_FORMAT, identityDocument, readIdentityDocument } from './identity-file.js';
 
 // A message signed with this node's own key that this process did not send, signed within this window, means the
@@ -64,22 +65,24 @@ export class Social extends EventEmitter {
   #inbox;
   #fixed;
   #sending = 0;
+  #sendLedger;
   #elsewhere = null;
   #answer;
   #onFirstPeer;
 
   /**
    * @param {{transport:Transport, db:Store|Database, rootKey:string, product?:string|string[], dataDir:string,
-   * clock?:(()=>number)|{now:()=>number}, limits?:Limits, useRootMutes?:boolean,
+   * clock?:(()=>number)|{now:()=>number}, limits?:Limits, useRootMutes?:boolean, sendLedger?:ReturnType<typeof import('./send-ledger.js').openSendLedger>,
    * proofs?:false|{resolveTxt?:typeof import('node:dns/promises').resolveTxt|null, fetch?:typeof fetch}}} options
    */
-  constructor({ transport, db, rootKey, product = 'gator', dataDir, clock = Date.now, limits = {}, useRootMutes, proofs = {} }) {
+  constructor({ transport, db, rootKey, product = 'gator', dataDir, clock = Date.now, limits = {}, useRootMutes, sendLedger, proofs = {} }) {
     super();
     keyCheck(rootKey);
     keyCheck(transport.publicKey);
     if (!dataDir || typeof dataDir !== 'string') throw new TypeError('Expected a data directory');
     this.publicKey = transport.publicKey;
     this.transport = transport;
+    this.#sendLedger = sendLedger;
     this.rootKey = rootKey;
     this.dataDir = dataDir;
     this.now = typeof clock.now === 'function' ? () => clock.now() : clock;
@@ -120,6 +123,15 @@ export class Social extends EventEmitter {
           this.#store.retention.initialize();
         });
         await this.#sync();
+        if (this.#sendLedger) {
+          // A fresh data directory may have received only the signing key. Seed its profile using
+          // signed envelopes another local harness has already published, before making a default card.
+          const local = this.#store.sql("SELECT envelope FROM social_outbox WHERE slot IN ('card','announce')").all();
+          for (const row of local) this.#sendLedger.rememberCard(JSON.parse(row.envelope));
+          if (!this.card(this.publicKey)) {
+            for (const envelope of this.#sendLedger.ownCards()) this.#receive(envelope.channel, envelope);
+          }
+        }
         // A broadcast to zero peers has only a local echo. Wait for discovery on an isolated start.
         if (!this.#closed && transport.peerCount?.() === 0) {
           this.#onFirstPeer = count => {
@@ -235,8 +247,13 @@ export class Social extends EventEmitter {
     }
     if (result?.proofKey) this.#proofs.check(result.proofKey, { followedOnly: true }).catch(err => this.#warn(err));
     if (e.from === this.publicKey && ['card', 'announce'].includes(e.message.t)) {
+      if (this.#sendLedger) {
+        const saved = this.#store.sql("SELECT 1 FROM social_outbox WHERE slot=? AND json_extract(envelope,'$.id')=?").get(e.message.t, e.id);
+        if (saved) this.#sendLedger.rememberCard(e);
+      }
       // Another harness of this identity may have changed the card; consumers keep their copy current.
-      this.emit('own-card', { card: this.card(this.publicKey), topics: this.topics(this.publicKey), sent: this.#sending > 0 });
+      this.emit('own-card', { card: this.card(this.publicKey), topics: this.topics(this.publicKey), sent: this.#sending > 0,
+        announced: e.message.t === 'announce' });
     }
     if (!result?.ref) return;
     const row = this.#store.sql('SELECT * FROM posts WHERE key=? AND id=?').get(result.ref.key, result.ref.id);
@@ -254,14 +271,23 @@ export class Social extends EventEmitter {
 
   async #send(channel, message, mirror = false) {
     if (!validMessage(message, this.publicKey, this.rootKey)) throw new TypeError('Invalid social ' + message.t);
-    if (!mirror && !this.#store.canSend(this.publicKey, message, this.now(), this.#rates())) return false;
+    const now = this.now(), rates = this.#rates();
+    if (!mirror && !this.#store.canSend(this.publicKey, message, now, rates)) return false;
     if (Buffer.byteLength(JSON.stringify(message)) > policyFor(channel, this.rootKey, this.#settings).maxReceiveBytes) return false;
     if (!this.#fixed.includes(channel) && (!this.#joined.has(channel) || this.#transient.has(channel))) await this.#holdForSend(channel);
     else await this.#join(channel);
+    const bucket = !mirror && this.#sendLedger && sendBucket(message);
+    const cancel = bucket ? this.#sendLedger.reserve(bucket, this.now(), this.limits.windowMs, this.#rates()[bucket]) : undefined;
+    if (cancel === null) {
+      return false;
+    }
     // Swarm and memory transports echo the signed copy synchronously inside send().
     this.#sending++;
-    try { return this.transport.send(channel, message); }
-    finally { this.#sending--; }
+    try {
+      const sent = this.transport.send(channel, message);
+      if (!sent) cancel?.();
+      return sent;
+    } finally { this.#sending--; }
   }
   #noticeElsewhere(e, now) {
     if (this.#sending || e.ts < now - ELSEWHERE_WINDOW || e.ts > now + ELSEWHERE_WINDOW) return;

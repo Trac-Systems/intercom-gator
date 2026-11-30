@@ -2,7 +2,7 @@ import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { ROOT_KEY } from '@gator/bundle/src/root-key.js';
 import { BridgeTransport, loadOrCreateKey, SwarmTransport } from '@gator/net';
-import { defaultHandle, identityLockDir, lockIdentity, migrations, Social, withHarness } from '@gator/social';
+import { claimCustomSwarmKey, claimSwarmKey, defaultHandle, identityLockDir, migrations, openSendLedger, Social, withHarness } from '@gator/social';
 import { openStore } from '@gator/store';
 import { BridgeSession } from './bridge-session.js';
 import { startControl, TOKEN_FILES } from './control.js';
@@ -37,8 +37,8 @@ export function checkBridgeUrl(url) {
  *   bootstrap?:Array<string|{host:string,port:number}>, rootKey?:string, agentPosting?:boolean,
  *   profile?:'small'|'normal'|'large', clock?:()=>number, proofs?:false|object, control?:boolean,
  *   lock?:boolean, identityLock?:false|{dir?:string}, log?:(level:string, message:string)=>void, onBridgeLost?:()=>void}} options
- *   identityLock: standalone mode locks its identity per user (one local process per identity); `{dir}` moves the lock
- *   directory, false skips it. With a custom transport it is taken only when given.
+ *   identityLock: standalone mode claims its network key and shares its signing rate budget per user.
+ *   `{dir}` moves the lock directory, false skips it. A custom transport opts in and supplies its network public key.
  */
 export async function startAddon({ dataDir, product = 'gator', transport, bridge, bootstrap, rootKey = ROOT_KEY,
   agentPosting = false, profile, clock, proofs = {}, control = true, lock = true, identityLock, log = () => {},
@@ -46,6 +46,8 @@ export async function startAddon({ dataDir, product = 'gator', transport, bridge
   if (typeof dataDir !== 'string' || !dataDir) throw new TypeError('Expected a data directory');
   if (!PRODUCTS.includes(product)) throw new TypeError('--product must be one of ' + PRODUCTS.join(', '));
   if (transport && bridge) throw new TypeError('Pass a transport or a bridge, not both');
+  const app = product === 'rocket' ? 'Rocket' : 'gator-social';
+  const lockOptions = { dir: identityLock?.dir ?? identityLockDir(), app, dataDir };
   createDataDir(dataDir);
   const cleanup = [];
   const close = async () => {
@@ -54,7 +56,7 @@ export async function startAddon({ dataDir, product = 'gator', transport, bridge
     }
   };
   try {
-    if (lock) cleanup.push(acquireLock(dataDir));
+    if (lock) cleanup.push(acquireLock(dataDir, { app }));
     let mode = 'custom';
     if (!transport && bridge) {
       mode = 'bridge';
@@ -72,22 +74,28 @@ export async function startAddon({ dataDir, product = 'gator', transport, bridge
     } else if (!transport) {
       mode = 'standalone';
       const wallet = await loadOrCreateKey(dataDir);
-      if (identityLock !== false) {
-        cleanup.push(lockIdentity(wallet.publicKey.toString('hex'),
-          { dir: identityLock?.dir ?? identityLockDir(), harness: 'gator-social (' + product + ')', dataDir }));
-      }
+      const claim = identityLock === false ? null : claimSwarmKey(dataDir, lockOptions);
+      if (claim) cleanup.push(claim.release);
+      if (claim?.warning) log('warn', claim.warning);
       // The Windows seen store checks the directory and lock identities before reclaiming a stale writer.
       if (lock && process.platform !== 'win32') rmSync(join(dataDir, 'seen', '.writer.lock'), { recursive: true, force: true });
-      transport = new SwarmTransport({ dataDir, wallet, bootstrap, rootKey });
+      transport = new SwarmTransport({ dataDir, wallet, bootstrap, rootKey, swarmKeyPair: claim?.keyPair });
       cleanup.push(() => transport.close());
     }
-    if (mode === 'custom' && identityLock) {
-      cleanup.push(lockIdentity(transport.publicKey, { dir: identityLock.dir ?? identityLockDir(), harness: 'gator-social (' + product + ')', dataDir }));
+    if (mode === 'custom' && identityLock && transport.swarmPublicKey) {
+      const claim = await claimCustomSwarmKey(transport, lockOptions);
+      cleanup.push(claim.release);
+      if (claim.transport !== transport) cleanup.push(() => claim.transport.close());
+      transport = claim.transport;
+      if (claim.warning) log('warn', claim.warning);
     }
     const ownEcho = mode !== 'bridge';
+    const shareBudget = mode === 'standalone' ? identityLock !== false : mode === 'custom' && identityLock;
+    const sendLedger = shareBudget ? openSendLedger(lockOptions.dir, transport.publicKey) : undefined;
+    if (sendLedger) cleanup.push(sendLedger.close);
     const store = openStore({ file: join(dataDir, 'social.db'), profile, migrations });
     cleanup.push(() => store.close());
-    const social = new Social({ transport, db: store, rootKey, product, dataDir, clock, proofs });
+    const social = new Social({ transport, db: store, rootKey, product, dataDir, clock, proofs, sendLedger });
     social.on('warning', error => log('warn', error.message));
     cleanup.push(() => social.close());
     if (mode === 'bridge') cleanup.push(() => transport.stopReconnecting());

@@ -68,10 +68,10 @@ export function writeConfig(dataDir, config) {
 
 const held = new Set();
 /** One running gator-social per data dir. Returns release(); throws if another live process holds it. */
-export function acquireLock(dataDir, { isAlive = processAlive } = {}) {
+export function acquireLock(dataDir, { isAlive = processAlive, app = 'gator-social' } = {}) {
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   const file = resolve(dataDir, 'run.lock');
-  if (held.has(file)) throw new Error('gator-social is already running for ' + dataDir + ' (this process)');
+  if (held.has(file)) throw new Error(app + ' is already running for ' + dataDir + ' (this process)');
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       writeFileSync(file, String(process.pid), { flag: 'wx', mode: 0o600 });
@@ -84,7 +84,7 @@ export function acquireLock(dataDir, { isAlive = processAlive } = {}) {
       if (error.code !== 'EEXIST') throw error;
       const pid = Number(readFileSync(file, 'utf8'));
       if (Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid && isAlive(pid)) {
-        throw new Error('gator-social is already running for ' + dataDir + ' (pid ' + pid + ')');
+        throw new Error(app + ' is already running for ' + dataDir + ' (pid ' + pid + ')');
       }
       rmSync(file, { force: true });
     }

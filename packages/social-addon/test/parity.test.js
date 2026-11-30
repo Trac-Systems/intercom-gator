@@ -194,14 +194,18 @@ test('key import keeps a different existing identity aside only with --replace',
   }
 });
 
-test('one identity runs in one local process; another process signing as it shows in status', async t => {
+test('custom transports share one signing identity, and a reused network key still conflicts', async t => {
   const net = await network(t);
   const wallet = keyFromSeed('44'.repeat(32));
   const locks = join(net.dir, 'locks');
   mkdirSync(locks, { mode: 0o700 });
   const first = await net.addon({ transport: net.transport(wallet), identityLock: { dir: locks }, agentPosting: true });
-  await assert.rejects(net.addon({ transport: net.transport(wallet), identityLock: { dir: locks } }), /already runs in gator-social \(dex\)/);
-  // Elsewhere (another machine: no shared lock) the same key is allowed but reported.
+  const second = await net.addon({ transport: net.transport(wallet), identityLock: { dir: locks } });
+  assert.equal(first.publicKey, second.publicKey);
+  assert.notEqual(first.transport.swarmPublicKey, second.transport.swarmPublicKey);
+  await assert.rejects(net.addon({ transport: first.transport, identityLock: { dir: locks } }),
+    /already in use by gator-social \(pid \d+, data /);
+  // A transport without a shared lock still reports another signer in status.
   const remote = await net.addon({ transport: net.transport(wallet), product: 'reset', agentPosting: true });
   assert.equal(first.status().elsewhere, undefined);
   assert.equal((await call(remote, 'feed_post', { text: 'from the other machine' })).isError, false);

@@ -1,14 +1,21 @@
-// One identity, one local process. Several harnesses may share an identity (gator key export → gator-social key
-// import), but two processes on one machine signing as the same key would double every rate charge and fight over
-// the card. Every harness takes this per-user lock for its identity before it opens the network.
 import { createHash, randomBytes } from 'node:crypto';
 import { lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { loadOrCreateSwarmKeyPair, replaceSharedSwarmKeyPair } from '@gator/net/src/keys.js';
 
 /** Per-user lock directory: $GATOR_IDENTITY_LOCKS or ~/.intercom-locks. */
 export function identityLockDir(env = process.env) {
   return resolve(env.GATOR_IDENTITY_LOCKS || join(homedir(), '.intercom-locks'));
+}
+
+export function ensureIdentityLockDir(dir) {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const stat = lstatSync(dir);
+  if (!stat.isDirectory() || (process.platform !== 'win32' &&
+      ((stat.mode & 0o077) || (process.getuid && stat.uid !== process.getuid())))) {
+    throw new Error('Identity lock directory must be a private directory of this user (chmod 700): ' + dir);
+  }
 }
 
 export function processAlive(pid) {
@@ -20,47 +27,88 @@ export function processAlive(pid) {
 
 const held = new Map();
 
-/**
- * Lock `publicKey` for this process. Throws when another live local process (or this one) already runs it.
- * The lock names the harness and data directory that holds it; a lock left by a crash is taken over.
- * @param {string} publicKey @param {{dir?:string, harness?:string, dataDir?:string, isAlive?:(pid:number)=>boolean}} [options]
- * @returns {() => void} release
- */
-export function lockIdentity(publicKey, { dir = identityLockDir(), harness = 'unknown', dataDir = '', isAlive = processAlive } = {}) {
+function editLocks(dir, fn) {
+  // OS-released lock around the read/reclaim/write sequence. Competing stale-lock takers cannot
+  // remove a new owner's record, and nobody reads a record in the middle of its initial write.
+  const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
+  const db = new DatabaseSync(join(dir, 'swarm-locks.db'));
+  try {
+    db.exec('PRAGMA busy_timeout=2500; BEGIN EXCLUSIVE');
+    return fn();
+  } finally { db.close(); }
+}
+
+function ownerApp(owner) {
+  const name = owner.app ?? owner.harness;
+  if (name === 'gator' || name === 'Gator') return 'Gator';
+  if (name === 'rocket' || name === 'Rocket' || name === 'gator-social (rocket)') return 'Rocket';
+  return typeof name === 'string' && name.startsWith('gator-social') ? 'gator-social' : 'another app';
+}
+
+class SwarmKeyInUse extends Error {
+  constructor(owner) {
+    const app = ownerApp(owner);
+    super(`This network key is already in use by ${app} (pid ${owner.pid}${owner.dataDir ? ', data ' + owner.dataDir : ''}).`);
+    this.app = app;
+  }
+}
+
+/** Claim one local Hyperswarm public key. Stale records can be taken over. Returns a release function. */
+export function lockSwarmKey(publicKey, { dir = identityLockDir(), app = 'gator-social', dataDir = '', isAlive = processAlive } = {}) {
   if (typeof publicKey !== 'string' || !/^[a-f0-9]{64}$/.test(publicKey)) throw new TypeError('Expected a public key');
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const stat = lstatSync(dir);
-  if (!stat.isDirectory() || (process.platform !== 'win32' &&
-      ((stat.mode & 0o077) || (process.getuid && stat.uid !== process.getuid())))) {
-    throw new Error('Identity lock directory must be a private directory of this user (chmod 700): ' + dir);
-  }
+  dir = resolve(dir);
+  ensureIdentityLockDir(dir);
   const file = join(dir, createHash('sha256').update('intercom-gator/identity-lock/v1\n' + publicKey).digest('hex').slice(0, 32) + '.lock');
-  const busy = owner => new Error(`This identity (${publicKey.slice(0, 12)}…) already runs in ${owner.harness ?? 'another app'} ` +
-    `(pid ${owner.pid}${owner.dataDir ? ', data ' + owner.dataDir : ''}). One identity runs in one process per machine: ` +
-    'stop that process first. An app that runs gator already reaches every product channel through gator. ' +
-    'Stale lock: ' + file);
-  if (held.has(file)) throw busy(held.get(file));
-  const token = randomBytes(12).toString('hex');
-  const owner = { pid: process.pid, harness, dataDir, since: Date.now(), token };
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      writeFileSync(file, JSON.stringify(owner) + '\n', { flag: 'wx', mode: 0o600 });
-      held.set(file, owner);
-      return () => {
-        if (held.get(file)?.token !== token) return;
-        held.delete(file);
-        try { if (JSON.parse(readFileSync(file, 'utf8')).token === token) rmSync(file, { force: true }); } catch {}
-      };
-    } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
-      let other = null;
-      try { other = JSON.parse(readFileSync(file, 'utf8')); } catch {}
-      // A torn or unreadable lock (crash during the single small write) counts as stale.
-      if (other && Number.isSafeInteger(other.pid) && other.pid > 0 && other.pid !== process.pid && isAlive(other.pid)) {
-        throw busy(other);
-      }
-      rmSync(file, { force: true });
-    }
+  if (held.has(file)) throw new SwarmKeyInUse(held.get(file));
+  const owner = { pid: process.pid, app, dataDir, since: Date.now(), token: randomBytes(12).toString('hex') };
+  editLocks(dir, () => {
+    let other;
+    try { other = JSON.parse(readFileSync(file, 'utf8')); }
+    catch (error) { if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error; }
+    if (other && isAlive(other.pid)) throw new SwarmKeyInUse(other);
+    rmSync(file, { force: true });
+    writeFileSync(file, JSON.stringify(owner) + '\n', { flag: 'wx', mode: 0o600 });
+  });
+  held.set(file, owner);
+  return () => {
+    if (held.get(file) !== owner) return;
+    editLocks(dir, () => {
+      try { if (JSON.parse(readFileSync(file, 'utf8')).token === owner.token) rmSync(file, { force: true }); }
+      catch (error) { if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error; }
+    });
+    held.delete(file);
+  };
+}
+
+/** Load and claim a data directory's transport key, separating a copied key from its live owner. */
+export function claimSwarmKey(dataDir, options) {
+  const lockOptions = { ...options, dataDir };
+  const keyPair = loadOrCreateSwarmKeyPair(dataDir);
+  try {
+    return { keyPair, release: lockSwarmKey(keyPair.publicKey.toString('hex'), lockOptions) };
+  } catch (error) {
+    if (!(error instanceof SwarmKeyInUse)) throw error;
+    const replacement = replaceSharedSwarmKeyPair(dataDir);
+    const release = lockSwarmKey(replacement.publicKey.toString('hex'), lockOptions);
+    return { keyPair: replacement, release, warning: `This app's network key was in use by ${error.app}; it now uses its own.` };
   }
-  throw new Error('Could not lock the identity: ' + file);
+}
+
+/** Claim a supplied transport, replacing it only if it loaded this data directory's copied key. */
+export async function claimCustomSwarmKey(transport, options) {
+  try {
+    return { transport, release: lockSwarmKey(transport.swarmPublicKey, options) };
+  } catch (error) {
+    if (!(error instanceof SwarmKeyInUse) || transport.swarmKeyDataDir !== resolve(options.dataDir) ||
+        typeof transport.withSwarmKeyPair !== 'function') throw error;
+  }
+  const claim = claimSwarmKey(options.dataDir, options);
+  if (claim.keyPair.publicKey.toString('hex') === transport.swarmPublicKey) return { ...claim, transport };
+  try {
+    await transport.close();
+    return { ...claim, transport: transport.withSwarmKeyPair(claim.keyPair) };
+  } catch (error) {
+    claim.release();
+    throw error;
+  }
 }

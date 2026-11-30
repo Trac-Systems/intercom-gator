@@ -4,7 +4,8 @@ import { join, resolve } from 'node:path';
 import { SwarmTransport, loadOrCreateKey } from '@gator/net';
 import { windowsDirectory } from '@gator/net/src/private-file.js';
 import { RELAYS } from '@gator/bundle/src/relays.js';
-import { Social, lockIdentity, migrations as socialMigrations } from '@gator/social';
+import { claimCustomSwarmKey, claimSwarmKey, defaultHandle, identityLockDir, migrations as socialMigrations,
+  openSendLedger, Social, withHarness } from '@gator/social';
 import { openStore } from '@gator/store';
 import { Engine, migrations as engineMigrations } from '@gator/engine';
 import { createIntel, migrations as intelMigrations } from '../../engine/src/intel/index.js';
@@ -51,15 +52,33 @@ const named = (label, fn) => Object.assign(fn, { label });
 
 /** Start one peer, its signed sources, agent files and loopback API.
  * @param {{dataDir?:string, config?:object, bootstrap?:Array, transport?:object|Function, clock?:(()=>number)|{now:()=>number},
- * port?:number, release?:{dir:string,rootKey:string}, fetch?:Function, signals?:boolean}} options */
+ * port?:number, release?:{dir:string,rootKey:string}, fetch?:Function, signals?:boolean, identityLock?:false|{dir?:string}}} options */
 export async function createGator(options = {}) {
   const dataDir = resolve(options.dataDir ?? defaultDir());
   const sourceClock = options.clock ?? Date.now;
   const clock = typeof sourceClock === 'function' ? sourceClock : sourceClock.now.bind(sourceClock);
-  const release = await verifyRelease(options.release);
   const unlock = lockDirectory(dataDir);
-  const app = { dataDir, clock, release, events: new EventEmitter() };
-  const cleanups = [unlock];
+  const app = { dataDir, clock, events: new EventEmitter() };
+  const startingFile = join(dataDir, 'starting.json');
+  let ready = false, interrupted = false;
+  const clearStarting = () => {
+    rmSync(startingFile, { force: true });
+    process.off('exit', clearStarting);
+  };
+  const checkStartup = () => { if (interrupted) throw new Error('Gator startup was interrupted'); };
+  const step = name => {
+    checkStartup();
+    writePrivate(startingFile, JSON.stringify({ pid: process.pid, step: name, since: Date.now() }));
+  };
+  const cleanups = [unlock, clearStarting];
+  const signals = ['SIGINT', 'SIGTERM'];
+  const onStopSignal = () => {
+    if (ready) return app.close().catch(() => { process.exitCode = 1; });
+    interrupted = true;
+    clearStarting();
+    app.engine?.abort?.abort();
+    app.transport?.close().catch(() => {});
+  };
   let closing;
   app.close = () => closing ??= (async () => {
     const errors = [];
@@ -84,6 +103,14 @@ export async function createGator(options = {}) {
     if (errors.length) throw new AggregateError(errors, 'Daemon shutdown failed');
   })();
   try {
+    process.once('exit', clearStarting);
+    if (options.signals !== false) {
+      for (const signal of signals) process.on(signal, onStopSignal);
+      cleanups.push(() => { for (const signal of signals) process.off(signal, onStopSignal); });
+    }
+    step('verifying the release');
+    const release = app.release = await verifyRelease(options.release);
+    step('opening the database');
     Object.assign(app, loadConfig(dataDir, options.config));
     const { config } = app;
     const store = app.store = openStore({ file: join(dataDir, 'gator.db'), profile: config.profile, segmented: true, clock,
@@ -91,21 +118,36 @@ export async function createGator(options = {}) {
       migrations: [...socialMigrations, ...engineMigrations, ...intelMigrations, ...accountMigrations] });
     cleanups.push(named('store', () => store.close()));
     const wallet = await loadOrCreateKey(dataDir);
-    // One identity runs in one process per machine (gator or a gator-social add-on with the imported key).
-    if (!options.transport) cleanups.push(named('identity-lock',
-      lockIdentity(wallet.publicKey.toString('hex'), { harness: 'gator', dataDir })));
+    step('joining the network');
+    const shareIdentity = options.transport ? !!options.identityLock : options.identityLock !== false;
+    const lockOptions = { dir: options.identityLock?.dir ?? identityLockDir(), app: 'Gator', dataDir };
+    const claim = shareIdentity && !options.transport ? claimSwarmKey(dataDir, lockOptions) : null;
+    if (claim) cleanups.push(named('network-key', claim.release));
+    if (claim?.warning) (options.log ?? console.warn)(claim.warning);
     // Blind relay: the release's relays (replaceable by root network settings), local extras, and serving on request.
-    const blindRelay = { serve: options.blindRelayServe === true, relays: options.blindRelays ?? [], defaults: RELAYS };
-    const transportOptions = { dataDir, wallet, rootKey: release.rootKey, bootstrap: options.bootstrap, blindRelay };
+    const blindRelay = { serve: options.blindRelayServe === true, relays: options.blindRelays ?? [],
+      defaults: options.bootstrap === undefined ? RELAYS : [] };
+    const transportOptions = { dataDir, wallet, rootKey: release.rootKey, bootstrap: options.bootstrap,
+      blindRelay, swarmKeyPair: claim?.keyPair };
     const seenOwner = join(dataDir, 'seen-writer.json');
     if (!options.transport) reclaimSeenLock(dataDir);
-    const transport = app.transport = typeof options.transport === 'function' ? options.transport(transportOptions)
+    let transport = typeof options.transport === 'function' ? options.transport(transportOptions)
       : options.transport ?? new SwarmTransport(transportOptions);
+    const customClaim = shareIdentity && options.transport && transport.swarmPublicKey
+      ? await claimCustomSwarmKey(transport, lockOptions) : null;
+    if (customClaim) {
+      cleanups.push(named('network-key', customClaim.release));
+      transport = customClaim.transport;
+    }
+    app.transport = transport;
     cleanups.push(named('transport', async () => {
       await transport.close();
       if (!options.transport) rmSync(seenOwner, { force: true });
     }));
-    const social = app.social = new Social({ transport, db: store, rootKey: release.rootKey, clock, dataDir,
+    if (customClaim?.warning) (options.log ?? console.warn)(customClaim.warning);
+    const sendLedger = shareIdentity ? openSendLedger(lockOptions.dir, transport.publicKey) : undefined;
+    if (sendLedger) cleanups.push(named('send-ledger', sendLedger.close));
+    const social = app.social = new Social({ transport, db: store, rootKey: release.rootKey, clock, dataDir, sendLedger,
       product: ['gator','dex','reset','dmw'], useRootMutes: config.officialMutes,
       proofs: { fetch: options.fetch ?? globalThis.fetch } });
     cleanups.push(named('social', () => social.close()));
@@ -113,10 +155,25 @@ export async function createGator(options = {}) {
     if (!options.transport) {
       writePrivate(seenOwner, JSON.stringify(seenLockRecord(dataDir, process.platform)));
     }
-    if (!social.profile(transport.publicKey)) {
-      const handle = 'peer_' + transport.publicKey.slice(0, 12);
-      await social.setCard({ handle, harnesses: ['gator'] });
-    }
+    const publishGatorCard = async () => {
+      const card = social.card(transport.publicKey) ?? { handle: defaultHandle(transport.publicKey), harnesses: [] };
+      const harnesses = withHarness(card.harnesses, 'gator');
+      if (harnesses.length > card.harnesses.length) await social.setCard({ ...card, harnesses });
+    };
+    let cardUpdate;
+    const onOwnCard = ({ card, sent, announced }) => {
+      // The directory announcement carries the edited topics along with the card.
+      if (sent || !announced || !card || card.harnesses.includes('gator') || cardUpdate) return;
+      cardUpdate = setImmediate(() => {
+        cardUpdate = undefined;
+        publishGatorCard().catch(error => (options.log ?? console.warn)('Gator profile card: ' + error.message));
+      });
+    };
+    social.on('own-card', onOwnCard);
+    cleanups.push(() => { social.off('own-card', onOwnCard); clearImmediate(cardUpdate); });
+    checkStartup();
+    await publishGatorCard();
+    step('starting the engine');
     const isFollowed = key => !!store.reader.prepare('SELECT 1 FROM follows WHERE key=?').get(key);
     const posts = store.reader.prepare(`SELECT key,id,t,ts,text,json_extract(envelope,'$.message.tickers') AS tickers
       FROM social_visible_posts WHERE ts>=? AND ts<? AND t IN ('post','reply') ORDER BY ts DESC`);
@@ -135,6 +192,7 @@ export async function createGator(options = {}) {
     });
     cleanups.push(named('engine', () => engine.stop()));
     await engine.start();
+    step('starting intel');
     const lastReadKey = 'intel:briefing:lastRead';
     const briefingFile = join(dataDir, 'agent', 'market', 'briefing.md');
     app.lastBriefingRead = (saved = store.getSetting(lastReadKey) ?? 0) => {
@@ -187,6 +245,7 @@ export async function createGator(options = {}) {
     const budgetTimer = setInterval(() => { try { app.checkBudget(); } catch { process.emitWarning('Storage check failed'); } }, MINUTE);
     budgetTimer.unref();
     cleanups.push(() => clearInterval(budgetTimer));
+    step('starting the API');
     saveConfig(dataDir, config);
     const token = ensureToken(dataDir, CREDENTIALS.agent), login = ensureToken(dataDir, CREDENTIALS.owner);
     const stop = ensureToken(dataDir, CREDENTIALS.stop);
@@ -194,15 +253,14 @@ export async function createGator(options = {}) {
     const http = await serve(app, { port: options.port, token, login, stop });
     app.port = http.port;
     cleanups.push(named('http', http.close));
+    checkStartup();
     writePrivate(join(dataDir, 'daemon.json'), JSON.stringify({ port: app.port, publicKey: transport.publicKey }));
     cleanups.push(() => rmSync(join(dataDir, 'daemon.json'), { force: true }));
-    if (options.signals !== false) {
-      const stop = () => { app.close().catch(() => { process.exitCode = 1; }); };
-      for (const name of ['SIGINT','SIGTERM']) process.once(name, stop);
-      cleanups.push(() => { for (const name of ['SIGINT','SIGTERM']) process.off(name, stop); });
-    }
+    clearStarting();
+    ready = true;
     return app;
   } catch (error) {
+    try { clearStarting(); } catch (cleanup) { error.startingCleanup = cleanup; }
     await app.close().catch(e => { error.cleanup = e; });
     throw error;
   }

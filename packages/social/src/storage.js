@@ -30,8 +30,10 @@ const buckets = { card: 'cards', announce: 'cards', post: 'posts', reply: 'posts
   like: 'likes', follow: 'follows' };
 const postTypes = new Set(['post', 'reply', 'repost', 'notice']);
 
+export const sendBucket = message => buckets[message.t] ?? null;
+
 function budgetFor(message) {
-  const bucket = buckets[message.t] ?? null;
+  const bucket = sendBucket(message);
   const fingerprint = bucket === 'posts' && message.text ? normalized(message.text) || message.text : null;
   return { bucket, fingerprint };
 }

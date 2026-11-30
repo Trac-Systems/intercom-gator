@@ -6,10 +6,10 @@ import { loadOrCreateSwarmKeyPair } from './keys.js';
  * A blind relay without a Gator node: no store, no channels, no market data. It keeps the data directory's
  * Hyperswarm key, so clients that list the relay key (release list or root settings) reach it unchanged.
  * Any Intercom app with the blind relay client (Gator, Rocket) can pair through it; it forwards ciphertext only.
- * @param {{dataDir: string, limits?: object, createSwarm?: (keyPair: object) => Hyperswarm}} options
+ * @param {{dataDir: string, limits?: object, swarmKeyPair?: object, createSwarm?: (keyPair: object) => Hyperswarm}} options
  */
-export async function startRelayOnly({ dataDir, limits = {}, createSwarm = keyPair => new Hyperswarm({ keyPair }) }) {
-  const keyPair = loadOrCreateSwarmKeyPair(dataDir);
+export async function startRelayOnly({ dataDir, limits = {}, swarmKeyPair, createSwarm = keyPair => new Hyperswarm({ keyPair }) }) {
+  const keyPair = swarmKeyPair ?? loadOrCreateSwarmKeyPair(dataDir);
   const swarm = createSwarm(keyPair);
   const relay = new BlindRelay({ swarm }, { ...limits, serve: true, relays: [] });
   try {
