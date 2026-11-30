@@ -29,9 +29,9 @@ export function registerFocus(engine) {
     WHERE f.expiresAt>? AND t.dueAt<=? ORDER BY t.dueAt,t.asset,t.task LIMIT 1`);
   const finish = db.prepare('UPDATE engine_focus_tasks SET dueAt=?,attempts=attempts+?,result=? WHERE asset=? AND task=?');
   const charge = db.prepare('UPDATE engine_focus SET requests=requests+? WHERE asset=?');
-  const chains = db.prepare(`SELECT DISTINCT m.chain FROM engine_focus f JOIN asset_markets a ON a.asset=f.asset
-    JOIN markets m ON m.id=a.market WHERE m.kind='dex' AND f.expiresAt>$now
-    UNION SELECT m.chain FROM engine_focus f JOIN markets m ON m.quote=f.asset WHERE m.kind='dex' AND f.expiresAt>$now`);
+  const chains = db.prepare(`SELECT m.chain FROM engine_focus f CROSS JOIN asset_markets a ON a.asset=f.asset
+    CROSS JOIN markets m ON m.id=a.market WHERE m.kind='dex' AND f.expiresAt>$now
+    UNION SELECT m.chain FROM engine_focus f CROSS JOIN markets m ON m.quote=f.asset WHERE m.kind='dex' AND f.expiresAt>$now`);
   let chainCache, running;
 
   function invalidate() {
