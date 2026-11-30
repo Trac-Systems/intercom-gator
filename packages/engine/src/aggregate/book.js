@@ -955,17 +955,34 @@ export class MarketBook {
     }
     for (const asset of drops) ops.push(() => this.store.clearCandles(asset))
     // A mute or source expiry can make the newest eligible source timestamp move backwards.
-    for (const { row } of writes) ops.push(() => this.store.upsertPrice(row, { replace: true }))
+    if (this.evidence) {
+      for (let i = 0; i < writes.length; i += 128) {
+        const rows = writes.slice(i, i + 128).map(({ row }) => row)
+        ops.push(() => this.store.upsertPrices(rows, { replace: true }))
+      }
+    } else {
+      for (const { row } of writes) ops.push(() => this.store.upsertPrice(row, { replace: true }))
+    }
+    const firstSample = ops.length
     for (let i = 0; i < samples.length; i += 200) {
       const chunk = samples.slice(i, i + 200)
       ops.push(() => this.store.recordPrices(chunk))
     }
+    const endSamples = ops.length
     for (const id of retired) ops.push(() => this.store.removePrice(id))
     for (let i = 0; i < ops.length;) {
       this.store.deferred?.relieve()
       this.store.relieveCandleProjection()
+      // A synchronous startup rebuild also needs to give a wide candle book
+      // a chance to drain its bounded projection between groups of samples.
+      let end = ops.length
+      if (this.evidence) {
+        if (i < firstSample) end = Math.min(firstSample, i + 64)
+        else if (i < endSamples) end = Math.min(endSamples, i + 16)
+        else end = Math.min(end, i + 4096)
+      }
       this.store.transaction(() => {
-        while (i < ops.length) {
+        while (i < end) {
           ops[i++]()
           if (late()) break
         }

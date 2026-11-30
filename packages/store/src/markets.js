@@ -226,6 +226,28 @@ export function marketAccessors(db) {
       ' NULLS LAST, a.id LIMIT ? OFFSET ?').all(options.now ?? clock(), ...params, ...page(options));
   }
 
+  function writePrice({ asset, price, at, change1h = null, change24h = null, change7d = null,
+    volume24h = null, marketCap = null, fdv = null, trust = null, agents = null, exchanges = null, trending = null,
+    floor = null, floorCurrency = null, visibility = 'unconfirmed', staleSince = null }, replace) {
+    const row = [asset, decimal(price), integer(at, 'at'), change1h, change24h, change7d,
+      volume24h, marketCap, fdv, trust, agents, exchanges, trending, floor === null ? null : decimal(floor, 'floor'), floorCurrency];
+    if (replace && !snapshots) removeNewerPrice.run(asset, at);
+    const changes = snapshots ? snapshots.save(row, replace) : savePrice.run(...row).changes;
+    if (projected) {
+      if (snapshots.get(asset)?.at !== at) return changes;
+      const saved = visibilityState.get(asset) ?? {};
+      const pending = projected.get(asset), prior = pending?.visibility ?? saved;
+      const lastObserved = Math.max(prior.lastObserved ?? -1, pending?.activity ?? -1);
+      if (prior.visibility !== visibility || prior.staleSince !== staleSince || at > lastObserved) {
+        projected.set(asset, { visibility: { asset, at, visibility, staleSince, lastObserved: Math.max(at, lastObserved) } });
+        return 1;
+      }
+      return changes;
+    }
+    const classified = saveVisibility.run({ asset, at, lastObserved: at, visibility, staleSince }).changes;
+    return changes || classified;
+  }
+
   return {
     /** Install the engine clock and extend the store's existing prune transaction once per open store. */
     trackMarketActivity(now, onPrune) {
@@ -318,28 +340,14 @@ export function marketAccessors(db) {
     linkAssetMarket: (asset, market) => link.run(asset, market).changes,
     marketsForAsset: id => linked.all(id),
     /** Replace the current USD snapshot only if it is at least as recent. */
-    upsertPrice({ asset, price, at, change1h = null, change24h = null, change7d = null,
-      volume24h = null, marketCap = null, fdv = null, trust = null, agents = null, exchanges = null, trending = null,
-      floor = null, floorCurrency = null, visibility = 'unconfirmed', staleSince = null }, { replace = false } = {}) {
+    upsertPrice(row, { replace = false } = {}) {
+      return transaction(() => writePrice(row, replace));
+    },
+    upsertPrices(rows, { replace = false } = {}) {
       return transaction(() => {
-        const row = [asset, decimal(price), integer(at, 'at'), change1h, change24h, change7d,
-          volume24h, marketCap, fdv, trust, agents, exchanges, trending, floor === null ? null : decimal(floor, 'floor'), floorCurrency];
-        if (replace && !snapshots) removeNewerPrice.run(asset, at);
-        const changes = snapshots ? snapshots.save(row, replace) : savePrice.run(...row).changes;
-        if (projected) {
-          if (snapshots.get(asset)?.at !== at) return changes;
-          const saved = visibilityState.get(asset) ?? {};
-          const pending = projected.get(asset), prior = pending?.visibility ?? saved;
-          const lastObserved = Math.max(prior.lastObserved ?? -1, pending?.activity ?? -1);
-          if (prior.visibility !== visibility || prior.staleSince !== staleSince ||
-              at > lastObserved) {
-            projected.set(asset, { visibility: { asset, at, visibility, staleSince, lastObserved: Math.max(at, lastObserved) } });
-            return 1;
-          }
-          return changes;
-        }
-        const classified = saveVisibility.run({ asset, at, lastObserved: at, visibility, staleSince }).changes;
-        return changes || classified;
+        let changed = 0;
+        for (const row of rows) changed += writePrice(row, replace);
+        return changed;
       });
     },
     removePrice: asset => snapshots ? snapshots.remove(asset) : removePrice.run(asset).changes,
