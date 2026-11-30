@@ -3,12 +3,11 @@ import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve, win32 } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { parseArgs } from 'node:util';
 import { keyFromSeed, loadOrCreateKey, SwarmTransport } from '@gator/net';
-import { readKey } from '@gator/net/src/keys.js';
 import { windowsDirectory } from '@gator/net/src/private-file.js';
 import { identityDocument } from '@gator/social';
+import { readKey, readKeyInfo } from '../../net/src/keys.js';
 import { verifyRelease } from './bundle.js';
 import { daemonPort, httpClient } from './client.js';
 import { defaultDir, DEFAULT_PORT } from './local.js';
@@ -18,6 +17,7 @@ gator relay [--data DIR]        run only a blind relay (no node, no market data)
 gator status | stop | open [--print] | key | doctor | bundle verify
 gator open --json --for agent-hub
 gator version [--latest]
+gator key info --data DIR --key signing|swarm [--file FILE] --json
 gator key export --out FILE --yes   (secret identity file for gator-social key import; 0600, never printed)
 gator price <asset-or-symbol> | search <query> | feed | post <text> | follow <key|@handle>
 gator mcp
@@ -78,6 +78,7 @@ function ownCardEnvelopes(dir, key) {
   if (!existsSync(file)) return {};
   let db;
   try {
+    const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
     db = new DatabaseSync(file, { readOnly: true });
     const found = {};
     for (const { slot, envelope } of db.prepare("SELECT slot,envelope FROM social_outbox WHERE slot IN ('card','announce')").all()) {
@@ -179,10 +180,16 @@ export async function main(argv, io = {}) {
       json:{ type:'boolean' }, for:{ type:'string' },
       browser:{ type:'boolean' }, help:{ type:'boolean', short:'h' }, ops:{ type:'string' }, 'seed-file':{ type:'string' },
       out:{ type:'string' }, patch:{ type:'string' }, seq:{ type:'string' }, wait:{ type:'string' },
+      key:{ type:'string' }, file:{ type:'string' },
       'from-release':{ type:'boolean' }, yes:{ type:'boolean' },
       latest:{ type:'boolean' },
       'blind-relay-serve':{ type:'boolean' }, 'blind-relay':{ type:'string' } } });
   if (values.help || !command) { log(usage); return; }
+  if (command === 'key' && args.length === 1 && args[0] === 'info' && values.for === undefined) {
+    const dataDir = values.data ? resolve(values.data) : defaultDir();
+    return log(JSON.stringify(readKeyInfo({ dataDir, key: values.key, file: values.file })));
+  }
+  if (values.key !== undefined || values.file !== undefined) throw new Error('Use --key and --file with gator key info');
   if ((values.json || values.for !== undefined) &&
       !(command === 'open' && args.length === 0 && values.json && values.for === 'agent-hub' && !values.print && !values.browser)) {
     throw new Error('Use open --json --for agent-hub to request a dashboard ticket for AgentHub.');

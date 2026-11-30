@@ -34,6 +34,12 @@ https://github.com/Trac-Systems/intercom-gator yet, ask me whether to (with the 
 if it is signed in, otherwise give me the link).
 ```
 
+## Back up your identity
+
+In AgentHub 0.2.0 or newer, open **Keys** to back up or restore your Intercom signing and Hyperswarm identities.
+To view the public signing key while the app is running or stopped, run
+`gator key info --data /path/to/data --key signing --json`. Use `--key swarm` for the public Hyperswarm key.
+
 ## Without AgentHub
 
 ### 1. Install and start

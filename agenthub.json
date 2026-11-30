@@ -24,6 +24,36 @@
     "data": "{home}/.intercom-gator"
   },
   "skill": "SKILL.md",
+  "keys": [
+    {
+      "id": "signing",
+      "label": "Intercom signing identity",
+      "kind": "network-identity",
+      "files": ["{data}/keys/peer.json"],
+      "public": {
+        "argv": ["{node}", "{app}/bin/gator.js", "key", "info", "--data", "{data}", "--key", "signing", "--json"],
+        "json": true
+      },
+      "check": {
+        "argv": ["{node}", "{app}/bin/gator.js", "key", "info", "--data", "{data}", "--key", "signing", "--file", "{keyFile}", "--json"],
+        "json": true
+      }
+    },
+    {
+      "id": "swarm",
+      "label": "Hyperswarm identity",
+      "kind": "network-identity",
+      "files": ["{data}/keys/swarm.json"],
+      "public": {
+        "argv": ["{node}", "{app}/bin/gator.js", "key", "info", "--data", "{data}", "--key", "swarm", "--json"],
+        "json": true
+      },
+      "check": {
+        "argv": ["{node}", "{app}/bin/gator.js", "key", "info", "--data", "{data}", "--key", "swarm", "--file", "{keyFile}", "--json"],
+        "json": true
+      }
+    }
+  ],
   "run": {
     "start": {
       "argv": [
@@ -220,6 +250,7 @@
     "keepPrevious": true,
     "whenIdle": false
   },
+  "compatibility": { "agentHub": ">=0.2.0" },
   "compat": {
     "hub": ">=0.1 <1",
     "peers": "Nodes of 0.1.x share prices and the feed; the signed coin list never changes in a release."

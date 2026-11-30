@@ -64,12 +64,12 @@ function deserialize(json) {
   }
 }
 
-export function readKey(file, label = 'peer') {
+export function readKey(file, label = 'peer', { readOnly = false } = {}) {
   const fd = openPrivateRead(file);
   try {
     const stat = fstatSync(fd);
     if (!stat.isFile() || stat.size > 16_384) throw new Error(`Invalid ${label} keystore`);
-    if (process.platform !== 'win32' && (stat.mode & 0o777) !== 0o600) fchmodSync(fd, 0o600);
+    if (!readOnly && process.platform !== 'win32' && (stat.mode & 0o777) !== 0o600) fchmodSync(fd, 0o600);
     return readFileSync(fd, 'utf8');
   } finally {
     closeSync(fd);
@@ -149,6 +149,26 @@ function swarmPair(json) {
   } catch {
     throw new Error('Invalid swarm keystore');
   }
+}
+
+/** Read and validate an identity without changing its file or permissions. */
+export function readKeyInfo({ dataDir, key, file }) {
+  const signing = key === 'signing';
+  if (!signing && key !== 'swarm') throw new Error('Use --key signing or --key swarm');
+  const path = file ?? join(dataDir, 'keys', signing ? 'peer.json' : 'swarm.json');
+  let json;
+  try {
+    json = readKey(path, key, { readOnly: true });
+  } catch (error) {
+    if (error.code === 'ENOENT') throw new Error(`Missing ${key} keystore`);
+    throw new Error(`Could not read ${key} keystore`);
+  }
+  const pair = signing ? deserialize(json) : swarmPair(json);
+  pair.secretKey.fill(0);
+  return {
+    publicKey: pair.publicKey.toString('hex'),
+    note: signing ? 'Intercom signing identity' : 'Hyperswarm transport identity',
+  };
 }
 
 function readSwarmKey(file) {
