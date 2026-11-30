@@ -99,9 +99,11 @@ function expireObservations(db, now, limit, comparisonLimit) {
   return removeRaw(db, before, limit);
 }
 
-// Protect both persisted visibility and its one-hour freshness limit at the time of pruning.
-const liveAssets = `SELECT p.asset FROM prices p JOIN store_market_list s ON s.asset=p.asset
-  WHERE s.visibility='live' AND p.at>=?`;
+// Protect both visibility and its one-hour freshness limit at the time of pruning.
+const liveAssets = segmented => segmented
+  ? "SELECT s.asset FROM store_market_list s WHERE s.visibility='live' AND segment_price_at(s.asset)>=?"
+  : `SELECT p.asset FROM prices p JOIN store_market_list s ON s.asset=p.asset
+      WHERE s.visibility='live' AND p.at>=?`;
 
 /**
  * Each call releases at most one batch of raw quotes. Other eviction tiers wait until raw is exhausted and run only
@@ -137,7 +139,7 @@ export function fitBudget(db, targetBytes, now, limit = PRESSURE_BATCH, tierByte
     const candidates = db.prepare(`SELECT id FROM assets a
       WHERE NOT EXISTS (SELECT 1 FROM watchlist WHERE asset=a.id)
       AND NOT EXISTS (SELECT 1 FROM portfolio WHERE asset=a.id)
-      AND a.id NOT IN (${liveAssets})
+      AND a.id NOT IN (${liveAssets(!!packs)})
       AND (EXISTS (SELECT 1 FROM candles WHERE asset=a.id)
         ${packs ? 'OR EXISTS (SELECT 1 FROM store_candle_packs WHERE asset=a.id)' : ''})
       ORDER BY a.views, a.rank DESC NULLS FIRST, a.id DESC`).all(now - MARKET_POLICY.maxPriceAge);
@@ -157,7 +159,7 @@ export function fitBudget(db, targetBytes, now, limit = PRESSURE_BATCH, tierByte
 
 /** @param {import('./database.js').StoreDatabase} db */
 export function pruneAccessors({ writer, transaction, profile: defaultProfile, close, evidence, deferred,
-  flushAssetRanks, flushCandleProjection, flushMarketProjection, flushPriceProjection, getAsset }) {
+  flushAssetRanks, flushCandleProjection, flushMarketProjection, getAsset }) {
   const hooks = new Set();
   const archive = archiveWriter(writer);
   const packs = candlePacksFor(writer);
@@ -166,7 +168,7 @@ export function pruneAccessors({ writer, transaction, profile: defaultProfile, c
   const expire = writer.prepare('DELETE FROM candles WHERE asset IN (SELECT id FROM assets) AND tf=? AND ts<?');
   const highestRanked = 'SELECT id FROM assets ORDER BY views DESC, rank NULLS LAST, id LIMIT ?';
   const kept = `WITH kept(asset) AS (SELECT id FROM (${highestRanked})
-    UNION SELECT asset FROM watchlist UNION SELECT asset FROM portfolio UNION ${liveAssets})`;
+    UNION SELECT asset FROM watchlist UNION SELECT asset FROM portfolio UNION ${liveAssets(!!evidence)})`;
   const cap = writer.prepare(kept + ' DELETE FROM candles WHERE asset NOT IN (SELECT asset FROM kept)');
   const pinned = evidence && writer.prepare(`SELECT 1 FROM watchlist WHERE asset=:asset
     UNION ALL SELECT 1 FROM portfolio WHERE asset=:asset LIMIT 1`);
@@ -292,7 +294,6 @@ export function pruneAccessors({ writer, transaction, profile: defaultProfile, c
     observationFileBytes() { return evidence?.bytes ?? 0; },
     fitStorageBudget(targetBytes, now) {
       deferred?.flush({ seal: false });
-      flushPriceProjection();
       flushAssetRanks();
       flushCandleProjection();
       flushMarketProjection();
@@ -334,7 +335,6 @@ export function pruneAccessors({ writer, transaction, profile: defaultProfile, c
     prune({ now = Date.now(), profile = defaultProfile } = {}) {
       integer(now, 'now');
       deferred?.flush({ seal: false });
-      flushPriceProjection();
       flushAssetRanks();
       flushCandleProjection();
       flushMarketProjection();

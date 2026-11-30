@@ -56,5 +56,52 @@ test('price frames coalesce rows without delaying readers or losing corrections 
   assert.deepEqual([s.getPrice(asset).at, s.getPrice(asset).price, s.getPrice(asset).marketCap], [100, '3', null]);
   assert.equal(s.getPrice(retired), undefined);
   s.flushPriceProjection();
-  assert.equal(s.writer.prepare('SELECT count(*) AS n FROM prices').get().n, assets.length - 1);
+  assert.equal(s.writer.prepare('SELECT count(*) AS n FROM prices').get().n, 0);
+  assert.equal(s.reader.prepare('SELECT count(*) AS n FROM prices').get().n, assets.length - 1);
+  assert.equal(s.writer.prepare('SELECT count(*) AS n FROM store_price_batches').get().n, 0);
+  s.close();
+  s = open(options);
+  assert.equal(s.getPrice(asset).price, '3');
+  assert.equal(s.getPrice(retired), undefined);
+});
+
+test('a wide price book checkpoints packed snapshots without rewriting legacy price rows', t => {
+  const open = storeOpener(t);
+  let s = open();
+  s.writer.exec(`WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<36000)
+    INSERT INTO assets(id,chain,address,symbol,name)
+    SELECT 'gw:'||printf('%08x',x),'gw',printf('%08x',x),'GW','Gate fixture' FROM n;
+    INSERT INTO prices(asset,price,at) SELECT id,'1',100 FROM assets;`);
+  s.close();
+
+  s = open({ segmented: true });
+  const assets = s.writer.prepare('SELECT id FROM assets ORDER BY id').all().map(({ id }) => id);
+  const [asset, retired] = assets;
+  s.writer.exec('PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE)');
+  for (let round = 0; round < 2; round++) {
+    s.transaction(() => {
+      for (const [i, id] of assets.entries()) {
+        s.upsertPrice({ asset: id, price: '2.34', at: 101 + round, change24h: (i + round) / 37, volume24h: i * 17 });
+      }
+    });
+    s.flushObservations();
+  }
+  s.removePrice(retired);
+  s.flushPriceProjection();
+  assert.ok(statSync(s.file + '-wal').size < 5 * 1024 ** 2);
+  const { oldest, newest } = s.writer.prepare('SELECT min(at) AS oldest,max(at) AS newest FROM prices').get();
+  assert.deepEqual([oldest, newest], [100, 100]);
+  s.upsertPrice({ asset: retired, price: '3', at: 103 });
+  s.clearPriceMarketCap(asset);
+  s.close();
+
+  s = open({ segmented: true });
+  assert.equal(s.getPrice(asset).change24h, 1 / 37);
+  assert.equal(s.getPrice(retired).price, '3');
+  s.removePrice(retired);
+  s.flushPriceProjection();
+  s.close();
+  s = open({ segmented: true });
+  assert.equal(s.getPrice(retired), undefined);
+  assert.equal(s.reader.prepare('SELECT count(*) AS n FROM prices').get().n, 35999);
 });
