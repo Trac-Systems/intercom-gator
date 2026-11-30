@@ -45,6 +45,23 @@ test('SQLite raw deduplication, restart, five independent spot-check strikes and
   assert.equal(book.muted(other), false)
 })
 
+test('price classification finds pool depths on both sides of a stored market', t => {
+  const store = openStore({ file: ':memory:', migrations })
+  t.after(() => store.close())
+  const registry = new Registry(store, { assets: [], chains: [], exchanges: [] })
+  for (const [pool, base, quote, liquidity] of [
+    ['one', 'eth:a', 'eth:b', 100], ['two', 'eth:c', 'eth:a', 400],
+    ['three', 'eth:c', 'eth:b', 200], ['four', 'eth:b', 'eth:d', null],
+  ]) {
+    store.upsertPool({ chain: 'eth', pool, dex: 'fixture', token0: base, token1: quote, firstSeen: 1, liquidity })
+    store.upsertMarket({ id: 'dex:eth:' + pool, chain: 'eth', kind: 'dex', base, quote })
+  }
+  const book = new MarketBook({ store, registry, ownKey: 'a'.repeat(64) })
+  const snapshots = new Map(['eth:a', 'eth:b', 'eth:d'].map(id => [id, {}]))
+  assert.deepEqual(book.poolDepthMap(snapshots), new Map([['eth:a', 400], ['eth:b', 200]]))
+  assert.deepEqual(book.poolDepthMap(new Map()), new Map())
+})
+
 test('exchange identities require a unique or explicitly mapped symbol; quote candles stay separate', (t) => {
   const store = openStore({ file: ':memory:', migrations })
   t.after(() => store.close())

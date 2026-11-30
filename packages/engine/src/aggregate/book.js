@@ -224,6 +224,14 @@ export class MarketBook {
     this.sliceMs = SLICE_MS
     this.poolDepths = db.prepare(`SELECT m.base,m.quote,p.liquidity FROM pools p
       JOIN markets m ON m.id='dex:'||p.chain||':'||p.pool WHERE p.liquidity IS NOT NULL`)
+    // Filter by the assets being classified before probing the pool index.
+    // A large restored database can hold far more pools than current USD prices.
+    const separator = "instr(substr(m.id,5),':')"
+    this.activePoolDepths = db.prepare(`WITH wanted AS MATERIALIZED (SELECT value FROM json_each(?))
+      SELECT m.base,m.quote,p.liquidity FROM markets m CROSS JOIN pools p
+      WHERE m.id GLOB 'dex:*:*' AND (m.base IN wanted OR m.quote IN wanted)
+      AND p.chain=substr(m.id,5,${separator}-1) AND p.pool=substr(m.id,5+${separator})
+      AND p.liquidity IS NOT NULL`)
   }
   coverage(id, window) {
     if (this.halted.has(id)) return 0
@@ -547,7 +555,10 @@ export class MarketBook {
   }
   poolDepthMap(snapshots) {
     const depths = new Map()
-    for (const { base, quote, liquidity } of this.poolDepths.iterate()) {
+    if (!snapshots.size) return depths
+    const rows = snapshots.size <= 8192
+      ? this.activePoolDepths.iterate(JSON.stringify([...snapshots.keys()])) : this.poolDepths.iterate()
+    for (const { base, quote, liquidity } of rows) {
       if (snapshots.has(base)) depths.set(base, Math.max(depths.get(base) ?? 0, liquidity))
       if (snapshots.has(quote)) depths.set(quote, Math.max(depths.get(quote) ?? 0, liquidity))
     }
