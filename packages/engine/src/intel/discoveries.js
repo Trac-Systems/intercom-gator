@@ -291,6 +291,8 @@ export function placementTrackingJob(engine) {
 
 /** Send at most one verifiable record per minute (60 per rolling hour). Persist the turn before
  * doing network work so restarts, timeouts and a busy transport cannot monopolize the rotation. */
+export const ANNOUNCE_CHUNK = 1000, ANNOUNCE_REFRESH = 30 * 60_000
+
 export function poolAnnouncementJob(engine) {
   const { store, registry, clock, hints, transport } = engine;
   const minute = 60_000, hour = 60 * minute, key = 'intel:pool-announcement:next';
@@ -299,20 +301,79 @@ export function poolAnnouncementJob(engine) {
   const evm = [...engine.evm.keys()];
   const seeds = JSON.stringify([...registry.seedIds]);
   const venues = JSON.stringify([...registry.venues.values()].filter(v => v.publishMarketData).map(v => v.id));
-  const candidate = store.reader.prepare(`SELECT p.* FROM pools p
-    JOIN markets m ON m.id='dex:'||p.chain||':'||p.pool
-    LEFT JOIN engine_pool_announcements r ON r.chain=p.chain AND r.pool=p.pool AND r.tx=p.tx
-    WHERE p.block IS NOT NULL AND (length(p.tx)=66 OR p.chain='sui' AND length(p.tx) BETWEEN 32 AND 44) AND p.chain IN (SELECT value FROM json_each(?))
+  // Eligibility of one pool row `p` with market `m` (parameters: time, seeds, time, venues). The chain and retry
+  // checks run at pick time. 11-30: one query over every pool (~409k on a busy node) held the main thread for
+  // 30-42 s; the pools are now read in ANNOUNCE_CHUNK batches with a yield between them, into a queue.
+  const eligible = `p.block IS NOT NULL AND (length(p.tx)=66 OR p.chain='sui' AND length(p.tx) BETWEEN 32 AND 44)
       AND (p.chain NOT IN ('sui','aptos') OR p.liquidity>=${MARKET_POLICY.minPoolLiquidityUsd})
-      AND (r.retryAt IS NULL OR r.retryAt<=?)
       AND (${FUNDED_ADDED_POOL} OR (
         NOT EXISTS (SELECT 1 FROM engine_history_pools h WHERE h.chain=p.chain AND h.pool=p.pool)
         AND (m.base IN (SELECT asset FROM intel_graduated) OR m.quote IN (SELECT asset FROM intel_graduated)
-          OR m.base IN (SELECT value FROM json_each(?))
-          OR EXISTS (SELECT 1 FROM engine_placement_assets l WHERE l.asset IN (m.base,m.quote) AND l.keepUntil>?)
+          OR m.base IN (SELECT value FROM json_each(:seeds))
+          OR EXISTS (SELECT 1 FROM engine_placement_assets l WHERE l.asset IN (m.base,m.quote) AND l.keepUntil>:time)
           OR EXISTS (SELECT 1 FROM asset_markets a JOIN markets c ON c.id=a.market
-            WHERE a.asset=m.base AND c.kind='cex' AND c.exchange IN (SELECT value FROM json_each(?))))))
-    ORDER BY r.attemptedAt NULLS FIRST,p.firstSeen,p.chain,p.pool LIMIT 1`);
+            WHERE a.asset=m.base AND c.kind='cex' AND c.exchange IN (SELECT value FROM json_each(:venues))))))`
+  const select = `SELECT p.*, r.attemptedAt AS announcedAt, r.retryAt AS announceRetry FROM pools p
+    JOIN markets m ON m.id='dex:'||p.chain||':'||p.pool
+    LEFT JOIN engine_pool_announcements r ON r.chain=p.chain AND r.pool=p.pool AND r.tx=p.tx`
+  const batchEnd = store.reader.prepare(`SELECT chain, pool FROM pools WHERE (chain,pool)>(:chain,:pool)
+    ORDER BY chain, pool LIMIT 1 OFFSET ${ANNOUNCE_CHUNK - 1}`)
+  const batch = store.reader.prepare(`${select} WHERE (p.chain,p.pool)>(:chain,:pool)
+    AND (:endChain IS NULL OR (p.chain,p.pool)<=(:endChain,:endPool)) AND ${eligible}`)
+  const fresh = store.reader.prepare(`${select} WHERE p.firstSeen>:since AND ${eligible}`)
+  const one = store.reader.prepare(`${select} WHERE p.chain=:chain AND p.pool=:pool AND ${eligible}`)
+  const params = time => ({ seeds, time, venues })
+  const order = (a, b) => (a.announcedAt ?? -Infinity) - (b.announcedAt ?? -Infinity) || a.firstSeen - b.firstSeen ||
+    (a.chain < b.chain ? -1 : a.chain > b.chain ? 1 : 0) || (a.pool < b.pool ? -1 : a.pool > b.pool ? 1 : 0)
+  let queue = null, builtAt = -Infinity, newest = -Infinity
+  const strip = ({ announcedAt, announceRetry, ...pool }) => pool
+  async function rebuild(time) {
+    const rows = [], args = params(time)
+    let after = { chain: '', pool: '' }
+    for (;;) {
+      const end = batchEnd.get(after)
+      for (const row of batch.iterate({ ...args, ...after, endChain: end?.chain ?? null, endPool: end?.pool ?? null })) rows.push(row)
+      if (!end) break
+      after = end
+      await new Promise(resolve => setImmediate(resolve))
+    }
+    queue = rows.sort(order)
+    builtAt = time
+    newest = rows.reduce((max, row) => Math.max(max, row.firstSeen), newest === -Infinity ? time - ANNOUNCE_REFRESH : newest)
+  }
+  function topUp(time) {
+    const known = new Set(queue.map(row => row.chain + '\0' + row.pool))
+    for (const row of fresh.iterate({ ...params(time), since: newest })) {
+      newest = Math.max(newest, row.firstSeen)
+      if (!known.has(row.chain + '\0' + row.pool)) queue.push(row)
+    }
+    queue.sort(order)
+  }
+  function pick(chains, time) {
+    const allowed = new Set(JSON.parse(chains))
+    for (let i = 0; i < queue.length; i++) {
+      const queued = queue[i]
+      if (!allowed.has(queued.chain) || (queued.announceRetry ?? -Infinity) > time) continue
+      const row = one.get({ ...params(time), chain: queued.chain, pool: queued.pool })
+      if (!row) { queue.splice(i--, 1); continue }
+      queue[i] = row
+      if ((row.announceRetry ?? -Infinity) > time) continue
+      return row
+    }
+    return undefined
+  }
+  function noteAttempt(p, time, retryAt) {
+    const index = queue?.findIndex(row => row.chain === p.chain && row.pool === p.pool) ?? -1
+    if (index < 0) return
+    const [row] = queue.splice(index, 1)
+    queue.push({ ...row, announcedAt: time, announceRetry: retryAt })
+  }
+  const candidate = { async get(chains, time) {
+    if (!queue || time - builtAt >= ANNOUNCE_REFRESH) await rebuild(time)
+    else topUp(time)
+    const row = pick(chains, time)
+    return row && strip(row)
+  } }
   const mark = store.writer.prepare('INSERT OR REPLACE INTO engine_pool_announcements VALUES (?,?,?,?,?)');
   const added = store.reader.prepare(`SELECT 1 FROM engine_added_pools a JOIN markets m ON m.id='dex:'||a.chain||':'||a.pool
     WHERE a.chain=? AND a.pool=? AND a.state='found'`);
@@ -328,18 +389,20 @@ export function poolAnnouncementJob(engine) {
       for (const [chain, source] of engine.move ?? [])
         if (source.client.endpoint && time >= source.client.peerDue) chains.push(chain);
       if (pending && pending.until <= time) pending = null;
-      const p = pending?.pool ?? candidate.get(JSON.stringify(chains), time, seeds, time, venues);
+      const p = pending?.pool ?? await candidate.get(JSON.stringify(chains), time);
       if (!p) return;
       if (!pending) store.transaction(() => {
         store.setSetting(key, next);
         mark.run(p.chain, p.pool, p.tx, time, time + hour);
       });
+      if (!pending) noteAttempt(p, time, time + hour);
       const { chain, dex, kind, pool, token0, token1, block, tx } = p;
       const message = { t: 'pool', v: 1, chain, pool, dex, kind, token0, token1, block, tx };
       if (moveChain(chain)) pending ??= { pool: p, cache: new Map(), until: time + 5 * minute };
       try {
         if (!identity(message) || !(await hints.hasCreationReceipt(p, undefined, pending?.cache))) {
           mark.run(chain, pool, tx, time, time + DAY);
+          noteAttempt(p, time, time + DAY);
           pending = null;
           return;
         }

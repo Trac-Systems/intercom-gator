@@ -8,6 +8,7 @@ import { loadBundle } from '@gator/bundle';
 import { openStore } from './store-fixture.js';
 import { Engine, migrations } from '../src/index.js';
 import { createIntel, contentHash, migrations as intelMigrations } from '../src/intel/index.js';
+import { ANNOUNCE_CHUNK } from '../src/intel/discoveries.js';
 import { DAY, word } from '../src/intel/values.js';
 
 const epoch = 40 * DAY, own = 'a'.repeat(64), peer = 'b'.repeat(64);
@@ -274,9 +275,21 @@ for (const reason of ['graduation', 'focus']) test('pool re-announcements after 
     throw new Error('unexpected method ' + method);
   };
   sender.chainRead = receiver.chainRead = read;
+  // Pools without a market never qualify; enough of them force the scan through several batches (11-30: one
+  // query over every pool held a busy node's main thread for 30-42 s).
+  const bare = sender.store.writer.prepare('INSERT INTO pools(chain,pool,dex,kind,token0,token1,block,tx,firstSeen,liquidity) VALUES (?,?,?,?,?,?,?,?,?,?)');
+  sender.store.transaction(() => {
+    for (let i = 0; i < 2 * ANNOUNCE_CHUNK + 50; i++) {
+      bare.run('ethereum', addr(900000 + i), deployment.name, deployment.kind, addr(700), quote, 16, hash(900000 + i), epoch - DAY, null);
+    }
+  });
   async function start(f) { await f.intel.start(); await f.intel.settled(); }
   await start(sender);
   const turn = () => sender.engine.scheduler.jobs.get('discovery:reannounce').run();
+  const realImmediate = globalThis.setImmediate;
+  let yields = 0;
+  globalThis.setImmediate = (fn, ...args) => { yields++; return realImmediate(fn, ...args); };
+  t.after(() => { globalThis.setImmediate = realImmediate; });
   await turn();
   assert.equal(sender.sent.length, 0);
   for (let i = 0; i < 60; i++) {
@@ -284,6 +297,8 @@ for (const reason of ['graduation', 'focus']) test('pool re-announcements after 
     await turn();
     await turn(); // Multiple wakeups must share a single turn.
   }
+  globalThis.setImmediate = realImmediate;
+  assert.ok(yields >= 2, 'the pool scan yields between batches');
   assert.deepEqual(sender.sent.map(([c, m]) => [c, m.pool]), pools.slice(0,60).map(p => [channel, p.pool]));
   await sender.intel.stop();
   sender.store.close();
