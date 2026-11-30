@@ -10,7 +10,7 @@ const pair = (market, reporter) => market + '\0' + reporter;
 const receipt = row => ({ ...row, id: -row.seq, ordinal: 0 });
 const later = (a, b) => !b || a.srcTs > b.srcTs || (a.srcTs === b.srcTs && a.seq > b.seq);
 
-export function segmentObservations(db, legacy, clock) {
+export function segmentObservations(db, legacy, clock, { maxLatestPairs = MAX_LATEST_PAIRS } = {}) {
   const { writer, reader, transaction, inTransaction, onRollback, deferred } = db;
   const files = openEvidenceSegments(db.file + '.evidence');
   writer.exec(`CREATE TABLE IF NOT EXISTS store_evidence_retired (
@@ -82,7 +82,7 @@ export function segmentObservations(db, legacy, clock) {
   }
 
   function trimLatest() {
-    while (latestKeys.size > MAX_LATEST_PAIRS) {
+    while (latestKeys.size > maxLatestPairs) {
       const [key, row] = latestKeys.entries().next().value;
       const rows = latest.get(row.market);
       rows.delete(row.reporter);
@@ -139,13 +139,16 @@ export function segmentObservations(db, legacy, clock) {
     yield* files.rows({ market, from, to });
   }
 
-  function recentPair(market, reporter) {
+  // `floor`: callers that only act on rows at or after it (a span check, a tolerance window) need not read older
+  // history. Once the latest-pair map is capped, a pair evicted from it would otherwise be searched from the start
+  // of the stored history for every received row (11-30: most of a busy node's CPU).
+  function recentPair(market, reporter, floor = 0) {
     const current = latest.get(market)?.get(reporter);
     if (!capped) return current;
     const saved = retiredPair.get(market, reporter);
     const retired = saved && JSON.parse(saved.row);
     let best = retired && later(retired, current) ? retired : current;
-    for (const row of rawRows(market, Math.max(0, best?.srcTs ?? 0), Number.MAX_SAFE_INTEGER)) {
+    for (const row of rawRows(market, Math.max(0, best?.srcTs ?? 0, floor), Number.MAX_SAFE_INTEGER)) {
       if (row.reporter === reporter && later(row, best)) best = row;
     }
     return best;
@@ -179,7 +182,7 @@ export function segmentObservations(db, legacy, clock) {
   }
 
   function nearestObservation(market, reporter, ts, tolerance, pin) {
-    const current = recentPair(market, reporter);
+    const current = recentPair(market, reporter, ts - tolerance);
     if (current?.srcTs === ts) return receipt(current);
     const currentDistance = current ? Math.abs(current.srcTs - ts) : Infinity;
     let best = currentDistance <= tolerance ? current : undefined;
@@ -230,7 +233,8 @@ export function segmentObservations(db, legacy, clock) {
         }
         const row = { market, reporter, srcTs, at: integer(input.at ?? stamp, 'at'), seq: seq + 1 };
         for (const name of fields) row[name] = name !== 'price' && input[name] == null ? null : decimal(input[name], name);
-        const old = recentPair(market, reporter) ??
+        // A row older than one span can neither share this row's span nor equal its time.
+        const old = recentPair(market, reporter, srcTs - OBS_SPAN_MS) ??
           (srcTs <= legacyUntil ? legacy.latestObservation(market, reporter) : undefined);
         if (old?.srcTs === srcTs) continue;
         if ((srcTs < (old?.srcTs ?? 0) || srcTs <= archivedThrough) &&

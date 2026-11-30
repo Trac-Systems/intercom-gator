@@ -62,6 +62,8 @@ const STALE_SLICE_MS = 100
 // past READ_LIMIT_MS (bench 11-20: 15.6 s -> one read rebuilt at once, 578 ms).
 // Change-figure candle lookups are reused this long (same bucket) instead of re-read on every rebuild.
 export const HISTORY_TTL_MS = 60_000
+// The 24h/7d figures read hourly candles that closed a day or a week ago; they only move when the hour changes.
+export const HOURLY_HISTORY_TTL_MS = 10 * 60_000
 const SPACING_CAP_MS = 10_000
 const retaining = new WeakSet()
 
@@ -823,12 +825,12 @@ export class MarketBook {
       const width = frame === '1m' ? 60000 : 3600000
       const ts = Math.floor(cutoff / width) * width
       // The older candles behind the change figures barely move between rebuilds (every few seconds on a
-      // busy node). Reuse each lookup for HISTORY_TTL_MS within the same candle bucket.
+      // busy node). Reuse each lookup within the same candle bucket for HISTORY_TTL_MS (hourly: HOURLY_HISTORY_TTL_MS).
       const key = asset + '|' + offset + '|' + ts
       const hit = this.historyCache.get(key)
       if (hit && hit.until > now) return hit.value
       const value = this.history({ asset, tf: frame, at: cutoff, from: ts - tolerance, to: ts + 1 }) ?? null
-      this.historyCache.set(key, { value, until: now + HISTORY_TTL_MS })
+      this.historyCache.set(key, { value, until: now + (frame === '1h' ? HOURLY_HISTORY_TTL_MS : HISTORY_TTL_MS) })
       return value
     })
     const looked = new Map()

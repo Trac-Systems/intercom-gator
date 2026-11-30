@@ -155,3 +155,29 @@ test('quote archives read earlier DEFLATE pages alongside dense pressure pages',
     assert.deepEqual(unpackHistory(packed), bytes);
   }
 });
+
+test('a capped latest-pair map gives the same accepts, spans and lookups as an uncapped one for evicted reporters', t => {
+  const T = 1_800_000_000_000, MIN = 60_000;
+  const run = options => {
+    const s = storeOpener(t)(options);
+    register(s);
+    const row = (r, ts, price) => feed(ts, price, { reporter: 'r' + r, at: ts + 5 });
+    const counts = [
+      s.insertObservations([0, 1, 2, 3, 4].map(r => row(r, T, '1'))),
+      s.insertObservations([0, 1, 2, 3, 4].map(r => row(r, T + MIN, '1'))),
+      s.insertObservations([row(0, T, '1')]),
+      s.insertObservations([row(0, T + 31 * MIN, '2')]),
+      s.insertObservations([row(1, T + MIN / 2, '3')]),
+      s.insertObservations([row(1, T + MIN, '1')]),
+      s.insertObservations([row(2, T + 45 * MIN, '1'), row(2, T + 45 * MIN, '1')]),
+    ];
+    const near = [[0, T, 0], [0, T + 31 * MIN, 0], [1, T + MIN / 2, 0], [1, T + 20 * MIN, 30 * MIN], [3, T + 2 * MIN, MIN]]
+      .map(([r, ts, tol]) => { const f = s.nearestObservation(market, 'r' + r, ts, tol); return f && [f.srcTs, f.price]; });
+    const quotes = s.observations({ market }).map(q => [q.reporter, q.srcTs, q.price]).sort((a, b) =>
+      a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] - b[1]);
+    return { counts, near, quotes };
+  };
+  const capped = run({ segmented: true, maxLatestPairs: 2 }), full = run({ segmented: true });
+  assert.deepEqual(capped, full);
+  assert.deepEqual(full.counts, [5, 5, 0, 1, 1, 0, 1]);
+});

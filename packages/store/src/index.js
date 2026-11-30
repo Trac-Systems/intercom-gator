@@ -30,7 +30,8 @@ export function openStore(options) {
           try { db.evidence?.close(); } finally { close(); }
         }
       };
-      db.evidence = segmentObservations(db, observations, options.clock ?? Date.now);
+      db.evidence = segmentObservations(db, observations, options.clock ?? Date.now,
+        { maxLatestPairs: options.maxLatestPairs });
     }
     const { receiptRows, latestObservation, recordReportActivity, ...legacy } = observations;
     const markets = marketAccessors(db), candles = candleAccessors(db);
