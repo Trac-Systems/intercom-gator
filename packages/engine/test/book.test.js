@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { openStore } from './store-fixture.js'
 import { Registry } from '../src/registry/index.js'
-import { MarketBook } from '../src/aggregate/book.js'
+import { MarketBook, HISTORY_TTL_MS } from '../src/aggregate/book.js'
 import { migrations } from '../src/schema.js'
 import { CandleHistory } from '../src/candles/index.js'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -590,4 +590,26 @@ test('a peer price ten times off is held back without a strike; a real move need
   assert.equal(book.latest.get(pump).get(broken).price, '0.61')
   for (const key of [broken, sameBug, honest, second]) assert.equal(strikes(key), 0)
   assert.equal(book.muted(broken), false)
+})
+
+test('change-figure candle lookups are reused for HISTORY_TTL_MS instead of re-read on every rebuild', (t) => {
+  const store = openStore({ file: ':memory:', migrations })
+  t.after(() => store.close())
+  let now = 1740000000000
+  const catalog = { assets: [{ id: 'bitcoin:native', symbol: 'BTC', name: 'Bitcoin', rank: 1 }], chains: [], exchanges: [{ id: 'spot' }] }
+  const registry = new Registry(store, catalog)
+  const market = registry.cex('spot', 'BTC', 'USD').id
+  const book = new MarketBook({ store, registry, ownKey: 'a'.repeat(64), clock: () => now })
+  const calls = []
+  const read = book.history
+  book.history = args => { calls.push(args.tf); return read(args) }
+  book.ingest('a'.repeat(64), [[market, '27', 4, null, null, null, now]], true)
+  book.refresh()
+  assert.deepEqual(calls, ['1m', '1h', '1h'])
+  now += 20_000
+  book.refresh()
+  assert.equal(calls.length, 3)
+  now += HISTORY_TTL_MS
+  book.refresh()
+  assert.equal(calls.length, 6)
 })

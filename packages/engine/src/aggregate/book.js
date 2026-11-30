@@ -60,6 +60,8 @@ const SLICE_MS = 25
 const STALE_SLICE_MS = 100
 // A background rebuild waits at most this long for its spacing, so a long first (cold) rebuild cannot push the next one
 // past READ_LIMIT_MS (bench 11-20: 15.6 s -> one read rebuilt at once, 578 ms).
+// Change-figure candle lookups are reused this long (same bucket) instead of re-read on every rebuild.
+export const HISTORY_TTL_MS = 60_000
 const SPACING_CAP_MS = 10_000
 const retaining = new WeakSet()
 
@@ -214,6 +216,7 @@ export class MarketBook {
     const history = !store.candleClose && db.prepare(`SELECT CASE WHEN lastTs<=? THEN close ELSE open END AS close FROM candles
       WHERE asset=? AND tf=? AND firstTs<=? AND ts BETWEEN ? AND ? ORDER BY ts DESC LIMIT 1`)
     this.history = store.candleClose ?? (({ asset, tf, at, from, to }) => history.get(at, asset, tf, at, from, to - 1))
+    this.historyCache = new Map()
     this.referenceRows = db.prepare('SELECT * FROM engine_references WHERE at>=? ORDER BY asset,provider')
     this.persistedPrices = (this.evidence ? store.reader : db).prepare(`SELECT p.*,${this.evidence ? 'segment_stale_since(p.asset,s.staleSince)' : 's.staleSince'} AS staleSince FROM prices p
       LEFT JOIN store_market_list s ON s.asset=p.asset`)
@@ -819,12 +822,22 @@ export class MarketBook {
       const cutoff = now - offset
       const width = frame === '1m' ? 60000 : 3600000
       const ts = Math.floor(cutoff / width) * width
-      return this.history({ asset, tf: frame, at: cutoff, from: ts - tolerance, to: ts + 1 }) ?? null
+      // The older candles behind the change figures barely move between rebuilds (every few seconds on a
+      // busy node). Reuse each lookup for HISTORY_TTL_MS within the same candle bucket.
+      const key = asset + '|' + offset + '|' + ts
+      const hit = this.historyCache.get(key)
+      if (hit && hit.until > now) return hit.value
+      const value = this.history({ asset, tf: frame, at: cutoff, from: ts - tolerance, to: ts + 1 }) ?? null
+      this.historyCache.set(key, { value, until: now + HISTORY_TTL_MS })
+      return value
     })
     const looked = new Map()
     for (const asset of next.keys()) {
       if (late()) { busy += performance.now() - mark; yield; mark = performance.now() }
       looked.set(asset, history(asset))
+    }
+    if (this.historyCache.size > 4 * changes.length * next.size) {
+      for (const [key, hit] of this.historyCache) if (hit.until <= now) this.historyCache.delete(key)
     }
     if (late()) { busy += performance.now() - mark; yield; mark = performance.now() }
     // Retain a last-known value after raw-history pruning. If raw evidence still exists
