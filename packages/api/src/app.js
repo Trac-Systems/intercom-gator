@@ -87,6 +87,7 @@ export async function createGator(options = {}) {
     Object.assign(app, loadConfig(dataDir, options.config));
     const { config } = app;
     const store = app.store = openStore({ file: join(dataDir, 'gator.db'), profile: config.profile, segmented: true, clock,
+      pageLog: options.log ?? (line => console.error('gator: ' + line)),
       migrations: [...socialMigrations, ...engineMigrations, ...intelMigrations, ...accountMigrations] });
     cleanups.push(named('store', () => store.close()));
     const wallet = await loadOrCreateKey(dataDir);

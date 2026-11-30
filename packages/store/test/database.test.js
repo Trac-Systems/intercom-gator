@@ -60,7 +60,7 @@ test('a WAL read transaction sees the same snapshot across a write commit', t =>
   assert.throws(() => reader.exec('DELETE FROM example'), /readonly/i);
 });
 
-test('new daemons use smaller pages and upgrades keep the existing page size', t => {
+test('new daemons use smaller pages and upgrades are rewritten once into them', t => {
   const pageSize = ({ writer }) => writer.prepare('PRAGMA page_size').get().page_size;
   const fresh = fixture(t, { segmented: true });
   assert.equal(pageSize(fresh), 1024);
@@ -69,11 +69,12 @@ test('new daemons use smaller pages and upgrades keep the existing page size', t
   const size = pageSize(previous);
   previous.setSetting('upgrade-fixture', 'preserved');
   previous.close();
+  assert.equal(size, 4096);
   const upgraded = open({ segmented: true });
-  assert.equal(pageSize(upgraded), size);
+  assert.equal(pageSize(upgraded), 1024);
   assert.equal(upgraded.getSetting('upgrade-fixture'), 'preserved');
   const { wal_autocheckpoint: frames } = upgraded.writer.prepare('PRAGMA wal_autocheckpoint').get();
-  assert.equal(frames, Math.floor(((size > 1024 ? 96 : 192) * 1024 ** 2 - 32) / (size + 24)));
+  assert.equal(frames, Math.floor((192 * 1024 ** 2 - 32) / (1024 + 24)));
 });
 
 test('transactions return results and isolate nested rollbacks', t => {

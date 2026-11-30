@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, statfsSync, statSync } from 'node:fs';
+import { closeSync, existsSync, fsyncSync, mkdtempSync, openSync, renameSync, rmSync, statfsSync, statSync } from 'node:fs';
 import { availableParallelism, tmpdir, totalmem } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -105,15 +105,77 @@ export function retirePriceIndexes(db) {
   const maxPages = db.prepare('PRAGMA secure_delete').get().secure_delete === 0 ? 16_384 : 256;
   const pages = db.prepare('PRAGMA module_list').all().some(row => row.name === 'dbstat') &&
     db.prepare(`SELECT count(*) AS n FROM (SELECT pgsize FROM dbstat WHERE name=? LIMIT ${maxPages + 1})`);
-  const smallDatabase = !pages && db.prepare('PRAGMA page_count').get().page_count <= maxPages;
+  // Without dbstat, bound by bytes so a store rewritten into 1 KiB pages keeps the same limit as on 4 KiB pages.
+  const smallDatabase = !pages && db.prepare('PRAGMA page_count').get().page_count *
+    db.prepare('PRAGMA page_size').get().page_size <= maxPages * 4096;
   for (const { name } of names) {
     if (pages ? pages.get(name).n <= maxPages : smallDatabase || !small.get()) db.exec(`DROP INDEX ${name}`);
   }
 }
 
+/**
+ * Rewrite a legacy store (pages larger than 1 KiB) once into 1 KiB pages before the daemon opens it.
+ * Legacy 4 KiB pages turn every scattered row change into a 4 KiB page in the WAL and again at checkpoint;
+ * on a 2.5 GB v0.1.24 store that is about 3x the write volume of the same data on 1 KiB pages.
+ * Crash safe: the WAL is checkpointed and truncated first, the copy is checked before it replaces the
+ * original by rename, and a leftover copy from an interrupted run is removed. Skipped when the free disk
+ * space cannot hold a second copy with headroom. @returns {boolean} whether the store was rewritten
+ */
+export function compactLegacyPages(file, { DatabaseSync = process.getBuiltinModule('node:sqlite').DatabaseSync,
+  log = () => {} } = {}) {
+  const copy = file + '.pages-1k';
+  rmSync(copy, { force: true });
+  rmSync(copy + '-journal', { force: true });
+  if (!existsSync(file) || statSync(file).size === 0) return false;
+  let db = new DatabaseSync(file);
+  try {
+    if (db.prepare('PRAGMA page_size').get().page_size <= 1024) return false;
+    db.exec('PRAGMA busy_timeout = 5000');
+    const { busy } = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
+    if (busy) return false;
+    const disk = statfsSync(dirname(file));
+    const size = statSync(file).size;
+    if (disk.bavail * disk.bsize < size * 1.25 + 1024 ** 3) {
+      log('Keeping the store page size: not enough free disk for a one-time rewrite.');
+      return false;
+    }
+    log('Rewriting the store once into smaller pages to reduce disk writes…');
+    const started = Date.now();
+    db.exec('PRAGMA page_size = 1024');
+    db.prepare('VACUUM INTO ?').run(copy);
+    db.close();
+    db = undefined;
+    const check = new DatabaseSync(copy);
+    try {
+      const pageSize = check.prepare('PRAGMA page_size').get().page_size;
+      const ok = check.prepare('PRAGMA quick_check').get().quick_check;
+      if (pageSize !== 1024 || ok !== 'ok') throw new Error('Rewritten store failed its check (' + ok + ')');
+    } finally {
+      check.close();
+    }
+    const fd = openSync(copy, 'r+');
+    try { fsyncSync(fd); } finally { closeSync(fd); }
+    // The WAL is empty after the TRUNCATE checkpoint; remove it and the index before the swap.
+    rmSync(file + '-wal', { force: true });
+    rmSync(file + '-shm', { force: true });
+    renameSync(copy, file);
+    if (process.platform !== 'win32') {
+      const dir = openSync(dirname(file), 'r');
+      try { fsyncSync(dir); } finally { closeSync(dir); }
+    }
+    log('Store rewritten in ' + Math.round((Date.now() - started) / 1000) + ' s.');
+    return true;
+  } catch (error) {
+    rmSync(copy, { force: true });
+    throw error;
+  } finally {
+    db?.close();
+  }
+}
+
 /** @param {{file: string, profile?: string, migrations?: Migration[]}} options
  *  @param {Migration[]} storeMigrations */
-export function openDatabase({ file, profile, migrations = [], segmented = false }, storeMigrations) {
+export function openDatabase({ file, profile, migrations = [], segmented = false, pageLog = () => {} }, storeMigrations) {
   if (typeof file !== 'string' || !file) throw new TypeError('Expected a database filename');
   // Private SQLite memory databases cannot share WAL snapshots across connections.
   const temporary = file === ':memory:' ? mkdtempSync(join(tmpdir(), 'gator-store-')) : null;
@@ -137,6 +199,7 @@ export function openDatabase({ file, profile, migrations = [], segmented = false
     const limits = limitsFor(profile);
     // Profile-only commands do not load SQLite. On open, Node owns its warning stream.
     const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
+    if (segmented && !temporary) compactLegacyPages(file, { DatabaseSync, log: pageLog });
     writer = new DatabaseSync(file);
     retainIteratorStatements(writer);
     // New daemons mostly write small, scattered source and projection rows.
