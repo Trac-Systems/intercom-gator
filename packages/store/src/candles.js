@@ -193,60 +193,55 @@ function stagedCandles({ transaction, inTransaction, writer, reader, deferred, o
       append.run(null, gzipSync(JSON.stringify(frame), { level: 1 }), tf, first, last);
     }
   }
-  function appendActive(cutoffs) {
+  function appendActive(cutoffs, rows = deltas.values()) {
     const active = new Map();
-    for (const row of deltas.values()) {
+    for (const row of rows) {
       if (cutoffs && row.ts <= cutoffs[row.tf]) continue;
       const key = row.tf + ':' + row.ts;
       let rows = active.get(key);
       if (!rows) active.set(key, rows = []);
       rows.push(row);
     }
-    for (const rows of active.values()) appendBars(rows);
+    for (const frame of active.values()) appendBars(frame);
   }
   function compact(all, crowded = false) {
     const closed = [], imports = new Map();
     let cutoffs = Object.fromEntries(Object.entries(FRAMES).map(([tf, width]) => [tf, newest - MINUTE - width]));
-    let more = false;
+    let more = false, rewrite = crowded;
     if (!all) {
       const periods = ranges.all().sort((a, b) => b.lastBucket - a.lastBucket);
-      for (const { tf, firstBucket, lastBucket } of periods) {
-        // Round 2 batches have mixed timeframes. Fold the bounded old journal once.
-        if (tf === null) { all = true; break; }
+      // An early mixed-timeframe frame also needs a replacement journal.
+      rewrite ||= periods.some(({ tf }) => tf === null);
+      if (!rewrite) for (const { tf, firstBucket, lastBucket } of periods) {
         // An import can straddle the boundary. Keep that batch and any overlapping
         // contributions until the entire batch is ready, so nothing replays twice.
         if (lastBucket > cutoffs[tf] && firstBucket <= cutoffs[tf]) cutoffs[tf] = firstBucket - 1;
       }
-      if (!all && crowded) {
-        const active = periods.filter(period => period.lastBucket > cutoffs[period.tf]).length;
-        const resets = countBatches.get().n - periods.length;
-        all = active + resets >= MAX_JOURNAL_ROWS * 0.75;
-      }
-      if (!all && !crowded) {
-        // Retire one sealed period per ordinary pass. An entire five-minute
-        // backlog can otherwise push a legacy WAL through a large checkpoint
-        // in the same commit. Include any journal frame that spans the cut.
-        let oldest;
-        for (const row of views.values()) {
-          if (row.ts <= cutoffs[row.tf] && (!oldest || row.ts + FRAMES[row.tf] < oldest.ts + FRAMES[oldest.tf])) {
-            oldest = row;
-          }
+      // Retire one sealed period per ordinary pass. An entire five-minute
+      // backlog can otherwise push a legacy WAL through a large checkpoint
+      // in the same commit. Include any journal frame that spans the cut.
+      let oldest;
+      for (const row of views.values()) {
+        if (row.ts <= cutoffs[row.tf] && (!oldest || row.ts + FRAMES[row.tf] < oldest.ts + FRAMES[oldest.tf])) {
+          oldest = row;
         }
-        if (oldest) {
-          const { tf, ts } = oldest;
-          let end = ts;
+      }
+      if (oldest) {
+        const { tf, ts } = oldest;
+        let end = ts;
+        if (!rewrite) {
           const spans = periods.filter(period => period.tf === tf).sort((a, b) => a.firstBucket - b.firstBucket);
           for (const span of spans) {
             if (span.firstBucket > end) break;
             end = Math.max(end, span.lastBucket);
           }
-          const sliced = Object.fromEntries(Object.keys(FRAMES).map(frame => [frame, -1]));
-          sliced[tf] = Math.min(end, cutoffs[tf]);
-          for (const row of views.values()) {
-            if (row.ts <= cutoffs[row.tf] && row.ts > sliced[row.tf]) { more = true; break; }
-          }
-          cutoffs = sliced;
         }
+        const sliced = Object.fromEntries(Object.keys(FRAMES).map(frame => [frame, -1]));
+        sliced[tf] = Math.min(end, cutoffs[tf]);
+        for (const row of views.values()) {
+          if (row.ts <= cutoffs[row.tf] && row.ts > sliced[row.tf]) { more = true; break; }
+        }
+        cutoffs = sliced;
       }
     }
     for (const delta of views.values()) {
@@ -261,7 +256,13 @@ function stagedCandles({ transaction, inTransaction, writer, reader, deferred, o
     }
     for (const [asset, bars] of imports) packs.append(asset, bars);
     if (all) clearBatches.run();
-    else {
+    else if (rewrite) {
+      // A high frame count can be repeated samples in a small number of open
+      // bars. Keep their merged contributions durable without materializing
+      // all of them into the candle B-tree.
+      clearBatches.run();
+      appendActive(cutoffs, views.values());
+    } else {
       for (const [tf, cutoff] of Object.entries(cutoffs)) clearClosed.run(tf, cutoff);
       clearResets.run();
       appendActive(cutoffs);

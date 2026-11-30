@@ -112,3 +112,18 @@ test('scheduled candle compaction retires one sealed period while the other peri
   s = open({ segmented: true });
   assert.deepEqual(s.candles({ asset: assets[0], tf: '1m' }).map(row => row.close), ['2.5', '2.5', '2.5', '4']);
 });
+
+test('repeated open candle updates compact into the journal without rewriting the candle table', t => {
+  const open = storeOpener(t);
+  let s = open({ segmented: true });
+  markets(s);
+  for (let i = 0; i < 160; i++) {
+    s.recordPrices([price(day + i, String(i + 1))]);
+    s.flushObservations();
+  }
+  assert.equal(s.writer.prepare('SELECT count(*) AS n FROM candles').get().n, 0);
+  assert.ok(s.writer.prepare('SELECT count(*) AS n FROM store_candle_batches').get().n < 160);
+  s.close();
+  s = open({ segmented: true });
+  assert.deepEqual(bars(s, '1d'), [[day, '1', '160', '1', '160', 160]]);
+});
