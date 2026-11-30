@@ -193,16 +193,22 @@ export class EvmSource {
       SELECT block FROM engine_logs WHERE chain=? ORDER BY creation DESC,block LIMIT 1) ORDER BY idx`)
     this.laneSize = db.prepare('SELECT count(*) AS n FROM engine_logs WHERE chain=? AND creation=?')
     this.trackCursor = db.prepare('INSERT OR REPLACE INTO engine_pool_scans VALUES (?,?,?,?)')
-    this.tracked = store.reader.prepare(`WITH candidates AS (
+    // Joining the effective prices view here would materialize its entire union.
+    const price = field => store.evidence ? `(CASE WHEN pd.asset IS NULL THEN px.${field} ELSE pd.${field} END)` : 'px.' + field
+    this.tracked = store.reader.prepare(`WITH bounds AS (SELECT ? AS tradeFrom, ? AS priceFrom), candidates AS (
       SELECT p.*,s.block AS scanned,s.polled,
         (m.base IN (SELECT asset FROM watchlist UNION SELECT asset FROM portfolio)
           OR m.quote IN (SELECT asset FROM watchlist UNION SELECT asset FROM portfolio)) AS pinned,
         EXISTS (SELECT 1 FROM asset_markets a JOIN markets c ON c.id=a.market
           WHERE a.asset=m.base AND c.kind='cex') AS listed,
-        (SELECT sum(t.baseVolume) FROM engine_trades t WHERE t.market=m.id AND t.at>=?) * px.priceReal AS turnoverUsd
+        CASE WHEN ${price('at')}>=bounds.priceFrom AND ${price('trust')}<>'red' THEN
+          (SELECT sum(t.baseVolume) FROM engine_trades t WHERE t.market=m.id AND t.at>=bounds.tradeFrom) * ${price('priceReal')}
+        END AS turnoverUsd
       FROM pools p JOIN markets m ON m.id='dex:'||p.chain||':'||p.pool
       JOIN engine_market_data d ON d.market=m.id LEFT JOIN engine_pool_scans s USING(chain,pool)
-      LEFT JOIN prices px ON px.asset=m.base AND px.at>=? AND px.trust<>'red'
+      LEFT JOIN main.prices px ON px.asset=m.base
+      ${store.evidence ? 'LEFT JOIN price_buffer.price_deltas pd ON pd.asset=m.base' : ''}
+      CROSS JOIN bounds
       WHERE p.chain=? AND d.fromHint=0)
       SELECT * FROM candidates ORDER BY pinned DESC,
         max(coalesce(liquidity,0),coalesce(turnoverUsd,0)) * (1 + listed) DESC, listed DESC, pool LIMIT ?`)
