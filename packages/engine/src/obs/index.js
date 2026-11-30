@@ -16,7 +16,7 @@ const marketPattern =
   /^(?:cex:[a-z0-9][a-z0-9_-]{0,39}:[A-Z0-9][A-Z0-9._]{0,31}-[A-Z0-9][A-Z0-9._]{0,31}|dex:[a-z0-9][a-z0-9_-]{0,31}:(?:0x[0-9a-f]{40}|0x[0-9a-f]{64}|[1-9A-HJ-NP-Za-km-z]{32,44})|dex:bittensor:sn[1-9][0-9]{0,4})$/
 const DAY = 86400_000
 const FUTURE = 30_000
-const INBOUND_BATCH_MS = 125
+const INBOUND_BATCH_MS = 500
 const INBOUND_BATCH_ROWS = 1600
 export const shard = (id) => createHash('sha256').update(id).digest()[0] % 16
 export const channelFor = (id) => 'gator/px/' + shard(id)
