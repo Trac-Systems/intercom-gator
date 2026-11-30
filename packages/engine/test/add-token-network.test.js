@@ -57,6 +57,7 @@ async function adder(t) {
     a.store.writer.prepare('UPDATE engine_added_pools SET retryAt=0').run()
     await patiently(a, () => job.run())
   }
+  await a.engine.newSent()
   const announced = a.sent.filter(([ch, m]) => ch === 'gator/new' && m.t === 'pool').map(([, m]) => m)
   return { ...a, result, announced }
 }

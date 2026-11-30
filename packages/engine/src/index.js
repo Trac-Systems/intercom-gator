@@ -26,6 +26,8 @@ import { registerTron } from './sources/tron/source.js'
 import { registerTon } from './sources/ton/source.js'
 import { registerNear } from './sources/near/source.js'
 import { LOCAL_POOL_CHAINS } from './sources/family-tokens.js'
+
+export const NEW_QUEUE_MAX = 2000
 import { EvmSource, seedValue } from './sources/evm.js'
 import { SolanaCoverage } from './coverage/solana.js'
 import { checkSolanaPrice, fetchSolana } from './sources/solana.js'
@@ -467,7 +469,7 @@ export class Engine extends EventEmitter {
     if (historyReporter && !needsReceipt) return
     const archivedHint = pool && fromHint && this.evm.has(chain) && firstSeen < this.clock() - 7 * 86400_000
     const share = pool ? !LOCAL_POOL_CHAINS.has(chain) && (!needsReceipt || !!tx) : this.registry.venues.get(exchange)?.publishMarketData
-    if (share && !historyReporter && !archivedHint) this.transport.send('gator/new', msg)
+    if (share && !historyReporter && !archivedHint) this.queueNew(msg)
     if (pool) for (const address of [token0, token1]) {
       const id = chain + ':' + (moveChain(chain) ? assetAddress(chain, address) : address)
       if (archivedHint) this.names.enqueueFactory(id, true)
@@ -617,6 +619,30 @@ export class Engine extends EventEmitter {
           this.pending = null
         })
     return this.pending
+  }
+  // gator/new carries 16 bits of proof of work (~0.1 s each). A page of new Solana pools used to mine them all in
+  // one synchronous loop (11-30 profile: 2.7 s of a 6 s stall). Mine one per event-loop turn instead.
+  // The first announcement of a burst goes out at once; the rest wait one event-loop turn each.
+  queueNew(msg) {
+    this.newQueue ??= []
+    if (!this.newDraining) {
+      this.newDraining = true
+      this.transport.send('gator/new', msg)
+      setImmediate(() => this.drainNew())
+      return
+    }
+    if (this.newQueue.length >= NEW_QUEUE_MAX) this.newQueue.shift()
+    this.newQueue.push(msg)
+  }
+  /** Resolves once every queued gator/new announcement has been handed to the transport. */
+  async newSent() {
+    while (this.newDraining) await new Promise((resolve) => setImmediate(resolve))
+  }
+  drainNew() {
+    const msg = this.newQueue.shift()
+    if (msg) this.transport.send('gator/new', msg)
+    if (this.newQueue.length) setImmediate(() => this.drainNew())
+    else this.newDraining = false
   }
   stop() {
     const result = this.lifecycle.then(() => this.close())
