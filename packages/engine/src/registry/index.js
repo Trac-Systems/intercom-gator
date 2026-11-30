@@ -135,6 +135,8 @@ export class Registry {
     this.writeMarket = this.db.prepare(`INSERT INTO engine_market_data(market,symbol,inverse) VALUES (?,?,?)
       ON CONFLICT(market) DO UPDATE SET symbol=coalesce(excluded.symbol,symbol), inverse=excluded.inverse
       WHERE (symbol,inverse) IS NOT (coalesce(excluded.symbol,symbol),excluded.inverse)`)
+    this.marketSymbols = store.deferred?.group('venue market symbols', market =>
+      this.writeMarket.run(market.id, market.symbol, market.inverse ? 1 : 0))
     this.verifyPool = this.db.prepare(`UPDATE pools SET token0=?1,token1=?2,dex=?3,kind=?4,block=?5,tx=?6
       WHERE chain=?7 AND pool=?8 AND (token0,token1,dex,kind,block,tx) IS NOT (?1,?2,?3,?4,?5,?6)`)
     this.discoveryCategories = new Map(categorySources.flatMap(s =>
@@ -290,10 +292,21 @@ export class Registry {
     const ids = this.symbols.get(label)
     return ids?.size === 1 ? [...ids][0] : 'unresolved:' + venue.id + ':' + label
   }
-  register(market) {
+  register(market, coalesceSymbol = false) {
     const old = this.markets.get(market.id)
-    if (old?.base === market.base && old.quote === market.quote && (!market.symbol || old.symbol === market.symbol))
-      return old
+    if (old?.base === market.base && old.quote === market.quote) {
+      if (!market.symbol || old.symbol === market.symbol) return old
+      // A source alias can change independently of the registered asset pair.
+      // The registry supplies the live alias, and SQLite only needs the final
+      // alias for restart. New markets and pair rebindings stay atomic.
+      if (coalesceSymbol && this.marketSymbols && old.kind === 'cex' && old.exchange === market.exchange &&
+          !this.wireMarkets.get(market.id)) {
+        this.marketSymbols.set(market.id, market)
+        this.markets.set(market.id, market)
+        this.store.onRollback(() => this.markets.set(market.id, old))
+        return market
+      }
+    }
     const save = () => {
       const rebinding = old && (old.base !== market.base || old.quote !== market.quote)
       if (rebinding) {
@@ -301,6 +314,7 @@ export class Registry {
         this.db.prepare('DELETE FROM engine_latest WHERE market=?').run(market.id)
       }
       this.saveMarket(market)
+      this.marketSymbols?.delete(market.id)
       this.wireMarkets?.delete(market.id)
       if (rebinding) for (const cleared of this.latestCleared) cleared(market.id)
     }
@@ -343,7 +357,7 @@ export class Registry {
   }
   cex(venueId, baseLabel, quoteLabel, symbol) {
     const market = this.cexMarket(venueId, baseLabel, quoteLabel, symbol)
-    return market && this.register(market)
+    return market && this.register(market, true)
   }
   /** A CEX market whose venue label the bundle maps explicitly for that venue; a split never detaches it. */
   mapped(market) {

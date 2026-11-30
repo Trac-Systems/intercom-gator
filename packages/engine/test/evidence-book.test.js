@@ -194,6 +194,31 @@ test('peer market identities can wait for a batch, and accepted quotes persist t
   assert.equal(store.getMarket(idle).quote, second)
 })
 
+test('venue symbol refreshes coalesce without rewriting the market pair', t => {
+  const node = setup(t)
+  let { store, registry } = node.open()
+  registry.cex('spot', 'BTC', 'USD', 'original')
+  store.flushObservations()
+  const symbol = () => store.reader.prepare('SELECT symbol FROM engine_market_data WHERE market=?').get(market).symbol
+  assert.equal(symbol(), 'original')
+  store.writer.exec('PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE)')
+  for (const alias of ['first', 'second', 'original'])
+    assert.equal(registry.cex('spot', 'BTC', 'USD', alias).symbol, alias)
+  store.flushObservations()
+  assert.equal(statSync(store.file + '-wal').size, 0)
+  registry.cex('spot', 'BTC', 'USD', 'final')
+  assert.throws(() => store.transaction(() => {
+    registry.cex('spot', 'BTC', 'USD', 'rolled back')
+    throw new Error('rollback alias')
+  }), /rollback alias/)
+  assert.equal(registry.markets.get(market).symbol, 'final')
+  assert.equal(symbol(), 'original')
+  node.close()
+  ;({ store, registry } = node.open())
+  assert.equal(registry.markets.get(market).symbol, 'final')
+  assert.equal(symbol(), 'final')
+})
+
 test('factory seed retries stay exact through the compact memo and restart', t => {
   const node = setup(t)
   let { store } = node.open()
