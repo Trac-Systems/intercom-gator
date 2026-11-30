@@ -9,8 +9,7 @@ import { detectProfile, limitsFor } from './profile.js';
 
 const iteratorStatement = Symbol('iterator statement');
 function retainIteratorStatements(db) {
-  if (!process.versions.node.startsWith('23.')) return;
-  // Node 23 can finalize a statement while its iterator is still live.
+  // Node 22.13 and 23 can finalize a statement while its iterator is still live.
   const prepare = db.prepare;
   db.prepare = function (sql) {
     const statement = prepare.call(this, sql);
@@ -78,6 +77,24 @@ function migrate(writer, transaction, migrations) {
 
 // Price listings join on the asset key. The numeric secondary indexes never
 // supply their order, but every snapshot update dirties those trees.
+
+// The segmented reader writes bounded attached memory tables, so it cannot use
+// readOnly (that also makes attached databases read-only). A file: URI with
+// mode=ro keeps only the main database read-only. Node 22.13 does not open URI
+// filenames; there the reader opens the file normally and the store only ever
+// writes its attached memory tables through it.
+function openSegmentedReader(file) {
+  const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
+  try {
+    return new DatabaseSync(pathToFileURL(file).href + '?mode=ro');
+  } catch (error) {
+    if (error?.code !== 'ERR_SQLITE_ERROR' || !/unable to open database file/.test(error.message)) throw error;
+    const reader = new DatabaseSync(file);
+    reader.mainWritable = true;
+    return reader;
+  }
+}
+
 export function retirePriceIndexes(db) {
   const names = db.prepare(`SELECT name FROM sqlite_schema WHERE type='index'
     AND name IN ('prices_price','prices_movers','prices_cap','prices_volume','prices_trending')`).all();
@@ -143,8 +160,7 @@ export function openDatabase({ file, profile, migrations = [], segmented = false
     migrate(writer, tx.transaction, [...storeMigrations, ...migrations]);
     // The daemon reader can maintain a bounded attached memory table. The URI
     // still opens the main database read-only, including with query_only off.
-    reader = segmented ? new DatabaseSync(pathToFileURL(file).href + '?mode=ro') :
-      new DatabaseSync(file, { readOnly: true });
+    reader = segmented ? openSegmentedReader(file) : new DatabaseSync(file, { readOnly: true });
     retainIteratorStatements(reader);
     reader.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA query_only = ON');
     return { writer, reader, profile, limits, ...tx, file, fileBytes: () => statSync(file).size, close };

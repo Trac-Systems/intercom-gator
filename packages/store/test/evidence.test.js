@@ -184,7 +184,8 @@ test('staged candles retain exact values and history resets across restart', t =
   s.upsertAsset({ id: asset, symbol: 'ONE', name: 'One' });
   const write = (at, price) => s.recordPrices([{ asset, at, price }]);
   const query = () => s.candles({ asset, tf: '1h' });
-  assert.throws(() => s.reader.exec('CREATE TABLE main.unexpected (n INTEGER)'), /readonly/);
+  // Node 22.13 cannot open the read-only URI; the reader then opens the file normally.
+  if (!s.reader.mainWritable) assert.throws(() => s.reader.exec('CREATE TABLE main.unexpected (n INTEGER)'), /readonly/);
   write(60_000, '1');
   write(120_000, '2');
   write(60_001, '2.00');
