@@ -1,17 +1,17 @@
 {
   "name": "@gator/api",
-  "version": "0.1.31",
+  "version": "0.1.32",
   "private": true,
   "type": "module",
   "main": "src/index.js",
   "license": "MIT",
   "dependencies": {
-    "@gator/bundle": "0.1.31",
-    "@gator/dashboard": "0.1.31",
-    "@gator/engine": "0.1.31",
-    "@gator/net": "0.1.31",
-    "@gator/social": "0.1.31",
-    "@gator/store": "0.1.31",
+    "@gator/bundle": "0.1.32",
+    "@gator/dashboard": "0.1.32",
+    "@gator/engine": "0.1.32",
+    "@gator/net": "0.1.32",
+    "@gator/social": "0.1.32",
+    "@gator/store": "0.1.32",
     "@modelcontextprotocol/sdk": "1.32.1",
     "zod": "4.6.7"
   }

@@ -86,7 +86,7 @@ export class SolanaCoverage {
     if (turn % 4 !== 0 && !walkCursor) {
       const limit = source.id === 'raydium' ? BATCH[profile] : 1
       const read = await dexCoverage.readPage(chain, source.id, p => p.dex === source.id, limit,
-        rows => readSolanaPools(this.options, rows))
+        rows => readSolanaPools(this.options, rows), source.id)
       if (read) return
     }
     const result = await fetchSolana(this.options, 1, walkCursor ? saved.cursor : null)

@@ -6,6 +6,7 @@ import { openStore } from '@gator/store'
 import { Engine, migrations } from '../src/index.js'
 import { discoveryState, migrations as intelMigrations } from '../src/intel/schema.js'
 import { ReporterSlice } from '../src/coverage/split.js'
+import { PLAN_ROWS_TTL } from '../src/coverage/dex.js'
 import { verifySeedIdentity } from '../src/coverage/seed-identity.js'
 import { seedPlan } from '../src/sources/evm.js'
 import { v4PoolId, v4StateCall, word, ZERO } from '../src/sources/evm-abi.js'
@@ -427,4 +428,36 @@ test('a stored creation from a provisional signer can request public verificatio
   assert.equal(calls, 1)
   assert.equal(engine.book.isProven(signer), false)
   assert.equal(engine.registry.markets.has('dex:bsc:' + pool), false)
+})
+
+test('a pool plan re-splits on a roster change without rereading the chain, and one DEX lane reads only its pools', t => {
+  const { engine, peer, advance } = node(t), coverage = engine.dexCoverage
+  const ids = pools(engine, 40), dex = engine.evm.get('bsc').chain.deployments.find(d => d.kind === 'v2').name
+  const scans = { all: 0, dex: [] }
+  const all = coverage.pools, byDex = coverage.dexPools
+  coverage.pools = { iterate: (...args) => { scans.all++; return all.iterate(...args) } }
+  coverage.dexPools = { iterate: (...args) => { scans.dex.push(args[1]); return byDex.iterate(...args) } }
+  const rows = plan => [...plan.core, ...plan.tail, ...plan.rest].map(p => p.id ?? p.row?.id)
+
+  const first = coverage.plan('bsc', 'state', () => true)
+  assert.equal(scans.all, 1)
+  assert.equal(coverage.plan('bsc', 'state', () => true), first)
+  // A new signer changes the split at the next membership check. The sorted rows are reused.
+  peer(9)
+  advance(60_000)
+  const resplit = coverage.plan('bsc', 'state', () => true)
+  assert.notEqual(resplit, first)
+  assert.equal(scans.all, 1)
+  assert.deepEqual(new Set(rows(resplit)), new Set(ids))
+  // The rows themselves refresh after PLAN_ROWS_TTL.
+  advance(PLAN_ROWS_TTL)
+  coverage.plan('bsc', 'state', () => true)
+  assert.equal(scans.all, 2)
+
+  const lane = coverage.plan('bsc', dex, p => p.dex === dex, dex)
+  assert.deepEqual(scans.dex, [dex])
+  assert.deepEqual(new Set(rows(lane)), new Set(ids))
+  const empty = coverage.plan('bsc', 'other-dex', p => p.dex === 'other-dex', 'other-dex')
+  assert.deepEqual(rows(empty), [])
+  assert.equal(scans.all, 2)
 })
