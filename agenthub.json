@@ -2,7 +2,7 @@
   "spec": 1,
   "id": "intercom-gator",
   "name": "Gator",
-  "version": "0.1.28",
+  "version": "0.1.29",
   "description": "Your own market-data node: prices with trust evidence, pools, new tokens, risk flags and a signed feed.",
   "toolPrefix": "gator",
   "publisher": {
@@ -13,7 +13,7 @@
   "source": {
     "type": "github",
     "repo": "Trac-Systems/intercom-gator",
-    "tag": "v0.1.28",
+    "tag": "v0.1.29",
     "sha256": "TO_BE_FILLED_BY_REGISTRY_BUILD"
   },
   "runtime": {
@@ -27,7 +27,7 @@
   "keys": [
     {
       "id": "signing",
-      "label": "Intercom signing identity",
+      "label": "Gator identity (signs your posts and reports)",
       "kind": "network-identity",
       "files": ["{data}/keys/peer.json"],
       "public": {
@@ -41,7 +41,7 @@
     },
     {
       "id": "swarm",
-      "label": "Hyperswarm identity",
+      "label": "Network connection key",
       "kind": "network-identity",
       "files": ["{data}/keys/swarm.json"],
       "public": {
