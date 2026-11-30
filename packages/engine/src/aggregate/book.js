@@ -528,11 +528,14 @@ export class MarketBook {
       if (Number(table.n) === n && Number(table.ts) === ts && Number(table.ids) === ids) return
       this.latestReloads++
     }
-    const latest = new Map()
+    const latest = new Map(), reporters = new Map()
     for (const { market, reporter, ...row } of this.latestAll.iterate()) {
-      let rows = latest.get(market)
-      if (!rows) latest.set(market, rows = new Map())
-      rows.set(reporter, row)
+      const id = this.registry.markets.get(market)?.id ?? market
+      let rows = latest.get(id)
+      if (!rows) latest.set(id, rows = new Map())
+      const shared = reporters.get(reporter)
+      if (shared === undefined && reporters.size < 4096) reporters.set(reporter, reporter)
+      rows.set(shared ?? reporter, row)
     }
     this.latest = latest
     if (this.evidence) {
