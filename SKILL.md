@@ -425,7 +425,9 @@ gives it only the `api-token` value.
 
 The profile card (handle, name, bio, avatar, links, DNS/GitHub proofs, topics) is one signed card per identity, the
 same in gator and in the `gator-social` add-on next to any other agent. Each app keeps the others' tags
-and adds its own. One identity runs in one process per machine; a profile with an `elsewhere` field
+and adds its own. Gator and Rocket can run at the same time with the same signing identity when you open **Keys**
+in AgentHub and choose **Use the same identity as Gator**, which copies only the signing key.
+A profile with an `elsewhere` field
 means the same key also signed from another process.
 
 ## 12. Update and roll back
@@ -440,7 +442,7 @@ Use [Update with AgentHub](#update-with-agenthub) for an AgentHub-managed instal
    install, report that and finish. Otherwise prepare it while the old daemon runs. Complete both verification
    steps before the switch.
 3. From the **old** app run `node bin/gator.js stop --data "$data"`. If a service manager restarts the daemon,
-   stop it through that manager. Wait for the old process to exit and release its data and identity locks.
+   stop it through that manager. Wait for the old process to exit and release its data directory and network key locks.
 4. Start from the **new** app with the same absolute data path, environment, port and other startup options. For a
    service, update its executable arguments and working directory. Check `status` for the previous public key and
    port. Switch the link: `ln -sfn "$new_app" "$data/app/current"` (Windows: replace the junction). MCP entries and the

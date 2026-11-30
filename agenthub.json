@@ -30,6 +30,7 @@
       "id": "signing",
       "label": "Gator identity (signs your posts and reports)",
       "kind": "network-identity",
+      "shareable": true,
       "files": ["{data}/keys/peer.json"],
       "public": {
         "argv": ["{node}", "{app}/bin/gator.js", "key", "info", "--data", "{data}", "--key", "signing", "--json"],
@@ -84,7 +85,9 @@
         "{data}"
       ],
       "json": true,
-      "running": "running"
+      "running": "running",
+      "starting": "starting",
+      "step": "step"
     },
     "logs": {
       "captured": true

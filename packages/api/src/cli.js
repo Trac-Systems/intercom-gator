@@ -6,11 +6,12 @@ import { join, resolve, win32 } from 'node:path';
 import { parseArgs } from 'node:util';
 import { keyFromSeed, loadOrCreateKey, SwarmTransport } from '@gator/net';
 import { windowsDirectory } from '@gator/net/src/private-file.js';
-import { identityDocument } from '@gator/social';
+import { claimSwarmKey, identityDocument } from '@gator/social';
+import { processAlive } from '@gator/social/src/identity-lock.js';
 import { readKey, readKeyInfo } from '../../net/src/keys.js';
 import { verifyRelease } from './bundle.js';
 import { daemonPort, httpClient } from './client.js';
-import { defaultDir, DEFAULT_PORT } from './local.js';
+import { defaultDir, DEFAULT_PORT, lockDirectory, readJson } from './local.js';
 
 const usage = `gator start [--data DIR] [--port PORT] [--profile small|normal|large] [--blind-relay-serve] [--blind-relay KEY,...]
 gator relay [--data DIR]        run only a blind relay (no node, no market data) with this data directory's network key
@@ -227,28 +228,45 @@ export async function main(argv, io = {}) {
     case 'relay': {
       if (args.length) break;
       const { startRelayOnly } = await import('@gator/net');
-      const relay = await startRelayOnly({ dataDir: dir });
-      log('Blind relay ' + relay.key + ' is serving.');
-      const report = setInterval(() => {
-        const s = relay.stats();
-        log(`relay connections=${s.connections} sessions=${s.sessions} pairs=${s.active_pairs} relayed=${s.pairs_relayed} ` +
-          `bytes=${s.bytes} rejected=${s.sessions_rejected + s.pairs_rejected} rate_limited=${s.rate_limited}`);
-      }, 600_000);
-      report.unref();
-      await new Promise(resolve => {
-        for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, resolve);
-        io.relayStop?.then(resolve);
-      });
-      clearInterval(report);
-      await relay.close();
-      log('Blind relay stopped.');
+      const unlock = lockDirectory(dir);
+      let claim;
+      try {
+        claim = claimSwarmKey(dir, { app: 'Gator' });
+        if (claim.warning) console.warn(claim.warning);
+        const relay = await startRelayOnly({ dataDir: dir, swarmKeyPair: claim.keyPair });
+        log('Blind relay ' + relay.key + ' is serving.');
+        const report = setInterval(() => {
+          const s = relay.stats();
+          log(`relay connections=${s.connections} sessions=${s.sessions} pairs=${s.active_pairs} relayed=${s.pairs_relayed} ` +
+            `bytes=${s.bytes} rejected=${s.sessions_rejected + s.pairs_rejected} rate_limited=${s.rate_limited}`);
+        }, 600_000);
+        report.unref();
+        await new Promise(resolve => {
+          for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, resolve);
+          io.relayStop?.then(resolve);
+        });
+        clearInterval(report);
+        await relay.close();
+        log('Blind relay stopped.');
+      } finally {
+        try { claim?.release(); } finally { unlock(); }
+      }
       return;
     }
     // Its own credential: stopping (for example before an update) never needs the owner token.
     case 'stop': return print(await httpClient(dir,{ port, credential:'stop' })('POST','/stop',{},{}));
     case 'status': {
-      const [me, network] = await Promise.all([request('GET','/me'), request('GET','/network')]);
-      return print({ running: true, port: daemonPort(dir,port), key: me.key, profile: me.profile, network });
+      try {
+        const [me, network] = await Promise.all([request('GET','/me'), request('GET','/network')]);
+        return print({ running: true, port: daemonPort(dir,port), key: me.key, profile: me.profile, network });
+      } catch (error) {
+        let marker;
+        try { marker = readJson(join(dir, 'starting.json'), null); } catch { /* Invalid marker. */ }
+        if (processAlive(marker?.pid) && typeof marker.step === 'string') {
+          return print({ running: false, starting: true, step: marker.step });
+        }
+        throw error;
+      }
     }
     case 'open': {
       // Reading the owner credential is required for all modes. Check print mode before touching it.
