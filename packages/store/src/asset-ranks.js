@@ -16,7 +16,7 @@ export function assetRanks({ writer, reader, transaction, inTransaction, onRollb
   const erase = writer.prepare('DELETE FROM store_rank_batches');
   const rankOf = writer.prepare('SELECT rank FROM assets WHERE id=?');
   const current = new Map(), staged = new Map();
-  let batches = 0, started = performance.now(), compaction;
+  let batches = 0, started = performance.now(), compacted = false;
   const loadBatches = reader.prepare('SELECT data FROM store_rank_batches ORDER BY id');
   for (const { data } of loadBatches.iterate()) {
     for (const [asset, rank] of JSON.parse(gunzipSync(data, { maxOutputLength: 12 * 1024 ** 2 }))) current.set(asset, rank);
@@ -42,23 +42,20 @@ export function assetRanks({ writer, reader, transaction, inTransaction, onRollb
   }
   const queued = deferred.group('asset ranks', () => {
     if (!staged.size) return;
-    onRollback(() => { compaction = undefined; });
-    if (current.size >= MAX_RANKS / 2) {
-      compact();
-      compaction = 'materialize';
-    } else if (batches >= 35 || performance.now() - started >= COMPACT_MS) {
+    onRollback(() => { compacted = false; });
+    compacted = batches >= 35 || performance.now() - started >= COMPACT_MS;
+    if (compacted) {
       erase.run();
       persist(current);
-      compaction = 'snapshot';
     } else persist(staged);
   }, () => {
-    if (compaction === 'materialize') clear();
-    else if (compaction === 'snapshot') {
-      staged.clear();
+    if (!staged.size) return;
+    staged.clear();
+    if (compacted) {
       batches = 1;
       started = performance.now();
-    } else if (staged.size) { staged.clear(); batches++; }
-    compaction = undefined;
+      compacted = false;
+    } else batches++;
   });
 
   function set(asset, next) {

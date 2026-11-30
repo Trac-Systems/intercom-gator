@@ -272,7 +272,7 @@ test('durable pending ranks sort the live list before the asset indexes are upda
 test('rank compaction packs the current values and restores them without rewriting asset indexes', t => {
   const open = storeOpener(t);
   let s = open();
-  const ids = Array.from({ length: 2048 }, (_, i) => 'gw:rank' + i);
+  const ids = Array.from({ length: 17_408 }, (_, i) => 'gw:rank' + i);
   s.transaction(() => {
     for (const id of ids) s.upsertAsset({ id, symbol: 'T', name: 'Token', rank: 1 });
   });
