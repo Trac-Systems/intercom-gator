@@ -3,6 +3,10 @@ import { PROJECTION_COMPACT_BATCHES, PROJECTION_COMPACT_MS } from '../../../stor
 import { comparisonPacks } from './comparison-packs.js';
 
 const MAX_COMPARISONS = 65_536;
+const MAX_SPOT_MARKETS = 32_768;
+const MAX_SPOT_FRAMES = 16;
+const newer = (row, old) => !old || row.srcTs > old.srcTs ||
+  (row.srcTs === old.srcTs && (row.seq > old.seq || (row.seq === old.seq && row.reporter < old.reporter)));
 
 // Segment receipts have negative IDs (the negated sequence). Legacy spans keep
 // their positive SQLite IDs and ordinal bitmaps throughout the upgrade window.
@@ -35,6 +39,7 @@ export function evidenceComparisons(store) {
     spots: row => putSpot.run(row.localId, row.reporter, row.market, row.srcTs, row.price, row.struck),
     last: row => putNewest.run(row.market, row.localId, row.reporter, row.srcTs, row.seq),
   };
+  const spotSnapshots = lastSpotSnapshots(store, writes.last);
   const packs = comparisonPacks(store, {
     checks(row) {
       const latest = current(row.market);
@@ -54,7 +59,7 @@ export function evidenceComparisons(store) {
         return !saved || saved.struck < row.struck;
       }),
     );
-    for (const row of tables.last.current.values()) writes.last(row);
+    spotSnapshots.save(tables.last.current.values());
   });
   const checks = journal.table('checks'), spots = journal.table('spots'), last = journal.table('last');
   const matching = reader.prepare(`SELECT seq,price,srcTs FROM engine_evidence_checks WHERE market=? AND reporter=?
@@ -73,11 +78,10 @@ export function evidenceComparisons(store) {
     expireSpots.run(cutoff);
   });
   const rowKey = (id, reporter) => id + ':' + reporter;
-  const newer = (row, old) => !old || row.srcTs > old.srcTs ||
-    (row.srcTs === old.srcTs && (row.seq > old.seq || (row.seq === old.seq && row.reporter < old.reporter)));
   const current = market => {
-    const pending = last.get(market), saved = newest.get(market);
-    return pending && newer(pending, saved) ? pending : saved;
+    const pending = last.get(market), packed = spotSnapshots.get(market), saved = newest.get(market);
+    const durable = packed && newer(packed, saved) ? packed : saved;
+    return pending && newer(pending, durable) ? pending : durable;
   };
   function findSpot(market, localId, reporter, srcTs) {
     const saved = spots.get(rowKey(localId, reporter)) ?? hasSpot.get(localId, reporter);
@@ -88,7 +92,10 @@ export function evidenceComparisons(store) {
   }
 
   return {
-    flushProjection: journal.flushProjection,
+    flushProjection() {
+      journal.flushProjection();
+      spotSnapshots.materialize();
+    },
     check(row) {
       if (checks.get(row.seq) || hasCheck.get(row.seq)) return false;
       for (const checked of packs.scan('checks', row.market, row.srcTs, row.srcTs)) {
@@ -166,6 +173,71 @@ export function evidenceComparisons(store) {
     },
   };
 }
+
+// Keep ordinary latest-spot updates packed across comparison compactions.
+// Standing and strike guards still write their required rows immediately.
+function lastSpotSnapshots({ writer, transaction, inTransaction, onRollback }, write) {
+  writer.exec(`CREATE TABLE IF NOT EXISTS engine_last_spot_batches (
+    id INTEGER PRIMARY KEY, data BLOB NOT NULL
+  ) STRICT;`);
+  const load = writer.prepare('SELECT id,data FROM engine_last_spot_batches ORDER BY id');
+  const oldest = writer.prepare('SELECT id,data FROM engine_last_spot_batches ORDER BY id LIMIT 1');
+  const append = writer.prepare('INSERT INTO engine_last_spot_batches(data) VALUES (?)');
+  const drop = writer.prepare('DELETE FROM engine_last_spot_batches WHERE id=?');
+  const clear = writer.prepare('DELETE FROM engine_last_spot_batches');
+  const current = new Map();
+  const decode = data => JSON.parse(gunzipSync(data, { maxOutputLength: 16 * 1024 ** 2 }));
+  let frames = 0;
+  for (const { id, data } of load.iterate()) {
+    for (const [market, localId, reporter, srcTs, seq] of decode(data)) {
+      current.set(market, { row: { market, localId, reporter, srcTs, seq }, frame: id });
+    }
+    frames++;
+  }
+  const encoded = ({ market, localId, reporter, srcTs, seq }) => [market, localId, reporter, srcTs, seq];
+  return {
+    get: market => current.get(market)?.row,
+    save(rows) {
+      const added = [];
+      for (const row of rows) {
+        const { market } = row, prior = current.get(market);
+        if (!newer(row, prior?.row)) continue;
+        if (!prior && current.size >= MAX_SPOT_MARKETS) { write(row); continue; }
+        const { localId, reporter, srcTs, seq } = row;
+        current.set(market, { row: { market, localId, reporter, srcTs, seq }, frame: null });
+        onRollback(() => prior ? current.set(market, prior) : current.delete(market));
+        added.push(encoded(row));
+      }
+      if (!added.length) return;
+      const previous = frames;
+      onRollback(() => { frames = previous; });
+      const { lastInsertRowid } = append.run(gzipSync(JSON.stringify(added), { level: 1 }));
+      for (const [market] of added) current.get(market).frame = lastInsertRowid;
+      if (++frames > MAX_SPOT_FRAMES) {
+        const { id, data } = oldest.get();
+        for (const [market] of decode(data)) {
+          const entry = current.get(market);
+          if (entry?.frame !== id) continue;
+          write(entry.row);
+          current.delete(market);
+          onRollback(() => current.set(market, entry));
+        }
+        drop.run(id);
+        frames--;
+      }
+    },
+    materialize() {
+      if (inTransaction() || !frames) return;
+      transaction(() => {
+        for (const { row } of current.values()) write(row);
+        clear.run();
+      });
+      current.clear();
+      frames = 0;
+    },
+  };
+}
+
 function comparisonJournal(store, writers, pack) {
   const { transaction, inTransaction, writer, deferred, onRollback } = store;
   writer.exec(`CREATE TABLE IF NOT EXISTS engine_evidence_batches (

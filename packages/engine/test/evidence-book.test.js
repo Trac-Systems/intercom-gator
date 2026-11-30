@@ -134,6 +134,8 @@ test('comparison compaction appends packed rows and retains the last displayed e
   }
   assert.equal(store.writer.prepare('SELECT count(*) AS n FROM engine_evidence_checks').get().n, 0)
   assert.ok(store.writer.prepare('SELECT count(*) AS n FROM engine_evidence_packs').get().n > 0)
+  assert.equal(store.writer.prepare('SELECT count(*) AS n FROM engine_last_spot').get().n, 0)
+  assert.ok(store.writer.prepare('SELECT count(*) AS n FROM engine_last_spot_batches').get().n > 0)
   assert.ok(statSync(store.file + '-wal').size < 1280 * 1024)
   node.close()
   ;({ store } = node.open())
@@ -143,9 +145,31 @@ test('comparison compaction appends packed rows and retains the last displayed e
   assert.equal(store.evidence.comparisons.check({ seq: 1, market: id, price: '11', reporter: peer, srcTs: first }), false)
   node.advance(3 * 3_600_000)
   store.prune({ now: node.clock() })
+  assert.equal(store.writer.prepare('SELECT count(*) AS n FROM engine_last_spot_batches').get().n, 0)
   assert.deepEqual(store.checkedPrices(id, peer, first, first), [])
   assert.deepEqual(store.checkedPrices(id, peer, latest, latest), ['11'])
   assert.equal(store.evidence.comparisons.latestSpot([id]).srcTs, latest)
+})
+
+test('retiring a latest-spot frame only materializes markets that still use it', t => {
+  const node = setup(t)
+  let { store } = node.open()
+  const quiet = market + '-quiet', start = node.clock()
+  for (let i = 0; i < 17 * 60; i++) {
+    const srcTs = node.clock(), seq = i + 2
+    store.transaction(() => {
+      if (!i) store.evidence.comparisons.spot(quiet, peer, { id: -1, seq: 1, price: '5', srcTs })
+      store.evidence.comparisons.spot(market, peer, { id: -seq, seq, price: '6', srcTs })
+    })
+    store.flushObservations()
+    node.advance(5000)
+  }
+  assert.equal(store.writer.prepare('SELECT count(*) AS n FROM engine_last_spot_batches').get().n, 16)
+  assert.deepEqual(store.writer.prepare('SELECT market FROM engine_last_spot').all().map(row => row.market), [quiet])
+  node.close()
+  ;({ store } = node.open())
+  assert.equal(store.evidence.comparisons.latestSpot([quiet]).srcTs, start)
+  assert.equal(store.evidence.comparisons.latestSpot([market]).srcTs, node.clock() - 5000)
 })
 
 test('the live receive path commits several envelopes together in receive order', async t => {
