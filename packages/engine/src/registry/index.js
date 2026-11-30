@@ -2,6 +2,7 @@ import { assetAddress, moveChain, moveQuoteRank, objectId, validToken as validMo
 import { tronHex } from '../sources/tron/address.js'
 import { QUOTES, WTRX } from '../sources/tron/deployments.js'
 import { familyToken } from '../sources/family-tokens.js'
+import { readCatalogAliases } from '../sources/cex-symbols.js'
 import { categoryLabels } from '@gator/bundle'
 import { nativeCategoryId } from './native-category.js'
 import { symbolPattern } from '../obs/index.js'
@@ -168,11 +169,14 @@ export class Registry {
     // SQLite yields null-prototype dictionaries. Keep a regular object shape
     // for the rows retained in the registry for the life of the daemon.
     for (const asset of savedAssets.iterate()) this.indexAsset({ ...asset })
+    const catalogueAliases = readCatalogAliases(this.db)
     const savedMarkets = this.db.prepare(`SELECT m.*,d.symbol,d.inverse,d.fromHint
       FROM markets m LEFT JOIN engine_market_data d ON d.market=m.id ORDER BY m.id`)
     for (const row of savedMarkets.iterate()) {
+      const alias = catalogueAliases.get(row.id)
       const market = { ...row, base: this.assets.get(row.base)?.id ?? row.base,
-        quote: this.assets.get(row.quote)?.id ?? row.quote }
+        quote: this.assets.get(row.quote)?.id ?? row.quote,
+        ...(alias && { symbol: row.symbol ?? alias, inverse: row.inverse ?? 0, fromHint: row.fromHint ?? 0 }) }
       this.markets.set(market.id, market)
     }
     /** venue:label → { venue, label, asset, price, keptPrice, ratio, at, checkedAt } (see aggregate/collisions.js) */
@@ -292,7 +296,7 @@ export class Registry {
     const ids = this.symbols.get(label)
     return ids?.size === 1 ? [...ids][0] : 'unresolved:' + venue.id + ':' + label
   }
-  register(market, coalesceSymbol = false) {
+  register(market, coalesceSymbol = false, initialAlias) {
     const old = this.markets.get(market.id)
     if (old?.base === market.base && old.quote === market.quote) {
       if (!market.symbol || old.symbol === market.symbol) return old
@@ -313,7 +317,7 @@ export class Registry {
         this.db.prepare('DELETE FROM asset_markets WHERE asset=? AND market=?').run(old.base, market.id)
         this.db.prepare('DELETE FROM engine_latest WHERE market=?').run(market.id)
       }
-      this.saveMarket(market)
+      this.saveMarket(market, old ? undefined : initialAlias)
       this.marketSymbols?.delete(market.id)
       this.wireMarkets?.delete(market.id)
       if (rebinding) for (const cleared of this.latestCleared) cleared(market.id)
@@ -324,10 +328,12 @@ export class Registry {
     this.store.onRollback?.(() => old ? this.markets.set(market.id, old) : this.markets.delete(market.id))
     return market
   }
-  saveMarket(market) {
+  saveMarket(market, initialAlias) {
     this.store.upsertMarket(market)
     if (this.assets.has(market.base)) this.store.linkAssetMarket(market.base, market.id)
-    this.writeMarket.run(market.id, market.symbol ?? null, market.inverse ? 1 : 0)
+    if (!initialAlias?.(market.id, market.symbol)) {
+      this.writeMarket.run(market.id, market.symbol ?? null, market.inverse ? 1 : 0)
+    }
   }
   cexMarket(venueId, baseLabel, quoteLabel, symbol) {
     const venue = this.venues.get(venueId)
@@ -355,9 +361,9 @@ export class Registry {
       symbol,
     }
   }
-  cex(venueId, baseLabel, quoteLabel, symbol) {
+  cex(venueId, baseLabel, quoteLabel, symbol, initialAlias) {
     const market = this.cexMarket(venueId, baseLabel, quoteLabel, symbol)
-    return market && this.register(market, true)
+    return market && this.register(market, true, initialAlias)
   }
   /** A CEX market whose venue label the bundle maps explicitly for that venue; a split never detaches it. */
   mapped(market) {

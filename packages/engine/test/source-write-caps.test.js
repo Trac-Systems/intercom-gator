@@ -6,6 +6,8 @@ import test from 'node:test'
 import { gunzipSync } from 'node:zlib'
 import { openStore } from '@gator/store'
 import { migrations } from '../src/schema.js'
+import { Registry } from '../src/registry/index.js'
+import { cexSymbolBatch } from '../src/sources/cex-symbols.js'
 import { derivativeSnapshots } from '../src/sources/derivative-snapshots.js'
 import { packedLogQueue } from '../src/sources/evm-log-queue.js'
 import { evmTrades } from '../src/sources/evm-trades.js'
@@ -29,6 +31,61 @@ function setup(t, legacyPages = false) {
   t.after(() => { try { close() } finally { rmSync(dir, { force: true, recursive: true }) } })
   return { open, clock, close }
 }
+
+test('exchange catalogues commit compact first sightings with legacy deduplication and rollback', t => {
+  const node = setup(t, true)
+  let { store } = node.open()
+  const now = node.clock()
+  store.writer.prepare('INSERT INTO engine_cex_symbols VALUES (?,?,?)').run('fixture', 'OLD-USD', now - 1)
+  const all = cexSymbolBatch(store, 'fixture')
+  store.writer.exec('PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE)')
+  assert.throws(() => store.transaction(() => {
+    const aborted = cexSymbolBatch(store, 'fixture')
+    assert.equal(aborted.add('NEW-USD', now), true)
+    aborted.save()
+    throw Error('aborted')
+  }), /aborted/)
+  store.transaction(() => {
+    assert.equal(all.add('OLD-USD', now), false)
+    assert.equal(all.add('NEW-USD', now), true)
+    for (let i = 0; i < 4096; i++) assert.equal(all.add('ASSET' + i + '-USD', now), true)
+    all.save()
+  })
+  assert.ok(statSync(store.file + '-wal').size < 64 * 1024)
+  node.close()
+  ;({ store } = node.open())
+  const restored = cexSymbolBatch(store, 'fixture')
+  store.transaction(() => {
+    assert.equal(restored.add('NEW-USD', now + 1), false)
+    assert.equal(restored.add('ASSET4095-USD', now + 1), false)
+    assert.equal(restored.add('NEXT-USD', now + 1), true)
+    restored.save()
+  })
+})
+
+test('exchange catalogue aliases restore before subsequent venue updates', t => {
+  const node = setup(t)
+  let { store } = node.open()
+  const catalog = { chains: [], assets: [{ id: 'eth:native', symbol: 'ETH', name: 'Ether' }],
+    exchanges: [{ id: 'fixture' }] }
+  let registry = new Registry(store, catalog)
+  const id = 'cex:fixture:ETH-USD', batch = cexSymbolBatch(store, 'fixture')
+  store.transaction(() => {
+    registry.cex('fixture', 'ETH', 'USD', 'ETHUSD', batch.alias)
+    batch.save()
+  })
+  assert.equal(store.writer.prepare('SELECT symbol FROM engine_market_data WHERE market=?').get(id), undefined)
+  node.close()
+  ;({ store } = node.open())
+  registry = new Registry(store, catalog)
+  assert.equal(registry.markets.get(id).symbol, 'ETHUSD')
+  registry.cex('fixture', 'ETH', 'USD', 'ETH-USD')
+  store.flushObservations()
+  node.close()
+  ;({ store } = node.open())
+  registry = new Registry(store, catalog)
+  assert.equal(registry.markets.get(id).symbol, 'ETH-USD')
+})
 
 test('decoded EVM logs skip payload writes and the remaining queue commits with scan progress', t => {
   const node = setup(t, true)

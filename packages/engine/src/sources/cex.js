@@ -1,6 +1,7 @@
 import { decimal, validRow } from '../obs/index.js'
 import { loadCatalog, tickerRecords } from './bundle-adapter.js'
 import { formatUrl } from './http.js'
+import { cexSymbolBatch } from './cex-symbols.js'
 
 const DAY = 86_400_000
 const HALT_PREFIX = 'engine-cex-halt/'
@@ -125,7 +126,7 @@ export async function fetchTickers({ venue, http, registry, clock, publish, disc
   venue.lastTickers ??= new Map()
   // Per market: the venue's tokenized-stock marker and top-of-book value (volume-guard.js; local only).
   venue.volumeEvidence ??= new Map()
-  const remember = registry.store.writer.prepare('INSERT OR IGNORE INTO engine_cex_symbols VALUES (?,?,?)')
+  const sightings = cexSymbolBatch(registry.store, venue.id)
   const saveTickers = () => {
     for (const record of tickerRecords(venue, json)) {
       const { raw, pair, row, catalogDerivative } = record
@@ -140,9 +141,9 @@ export async function fetchTickers({ venue, http, registry, clock, publish, disc
       }
       const price = decimal(record.price)
       if (!(+price > 0) && !registry.markets.has('cex:' + venue.id + ':' + pair.join('-'))) continue
-      const market = registry.cex(venue.id, ...pair, raw)
+      const market = registry.cex(venue.id, ...pair, raw, sightings.alias)
       const symbol = pair.join('-')
-      if (remember.run(venue.id, symbol, now).changes && hasBaseline) {
+      if (sightings.add(symbol, now) && hasBaseline) {
         const listing = { exchange: venue.id, symbol, firstSeen: now }
         registry.store.upsertListing(listing)
         listings.push(listing)
@@ -190,6 +191,7 @@ export async function fetchTickers({ venue, http, registry, clock, publish, disc
       if (volume == null && quote != null) localQuoteVolumes.set(observation, quote)
       rows.push(observation)
     }
+    sightings.save()
     const cursor = json?.pagination?.next_cursor
     venue.cursor =
       json?.pagination?.has_next !== false &&
