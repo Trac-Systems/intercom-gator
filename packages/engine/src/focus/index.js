@@ -70,12 +70,16 @@ export function registerFocus(engine) {
       return chainCache.ids.has(id);
     },
   };
-  function entry(row) {
+  async function entry(row) {
     const { asset, addedAt, expiresAt, requests, poolDiscovery } = row;
-    return { asset, addedAt, expiresAt, requests, poolDiscovery: !!poolDiscovery, gathered: coverage(asset),
+    return { asset, addedAt, expiresAt, requests, poolDiscovery: !!poolDiscovery, gathered: await coverage(asset),
       tasks: tasks.all(asset).map(t => ({ ...t, result: t.result && JSON.parse(t.result) })) };
   }
-  function list() { return { limit: limit(), items: all.all(clock()).map(entry) }; }
+  async function list() {
+    const items = [];
+    for (const row of all.all(clock())) items.push(await entry(row));
+    return { limit: limit(), items };
+  }
   function tokenChain(id) {
     if (!isAsset(id) || id.endsWith(':native')) return null;
     const [slug, address] = id.split(':'), chain = registry.chains.get(slug);

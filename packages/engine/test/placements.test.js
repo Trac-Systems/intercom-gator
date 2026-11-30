@@ -368,7 +368,7 @@ for (const first of ['payment', 'focus']) test('overlapping leases remember the 
   await f.engine.focus.set(assetId, { hours: 720 });
   if (first === 'focus') assert.ok(await f.receive());
   assert.equal(f.intel.placements.state(assetId).keepUntil, paidUntil);
-  assert.equal(f.engine.focus.list().items[0].expiresAt, epoch + 30 * DAY);
+  assert.equal((await f.engine.focus.list()).items[0].expiresAt, epoch + 30 * DAY);
   const lease = f.store.reader.prepare('SELECT keepUntil FROM engine_placement_assets WHERE asset=?');
   assert.equal(lease.get(assetId).keepUntil, epoch + 30 * DAY);
   await f.engine.focus.set(assetId, { hours: 1 });
@@ -398,13 +398,13 @@ test('focus rejects unverified fungible identities before registration and coale
   assert.ok(!f.calls.some(c => c.params[0]?.to === contract));
   assert.deepEqual(f.store.listMarkets(), before);
   assert.equal(f.store.getPrice(assetId), undefined);
-  assert.equal(f.engine.focus.list().items[0].expiresAt, epoch + 2 * 3_600_000);
+  assert.equal((await f.engine.focus.list()).items[0].expiresAt, epoch + 2 * 3_600_000);
   assert.equal(f.sent.length, 0);
   f.store.close();
   f.open();
-  assert.equal(f.engine.focus.list().items[0].asset, assetId);
+  assert.equal((await f.engine.focus.list()).items[0].asset, assetId);
   f.time += 2 * 3_600_000;
-  assert.equal(f.engine.focus.list().items.length, 0);
+  assert.equal((await f.engine.focus.list()).items.length, 0);
   f.engine.focus.resize();
   assert.equal(f.store.reader.prepare('SELECT 1 FROM engine_placement_assets WHERE asset=?').get(assetId), undefined);
 });
@@ -416,14 +416,14 @@ test('focus enforces each profile cap, bounds renewals and releases pending veri
     f.engine.profile = profile;
     for (const id of ids.slice(0, cap)) await focus.set(id);
     await assert.rejects(focus.set(ids[cap]), e => e.status === 409);
-    assert.equal(focus.list().items.length, cap);
+    assert.equal((await focus.list()).items.length, cap);
     await assert.rejects(focus.set(ids[0], { hours: 721 }), e => e.status === 400);
     await focus.set(ids[0], { hours: 720 });
   }
   f.engine.profile = 'small';
   focus.resize();
-  assert.equal(focus.list().items.length, 5);
-  await focus.set(focus.list().items[0].asset, { remove: true });
+  assert.equal((await focus.list()).items.length, 5);
+  await focus.set((await focus.list()).items[0].asset, { remove: true });
   let release;
   const original = f.engine.rpc.publicOnly.call;
   f.engine.rpc.publicOnly.call = async (...args) => {
@@ -450,7 +450,7 @@ test('focused SPL mint reads its finalized total even before any price, leaving 
   // Run the queued supply task independently of the logo server and metadata jobs.
   f.store.writer.prepare("UPDATE engine_focus_tasks SET dueAt=? WHERE task<>'supply'").run(f.time + DAY);
   await f.engine.scheduler.jobs.get('focus:collect').run();
-  const covered = f.engine.focus.coverage(id);
+  const covered = await f.engine.focus.coverage(id);
   assert.equal(covered.totalSupplyKnown, true);
   assert.equal(covered.circulatingSupplyKnown, false);
   assert.equal(f.engine.registry.assets.get(id).totalSupply, 5);

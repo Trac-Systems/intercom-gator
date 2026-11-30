@@ -318,8 +318,11 @@ export function poolAnnouncementJob(engine) {
     LEFT JOIN engine_pool_announcements r ON r.chain=p.chain AND r.pool=p.pool AND r.tx=p.tx`
   const batchEnd = store.reader.prepare(`SELECT chain, pool FROM pools WHERE (chain,pool)>(:chain,:pool)
     ORDER BY chain, pool LIMIT 1 OFFSET ${ANNOUNCE_CHUNK - 1}`)
+  // Two statements: an upper bound inside `:end IS NULL OR …` cannot use the primary key, so every batch scanned
+  // (and checked) all pools after its start: 6-14 s per early batch on a 412k-pool node (11-30 profile).
   const batch = store.reader.prepare(`${select} WHERE (p.chain,p.pool)>(:chain,:pool)
-    AND (:endChain IS NULL OR (p.chain,p.pool)<=(:endChain,:endPool)) AND ${eligible}`)
+    AND (p.chain,p.pool)<=(:endChain,:endPool) AND ${eligible}`)
+  const tail = store.reader.prepare(`${select} WHERE (p.chain,p.pool)>(:chain,:pool) AND ${eligible}`)
   const fresh = store.reader.prepare(`${select} WHERE p.firstSeen>:since AND ${eligible}`)
   const one = store.reader.prepare(`${select} WHERE p.chain=:chain AND p.pool=:pool AND ${eligible}`)
   const params = time => ({ seeds, time, venues })
@@ -332,7 +335,8 @@ export function poolAnnouncementJob(engine) {
     let after = { chain: '', pool: '' }
     for (;;) {
       const end = batchEnd.get(after)
-      for (const row of batch.iterate({ ...args, ...after, endChain: end?.chain ?? null, endPool: end?.pool ?? null })) rows.push(row)
+      const rowsOf = end ? batch.iterate({ ...args, ...after, endChain: end.chain, endPool: end.pool }) : tail.iterate({ ...args, ...after })
+      for (const row of rowsOf) rows.push(row)
       if (!end) break
       after = end
       await new Promise(resolve => setImmediate(resolve))
