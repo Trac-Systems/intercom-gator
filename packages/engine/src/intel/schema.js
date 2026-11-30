@@ -1,3 +1,6 @@
+import { gzipSync, gunzipSync } from 'node:zlib';
+import { PROJECTION_COMPACT_MS } from '../../../store/src/deferred-writes.js';
+
 /** Pass these migrations to the shared market store when enabling persistent intel. */
 export const migrations = [{
   id: 'engine:intel-001',
@@ -18,6 +21,93 @@ export const migrations = [{
 }];
 
 const discoveryWrites = new WeakMap();
+const JOURNAL_ROWS = 32_768;
+
+function discoveryJournal(store, legacy) {
+  const { writer, deferred, onRollback } = store;
+  writer.exec(`CREATE TABLE IF NOT EXISTS intel_discovery_batches (
+    id INTEGER PRIMARY KEY, snapshot INTEGER NOT NULL, data BLOB NOT NULL
+  ) STRICT`);
+  const load = writer.prepare('SELECT snapshot,data FROM intel_discovery_batches ORDER BY id');
+  const first = writer.prepare('SELECT snapshot FROM intel_discovery_batches ORDER BY id LIMIT 1');
+  const append = writer.prepare('INSERT INTO intel_discovery_batches(snapshot,data) VALUES (?,?)');
+  const clear = writer.prepare('DELETE FROM intel_discovery_batches');
+  const saved = new Map(), pending = new Map();
+  if (!first.get()?.snapshot) for (const row of legacy.iterate()) saved.set(row.market, row);
+
+  function apply(rows, market, row) {
+    if (row === null) rows.delete(market);
+    else rows.set(market, row);
+  }
+  let journalRows = 0, started = performance.now(), keys;
+  for (const { data } of load.iterate()) {
+    const rows = JSON.parse(gunzipSync(data, { maxOutputLength: 16 * 1024 ** 2 }));
+    for (const [market, row] of rows) apply(saved, market, row);
+    journalRows += rows.length;
+  }
+
+  function current() {
+    const rows = new Map(saved);
+    for (const [market, row] of pending) apply(rows, market, row);
+    return rows;
+  }
+  function write(rows, snapshot) {
+    let frame = [];
+    for (const entry of rows) {
+      frame.push(entry);
+      if (frame.length === 128) {
+        append.run(Number(snapshot), gzipSync(JSON.stringify(frame), { level: 1 }));
+        frame = [];
+        snapshot = false;
+      }
+    }
+    if (frame.length || snapshot) append.run(Number(snapshot), gzipSync(JSON.stringify(frame), { level: 1 }));
+  }
+
+  let compacted = false;
+  const queued = deferred.group('market discoveries', () => {
+    if (!pending.size) return;
+    compacted = journalRows + pending.size >= JOURNAL_ROWS || performance.now() - started >= PROJECTION_COMPACT_MS;
+    onRollback(() => { compacted = false; });
+    if (compacted) {
+      clear.run();
+      write(current(), true);
+    } else write(pending, false);
+  }, () => {
+    for (const [market, row] of pending) {
+      if (saved.has(market) !== (row !== null)) keys = undefined;
+      apply(saved, market, row);
+    }
+    if (compacted) {
+      journalRows = 0;
+      started = performance.now();
+      compacted = false;
+    } else journalRows += pending.size;
+    pending.clear();
+  });
+  const dexKeys = () => keys ??= [...saved.keys()].filter(market => market > 'dex:' && market < 'dex;').sort();
+  return {
+    current,
+    hasPools: () => dexKeys().length > 0,
+    stage(market, row) {
+      const previous = pending.get(market);
+      if (row === null && !saved.has(market)) pending.delete(market);
+      else pending.set(market, row);
+      onRollback(() => previous === undefined ? pending.delete(market) : pending.set(market, previous));
+      if (!queued.get(1)) queued.set(1, true);
+    },
+    page(after) {
+      const keys = dexKeys();
+      let low = 0, high = keys.length;
+      while (low < high) {
+        const mid = (low + high) >>> 1;
+        if (keys[mid] <= after) low = mid + 1;
+        else high = mid;
+      }
+      return keys.slice(low, low + 32).map(market => saved.get(market));
+    },
+  };
+}
 
 /** Persist peer observations apart from the engine's locally resolved pool/market registry. */
 export function discoveryState(store) {
@@ -35,31 +125,32 @@ export function discoveryState(store) {
       seen.run({ firstSeen, market });
     }
   };
-  let pending = discoveryWrites.get(writer);
-  if (!pending && store.deferred) {
-    pending = store.deferred.group('market discoveries', write);
-    discoveryWrites.set(writer, pending);
+  let journal = discoveryWrites.get(writer);
+  if (!journal && store.deferred) {
+    journal = discoveryJournal(store, all);
+    discoveryWrites.set(writer, journal);
   }
+  const page = !journal && reader.prepare(`SELECT market,message,reporters FROM intel_discoveries
+    WHERE market>? AND market<'dex;' ORDER BY market LIMIT 32`);
+  const anyPool = !journal && reader.prepare("SELECT 1 FROM intel_discoveries WHERE market>'dex:' AND market<'dex;' LIMIT 1");
   const graduated = reader.prepare('SELECT 1 FROM intel_graduated WHERE asset=?');
   const graduate = writer.prepare('INSERT OR IGNORE INTO intel_graduated(asset,at) VALUES (?,?)');
   return {
     load() {
-      const rows = new Map(all.all().map(row => [row.market, row]));
-      for (const row of pending?.values() ?? []) {
-        if (row.message === undefined) rows.delete(row.market);
-        else rows.set(row.market, row);
-      }
-      return [...rows.values()].sort((a, b) => a.firstSeen - b.firstSeen ||
+      const rows = journal ? [...journal.current().values()] : all.all();
+      return rows.sort((a, b) => a.firstSeen - b.firstSeen ||
         (a.market < b.market ? -1 : Number(a.market !== b.market)))
         .map(r => ({ ...r, message: JSON.parse(r.message), reporters: JSON.parse(r.reporters) }));
     },
+    page: after => journal ? journal.page(after) : page.all(after),
+    hasPools: () => journal ? journal.hasPools() : !!anyPool.get(),
     save(row, evicted) {
       store.transaction(() => {
         const update = { market: row.market, firstSeen: row.firstSeen,
           message: JSON.stringify(row.message), reporters: JSON.stringify([...row.reporters]) };
-        if (pending) {
-          if (evicted) pending.set(evicted, { market: evicted });
-          pending.set(update.market, update);
+        if (journal) {
+          if (evicted) journal.stage(evicted, null);
+          journal.stage(update.market, update);
         } else {
           if (evicted) remove.run(evicted);
           write(update);

@@ -1,4 +1,5 @@
 import { keyPattern } from '../obs/index.js'
+import { discoveryState } from '../intel/schema.js'
 
 const CURSOR = 'dex-coverage/announcements'
 const MINUTE = 60_000
@@ -10,9 +11,7 @@ export class StoredDiscoveries {
     this.engine = engine
     const db = engine.store.reader
     if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='intel_discoveries'").get()) {
-      this.read = db.prepare(`SELECT market,message,reporters FROM intel_discoveries
-        WHERE market>? AND market<'dex;' ORDER BY market LIMIT 32`)
-      this.any = db.prepare("SELECT 1 FROM intel_discoveries WHERE market>'dex:' AND market<'dex;' LIMIT 1")
+      this.history = discoveryState(engine.store)
     }
     this.next = engine.store.getSetting(CURSOR)?.next ?? 0
   }
@@ -26,8 +25,8 @@ export class StoredDiscoveries {
 
   due() {
     const now = this.engine.clock()
-    if (!this.read || now < this.next) return false
-    if (this.any.get()) return true
+    if (!this.history || now < this.next) return false
+    if (this.history.hasPools()) return true
     this.next = now + MINUTE
     return false
   }
@@ -36,7 +35,7 @@ export class StoredDiscoveries {
     if (!this.due()) return
     const { store, hints, book, registry, clock, transport, dexCoverage } = this.engine
     const last = store.getSetting(CURSOR)?.market ?? 'dex:'
-    const page = this.read.all(last)
+    const page = this.history.page(last)
     let market = last
     for (const row of page) {
       market = row.market

@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { EventEmitter } from 'node:events';
+import { mkdtempSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { openStore } from '@gator/store';
 import { createIntel, createNewTokens, migrations } from '../../src/intel/index.js';
 import { DAY } from '../../src/intel/values.js';
 import { engineData } from '../../src/intel/market-data.js';
+import { discoveryState } from '../../src/intel/schema.js';
 
 const at = 100 * DAY, key = 'a'.repeat(64), other = 'b'.repeat(64);
 const a = '0x' + 'a'.repeat(40), b = '0x' + 'b'.repeat(40), p = '0x' + 'c'.repeat(40);
@@ -81,6 +86,36 @@ test('authenticated discovery votes and graduation survive recreation without mu
     metrics = {};
     assert.deepEqual(createNewTokens(options).list(), []);
   } finally { db.close(); }
+});
+
+test('durable discovery pages preserve legacy rows, coalesced votes and removals across restart', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'gator-discovery-'));
+  const file = join(dir, 'gator.db');
+  let store = openStore({ file, migrations });
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const legacy = 'dex:base:old', replacement = 'dex:base:new';
+  const vote = (market, reporters) => ({ market, firstSeen: at, message: poolMessage, reporters: new Set(reporters) });
+  discoveryState(store).save(vote(legacy, [key]));
+  store.close();
+
+  store = openStore({ file, migrations, segmented: true });
+  const state = discoveryState(store);
+  assert.throws(() => store.transaction(() => {
+    state.save(vote(replacement, [other]), legacy);
+    throw new Error('aborted');
+  }), /aborted/);
+  assert.deepEqual(state.load().map(row => row.market), [legacy]);
+  store.writer.exec('PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE)');
+  state.save(vote(replacement, [other]), legacy);
+  state.save(vote(replacement, [other, key]));
+  assert.deepEqual(state.page('dex:').map(row => row.market), [legacy]);
+  store.flushObservations();
+  assert.ok(statSync(file + '-wal').size < 32 * 1024);
+  assert.deepEqual(state.page('dex:').map(row => row.market), [replacement]);
+  store.close();
+
+  store = openStore({ file, migrations, segmented: true });
+  assert.deepEqual(discoveryState(store).load().map(row => [row.market, row.reporters]), [[replacement, [other, key]]]);
 });
 
 test('Solana directory discoveries retain case-sensitive mints without an on-chain transaction ID', () => {
