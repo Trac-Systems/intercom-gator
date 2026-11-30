@@ -131,6 +131,28 @@ test('discovery queries keep earliest times and page new pools in stable order',
   assert.equal(s.newListings({ to: 8 })[0].firstSeen, 7);
 });
 
+test('confirming legacy pools leaves their time indexes clean', t => {
+  const s = fixture(t);
+  const address = n => '0x' + n.toString(16).padStart(40, '0');
+  const pool = i => ({ chain: 'eth', pool: address(i), dex: 'fixture', kind: 'v2',
+    token0: address(i), token1: address(5000), firstSeen: 1000 + i });
+  s.transaction(() => {
+    for (let i = 0; i < 4096; i++) s.upsertPool(pool(i));
+  });
+  s.writer.exec('PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE)');
+  s.transaction(() => {
+    for (let i = 0; i < 4096; i += 8) {
+      const row = pool(i);
+      s.upsertPool({ ...row, block: 5_000_000 + i, firstSeen: row.firstSeen + 86_400_000 });
+    }
+  });
+  assert.ok(statSync(s.file + '-wal').size < 800 * 1024);
+  assert.equal(s.writer.prepare('SELECT count(*) AS n FROM pools WHERE block IS NOT NULL').get().n, 512);
+  assert.equal(s.newPools({ to: 1001 })[0].firstSeen, 1000);
+  s.upsertPool({ ...pool(0), firstSeen: 999 });
+  assert.equal(s.newPools({ to: 1000 })[0].block, 5_000_000);
+});
+
 test('trust, local state and engine snapshots round-trip through the reader', t => {
   const s = fixture(t);
   seed(s);

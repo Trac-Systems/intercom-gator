@@ -3,15 +3,17 @@ import { decimal, decoded, encode, integer, page, timeRange } from './values.js'
 /** Access the discovery feed, trust records, local user state and engine snapshots.
  * @param {import('./database.js').StoreDatabase} db */
 export function recordAccessors({ writer, reader, deferred }) {
-  const pool = writer.prepare(`INSERT INTO pools(chain,pool,dex,kind,token0,token1,block,tx,firstSeen,liquidity)
+  const poolWrite = earlier => writer.prepare(`INSERT INTO pools(chain,pool,dex,kind,token0,token1,block,tx,firstSeen,liquidity)
     VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(chain,pool) DO UPDATE SET
     dex=excluded.dex, kind=coalesce(excluded.kind,kind), token0=excluded.token0, token1=excluded.token1,
     block=coalesce(excluded.block,block), tx=coalesce(excluded.tx,tx),
-    firstSeen=min(firstSeen,excluded.firstSeen), liquidity=coalesce(excluded.liquidity,liquidity)
-    WHERE (dex,kind,token0,token1,block,tx,firstSeen,liquidity)
+    ${earlier ? 'firstSeen=excluded.firstSeen,' : ''} liquidity=coalesce(excluded.liquidity,liquidity)
+    WHERE (dex,kind,token0,token1,block,tx,${earlier ? 'firstSeen,' : ''}liquidity)
       IS NOT (excluded.dex,coalesce(excluded.kind,kind),excluded.token0,excluded.token1,
-        coalesce(excluded.block,block),coalesce(excluded.tx,tx),min(firstSeen,excluded.firstSeen),
+        coalesce(excluded.block,block),coalesce(excluded.tx,tx),${earlier ? 'excluded.firstSeen,' : ''}
         coalesce(excluded.liquidity,liquidity))`);
+  const pool = poolWrite(false), earlierPool = poolWrite(true);
+  const poolFirstSeen = writer.prepare('SELECT firstSeen FROM pools WHERE chain=? AND pool=?');
   const listing = writer.prepare(`INSERT INTO listings(exchange,symbol,firstSeen) VALUES (?,?,?) ON CONFLICT(exchange,symbol)
     DO UPDATE SET firstSeen=excluded.firstSeen WHERE excluded.firstSeen<firstSeen`);
   const listListings = reader.prepare(`SELECT * FROM listings WHERE firstSeen >= ? AND firstSeen < ?
@@ -61,7 +63,10 @@ export function recordAccessors({ writer, reader, deferred }) {
 
   return {
     upsertPool({ chain, pool: address, dex, kind = null, token0, token1, block = null, tx = null, firstSeen, liquidity = null }) {
-      pool.run(chain, address, dex, kind, token0, token1, block, tx, integer(firstSeen, 'firstSeen'), liquidity);
+      const at = integer(firstSeen, 'firstSeen');
+      // Confirming a pool can change its metadata without touching either time index.
+      const write = at < (poolFirstSeen.get(chain, address)?.firstSeen ?? at) ? earlierPool : pool;
+      write.run(chain, address, dex, kind, token0, token1, block, tx, at, liquidity);
     },
     newPools({ chain, ...options } = {}) {
       const where = chain == null ? '' : ' AND chain=?';
