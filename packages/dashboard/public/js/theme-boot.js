@@ -6,9 +6,10 @@
   var t = (q === 'dark' || q === 'light') ? q : (saved || sys);
   document.documentElement.setAttribute('data-theme', t);
   document.documentElement.setAttribute('data-theme-src', (q === 'dark' || q === 'light') ? 'url' : saved ? 'user' : 'system');
-  // Left nav collapsed to icons by the owner (lib/navpref.js).
+  // Left nav: the owner's collapse/expand choice (lib/navpref.js), else the icon rail below 1560 px.
   var nav = null; try { nav = localStorage.getItem('gator-nav'); } catch (e) {}
-  if (nav === 'min') document.documentElement.setAttribute('data-nav', 'min');
+  var rail = nav === 'min' || (nav !== 'full' && !!window.matchMedia && matchMedia('(max-width:1559px)').matches);
+  document.documentElement.setAttribute('data-nav', rail ? 'rail' : 'full');
   // Inside AgentHub (or any frame) the hub shows the Gator icon and name: hide the page's own logo.
   var framed = true; try { framed = window.top !== window.self; } catch (e) {}
   if (framed) document.documentElement.classList.add('embedded');

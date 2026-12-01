@@ -103,7 +103,7 @@ sub{font-size:.68em;vertical-align:-.28em;line-height:0;font-weight:inherit}
 @media (prefers-reduced-motion:reduce){.lg>img{transition:none}}
 
 /* ---------- layout ---------- */
-.app{display:grid;grid-template-columns:236px minmax(0,1fr) 364px;grid-template-areas:"nav top side" "nav main side";grid-template-rows:auto 1fr;max-width:1560px;margin:0 auto;min-height:100vh}
+.app{--nav-w:236px;--side-w:364px;display:grid;grid-template-columns:var(--nav-w) minmax(0,1fr) var(--side-w);grid-template-areas:"nav top side" "nav main side";grid-template-rows:auto 1fr;max-width:1560px;margin:0 auto;min-height:100vh}
 .nav{grid-area:nav;position:sticky;top:0;height:100vh;display:flex;flex-direction:column;padding:22px 16px 18px 20px;border-right:1px solid var(--rule)}
 .top{grid-area:top;position:sticky;top:0;z-index:30;background:var(--bg);display:flex;align-items:center;gap:12px;padding:14px 32px;border-bottom:1px solid var(--rule)}
 main{grid-area:main;min-width:0;padding:0 32px 28px}
@@ -419,15 +419,10 @@ font-size:15px;line-height:22px;font-weight:450}
 
 /* The full nav (236 px) and side column (364 px) leave the middle column 896 px only from 1560 px on. Between 1280 and
    1559 px they squeezed it to 616-895 px: the market table lost its right columns and the hero figures overlapped. The
-   compact frame (icon nav, 300 px side) therefore runs up to 1559 px; the column rules below stay at 1279 px. */
+   compact frame (icon nav, 300 px side) therefore runs up to 1559 px; the column rules below stay at 1279 px.
+   The icon rail itself is <html data-nav="rail"> (app.css): below 1560 px unless the owner expanded the nav. */
 @media (max-width:1559px){
-  .app{grid-template-columns:72px minmax(0,1fr) 300px}
-  .nav{padding:20px 12px 16px;align-items:center}
-  .nav .word,.navlist .lbl,.navlist .cnt,.me b,.me .key,.me span,.me .more{display:none}
-  .brand{padding:0}
-  .navlist{margin-top:30px}
-  .navlist button{padding:10px 12px;justify-content:center}
-  .me{display:block;padding:12px 0 0;border:0}
+  .app{--side-w:300px}
   .side{padding:14px 18px 32px}
   main,.top{padding-left:24px;padding-right:24px}
   .pulse{margin:0 -24px}

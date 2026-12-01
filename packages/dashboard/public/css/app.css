@@ -4,7 +4,7 @@
 /* ---------- shell ---------- */
 .skip{position:absolute;left:12px;top:-60px;z-index:200;background:var(--ink);color:var(--bg);padding:8px 14px;font-weight:620;transition:top var(--t) var(--ease)}
 .skip:focus{top:10px}
-.app.wide{grid-template-columns:236px minmax(0,1fr);grid-template-areas:"nav top" "nav main"}
+.app.wide{grid-template-columns:var(--nav-w) minmax(0,1fr);grid-template-areas:"nav top" "nav main"}
 .app.wide .side{display:none}
 .app.wide main{max-width:980px}
 main:focus{outline:none}
@@ -343,32 +343,37 @@ tr:hover td .rm,td .rm:focus-visible{opacity:1}
 @media (prefers-reduced-motion:reduce){.look-dot.run::before{animation:none}}
 
 /* ---------- medium ---------- */
-/* Same compact nav as keyprint.css up to 1559 px, so the nav does not change look between pages. */
-@media (max-width:1559px){.app.wide{grid-template-columns:72px minmax(0,1fr)}}
 @media (max-width:1279px){
   .tk-price{grid-template-columns:1fr}
   .tk-stats{justify-content:flex-start}
   .rowset{grid-template-columns:170px minmax(0,1fr)}
 }
-/* ---------- nav collapsed by the owner ---------- */
-/* From 1560 px the nav has labels and a Collapse button; collapsed it is the same 72 px icon rail as below 1560 px
-   and the page drops its 1560 px cap, so main takes the freed width (and all of a wide screen or embedding frame).
-   Form pages (.app.wide: settings, errors) keep their 980 px reading width. */
-.navtog{display:none}
-@media (min-width:1560px){
-  .navtog{margin-top:auto;display:flex;align-items:center;gap:13px;width:100%;padding:9px 12px 9px 10px;font-size:14px;font-weight:500;color:var(--ink3);transition:background var(--t) var(--ease),color var(--t) var(--ease)}
-  .navtog:hover{color:var(--ink);background:var(--s2)}
-  .navtog:focus-visible{outline:2px solid var(--acc);outline-offset:-2px}
-  .navtog+.me{margin-top:12px}
-  :root[data-nav=min] .app{grid-template-columns:72px minmax(0,1fr) 364px;max-width:none}
-  :root[data-nav=min] .app.wide{grid-template-columns:72px minmax(0,1fr)}
-  :root[data-nav=min] .nav{padding:20px 12px 16px;align-items:center}
-  :root[data-nav=min] :is(.nav .word,.navlist .lbl,.navlist .cnt,.me b,.me .key,.me span,.me .more,.navtog .lbl){display:none}
-  :root[data-nav=min] .brand{padding:0}
-  :root[data-nav=min] .navlist{margin-top:30px}
-  :root[data-nav=min] .navtog{width:auto;padding:10px 12px;justify-content:center}
-  :root[data-nav=min] .navtog .i{transform:rotate(180deg)}
-  :root[data-nav=min] .me{display:block;padding:12px 0 0;border:0}
+/* ---------- nav: labels or icon rail ---------- */
+/* theme-boot.js and main.js set <html data-nav="rail|full">: the owner's Collapse/Expand choice (lib/navpref.js),
+   else the 72 px rail below 1560 px and labels from 1560 px. The button shows wherever there is a left nav (from
+   1000 px). With the rail from 1560 px the page drops its 1560 px cap, so main takes the freed width (and all of a wide
+   screen or embedding frame). Below 1280 px an expanded nav hides the side column so main keeps its room. Form pages
+   (.app.wide: settings, errors) keep their 980 px reading width. */
+.navtog{margin-top:auto;display:flex;align-items:center;gap:13px;width:100%;padding:9px 12px 9px 10px;font-size:14px;font-weight:500;color:var(--ink3);transition:background var(--t) var(--ease),color var(--t) var(--ease)}
+.navtog:hover{color:var(--ink);background:var(--s2)}
+.navtog:focus-visible{outline:2px solid var(--acc);outline-offset:-2px}
+.navtog+.me{margin-top:12px}
+@media (min-width:1000px){
+  :root[data-nav=rail] .app{--nav-w:72px}
+  :root[data-nav=rail] .nav{padding:20px 12px 16px;align-items:center}
+  :root[data-nav=rail] :is(.nav .word,.navlist .lbl,.navlist .cnt,.me b,.me .key,.me span,.me .more,.navtog .lbl){display:none}
+  :root[data-nav=rail] .brand{padding:0}
+  :root[data-nav=rail] .navlist{margin-top:30px}
+  :root[data-nav=rail] .navlist button{padding:10px 12px;justify-content:center}
+  :root[data-nav=rail] .navtog{width:auto;padding:10px 12px;justify-content:center}
+  :root[data-nav=rail] .navtog .i{transform:rotate(180deg)}
+  :root[data-nav=rail] .me{display:block;padding:12px 0 0;border:0}
+  :root[data-nav=rail] .navtog+.me{margin-top:4px}
+}
+@media (min-width:1560px){:root[data-nav=rail] .app{max-width:none}}
+@media (min-width:1000px) and (max-width:1279px){
+  :root[data-nav=full] .app{grid-template-columns:var(--nav-w) minmax(0,1fr);grid-template-areas:"nav top" "nav main"}
+  :root[data-nav=full] .app>.side{display:none}
 }
 /* ---------- phone ---------- */
 @media (max-width:999px){

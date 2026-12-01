@@ -9,7 +9,7 @@ import { tokMark } from './lib/logo.js';
 import { tickers } from './lib/text.js';
 import { icon, ch24, loadingHTML, errorHTML, flagPop, tokId } from './ui/components.js';
 import { ribbon } from './ui/ribbon.js';
-import { navCollapsed, saveNavCollapsed, navToggleAttrs } from './lib/navpref.js';
+import { readNavPref, saveNavPref, navMode, flipNav, navToggleAttrs, RAIL_QUERY } from './lib/navpref.js';
 
 import markets from './views/markets.js';
 import token from './views/token.js';
@@ -407,16 +407,20 @@ document.addEventListener('keydown', (e) => {
 });
 
 /* ---------------- nav collapse ---------------- */
-// From 1560 px the nav shows labels; the owner may collapse it to icons there (below 1560 px it is icons anyway,
-// below 1000 px it moves to the top bar and bottom bar). The freed width goes to the page.
+// The owner may collapse the nav to icons or expand it to labels at every width with a left nav (from 1000 px);
+// without a choice it shows labels from 1560 px and icons below. The freed width goes to the page.
 function storage() { try { return localStorage; } catch { return undefined; } }
-function setNav(collapsed) {
-  if (collapsed) document.documentElement.setAttribute('data-nav', 'min');
-  else document.documentElement.removeAttribute('data-nav');
-  const b = $('#navtog'), a = navToggleAttrs(collapsed);
+const railMq = matchMedia(RAIL_QUERY);
+function setNav() {
+  const mode = navMode(readNavPref(storage()), railMq.matches);
+  document.documentElement.setAttribute('data-nav', mode);
+  const b = $('#navtog'), a = navToggleAttrs(mode === 'rail');
   if (b) { b.setAttribute('aria-expanded', a.expanded); b.setAttribute('aria-label', a.label); b.title = a.title; }
+  const l = b?.querySelector('.lbl');
+  if (l) l.textContent = mode === 'rail' ? 'Expand' : 'Collapse';
 }
-setNav(navCollapsed(storage()));
+setNav();
+railMq.addEventListener('change', () => { setNav(); requestAnimationFrame(() => { if (cur?.v.onResize) cur.v.onResize(ctx); placeInd(); }); });
 
 /* ---------------- clicks ---------------- */
 document.addEventListener('click', async (e) => {
@@ -425,8 +429,7 @@ document.addEventListener('click', async (e) => {
   if (popFor && !popEl.contains(t) && !popFor.contains(t)) closePop();
   if (!t.closest('.search')) closeSR();
   if ((el = t.closest('#navtog'))) {
-    const on = document.documentElement.getAttribute('data-nav') !== 'min';
-    saveNavCollapsed(storage(), on); setNav(on); hideTip();
+    saveNavPref(storage(), flipNav(document.documentElement.getAttribute('data-nav') === 'rail' ? 'rail' : 'full')); setNav(); hideTip();
     requestAnimationFrame(() => { if (cur?.v.onResize) cur.v.onResize(ctx); placeInd(); });
     return;
   }
