@@ -588,7 +588,8 @@ export function pruneAccessors({ writer, transaction, profile: defaultProfile, c
       hooks.add(fn);
       return () => hooks.delete(fn);
     },
-    prune({ now = Date.now(), profile = defaultProfile, capBytes } = {}) {
+    // sync: finish every step before returning (the default runs in short slices and resolves result.done).
+    prune({ now = Date.now(), profile = defaultProfile, capBytes, sync = false } = {}) {
       integer(now, 'now');
       const limits = limitsFor(profile);
       const targetBytes = ceiling = limits.storeBudgetMB * 1024 ** 2;
@@ -596,7 +597,10 @@ export function pruneAccessors({ writer, transaction, profile: defaultProfile, c
         const result = resultAt(targetBytes);
         const queued = maintenance.enqueue('hourly',
           hourlySteps(now, profile, limits, targetBytes, capBytes ?? targetBytes, result), result, true);
-        if (queued === result) finish(result, targetBytes);
+        if (sync) {
+          maintenance.drain('hourly');
+          finish(queued, targetBytes);
+        } else if (queued === result) finish(result, targetBytes);
         return queued;
       }
       const steadyTarget = Math.min(targetBytes, STEADY_BYTES);

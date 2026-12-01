@@ -72,7 +72,7 @@ test('the in-memory latest rows always equal engine_latest joined to obs', async
   // The 24 h prune deletes rows older than a day; the mirror drops the same rows.
   advance(DAY + 60_000)
   engine.publish([row(eth, 3_100)])
-  store.prune({ now: now() })
+  store.prune({ sync: true, now: now() })
   same('after the prune')
   assert.equal(book.latest.has(btc.id), false)
 

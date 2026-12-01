@@ -130,7 +130,7 @@ test('the hourly prune forgets idle membership, preserves local interests and re
   // An unconvertible observation still protects the asset after raw history rolls off.
   write(registry.cex('spot', 'RAW', 'EUR').id)
   advance(day)
-  store.prune({ now: start + 7 * day })
+  store.prune({ sync: true, now: start + 7 * day })
   const all = () => queries.markets({ include: 'hidden' }).map(r => r.symbol)
   assert.deepEqual(all(), ['WATCH', 'HELD', 'ALERT', 'RAW'])
   assert.deepEqual(queries.markets({ tab: 'watch' }).map(r => r.visibility), ['stale'])

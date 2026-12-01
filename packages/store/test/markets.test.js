@@ -306,7 +306,7 @@ test('retention seeds existing databases from price and raw source times without
   const store = open();
   store.trackMarketActivity(() => now, store.onPrune);
   assert.equal(store.getAsset('test:fresh').visibility, 'unconfirmed');
-  store.prune({ now });
+  store.prune({ sync: true, now });
   assert.deepEqual(store.listMarkets({ include: 'hidden' }).map(r => r.id), ['test:fresh', 'test:never']);
   assert.equal(store.getAsset('test:priced').price, '1');
 });

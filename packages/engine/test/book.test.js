@@ -459,7 +459,7 @@ test('exact checked receipts survive head refresh, age pruning and byte pressure
   write(ownKey,now,'300')
   assert.equal(book.refresh().get('a:native').price, 300)
   now += 3 * 3_600_000
-  store.prune({ now })
+  store.prune({ sync: true, now })
   assert.equal(book.refresh().get('a:native').why.stale, true)
   const preserved = store.reader.prepare(`SELECT obsId AS id FROM engine_latest UNION SELECT obsId FROM engine_checks
     UNION SELECT localId FROM engine_spot_checks`).all().map(r=>r.id)
@@ -502,7 +502,7 @@ test('byte pressure preserves late claim comparisons without advancing the sourc
   assert.ok(store.reader.prepare('SELECT 1 FROM obs WHERE id=?').get(pinned.localId))
   assert.equal(store.reader.prepare('SELECT srcTs FROM engine_latest WHERE reporter=?').get(ownKey).srcTs,now)
   now += 3*3_600_000
-  store.prune({now})
+  store.prune({ sync: true, now})
   assert.equal(store.reader.prepare('SELECT count(*) n FROM store_obs_comparisons').get().n,0)
 });
 

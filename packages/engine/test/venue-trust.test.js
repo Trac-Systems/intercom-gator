@@ -133,7 +133,7 @@ test('DEX rows display registry chain names and retain their venue ID across dep
 
 test('volume history samples without exchange reads, keeps one row per UTC hour and compares the exact day-old hour', t => {
   const f = fixture(t)
-  const sample = () => f.store.prune({ now: f.clock() })
+  const sample = () => f.store.prune({ sync: true, now: f.clock() })
   const history = () => f.store.reader.prepare('SELECT hour,volume FROM engine_venue_volume ORDER BY hour').all()
   f.observe('venue', 'A', { usd: null, baseVolume: 2 })
   sample()
@@ -175,7 +175,7 @@ test('a venue with no remaining volume observation has unknown volume change', t
   f.observe('venue', 'A', { usd: 100 })
   assert.equal(f.venue().volume24h, 100)
   f.advance(24 * HOUR + 1000)
-  f.store.prune({ now: f.clock() })
+  f.store.prune({ sync: true, now: f.clock() })
   assert.equal(f.venue().change24h, null)
 })
 
@@ -191,7 +191,7 @@ test('turnover in unresolved bases is reported apart and does not rank the venue
   assert.equal(row.volume24h, 100)
   assert.equal(row.unresolvedVolume24h, 34_000_000_000)
   assert.equal(row.trustWhy.freshness, 2)
-  f.store.prune({ now: f.clock() })
+  f.store.prune({ sync: true, now: f.clock() })
   assert.equal(f.store.reader.prepare("SELECT volume FROM engine_venue_volume WHERE venue='venue'").get().volume, 100)
 })
 
@@ -199,6 +199,6 @@ test('legacy markets without a venue cannot prevent hourly maintenance', t => {
   const f = fixture(t)
   f.registry.register({ id: 'legacy-market', kind: 'cex', base: 'A:native', quote: 'fiat:USD' })
   f.observe('venue', 'B')
-  f.store.prune({ now: f.clock() })
+  f.store.prune({ sync: true, now: f.clock() })
   assert.deepEqual(f.queries.exchanges().map(row => row.id), ['venue'])
 })

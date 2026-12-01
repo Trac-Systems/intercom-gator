@@ -97,7 +97,7 @@ test('legacy receipt totals migrate once and a large old database shrinks in bou
   assert.ok(oldIndex.get());
   const size = () => s.reader.prepare('PRAGMA page_count').get().page_count;
   const before = size();
-  const first = s.prune({ now });
+  const first = s.prune({ sync: true, now });
   assert.ok(first.obs > 0 && first.obs <= 64, 'the cold legacy index starts with a small deletion batch');
   // Incremental vacuum can also remove a pointer-map page per ~819 data pages.
   assert.ok(before - size() <= 1026);
@@ -105,7 +105,7 @@ test('legacy receipt totals migrate once and a large old database shrinks in bou
   assert.equal(remaining, 9000 - first.obs);
   for (let i = 0; i < 12; i++) {
     const previous = size();
-    s.prune({ now });
+    s.prune({ sync: true, now });
     assert.ok(previous - size() <= 1026);
   }
   s.writer.exec('PRAGMA wal_checkpoint(TRUNCATE)');
@@ -143,7 +143,7 @@ test('shared archives retain exact evidence across reopen and release space afte
     assert.deepEqual([found.srcTs,found.price,found.ask],[ts,String(ts),String(ts+1)]);
   }
   assert.equal(s.insertObservations([src(40,15)]),0);
-  assert.equal(s.prune({now: 4*3_600_000}).obs,32);
+  assert.equal(s.prune({ sync: true, now: 4*3_600_000}).obs,32);
   for (const table of ['store_obs_archive','store_obs_slice','store_obs_pending']) {
     assert.equal(s.reader.prepare('SELECT count(*) n FROM '+table).get().n,0);
   }

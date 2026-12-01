@@ -63,7 +63,7 @@ test('burst frames share a sealed file and expiry unlinks it while retaining the
   now += RAW_AGE + 60_000;
   const wal = () => statSync(s.file + '-wal').size;
   const before = wal();
-  s.prune({ now });
+  s.prune({ sync: true, now });
   assert.deepEqual(readdirSync(evidenceDir), []);
   assert.ok(wal() - before < 64 * 1024, 'expiry only needs to persist the surviving latest quote');
   assert.equal(s.nearestObservation(market, 'self', 100_001, 0), undefined);
@@ -369,7 +369,7 @@ test('packed venue candle history merges late samples and expires partial packs 
   s.close();
   s = open(options);
   assert.deepEqual(get(), merged);
-  s.prune({ now: start + (90 * 24 + 35) * hour });
+  s.prune({ sync: true, now: start + (90 * 24 + 35) * hour });
   const visible = s.candles({ asset, tf: '1h' });
   assert.equal(visible.length, 61);
   assert.equal(visible[0].ts, start + 35 * hour);

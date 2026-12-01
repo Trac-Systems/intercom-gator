@@ -34,7 +34,7 @@ test('retention windows preserve boundary buckets, daily history and official po
   observe(s, times);
   const post = s.writer.prepare('INSERT INTO posts(ts,channel) VALUES (?,?)');
   for (const [ts, channel] of [[0, 'soc/official'], [70 * day - 1, 'soc/u/key'], [70 * day, 'soc/u/key']]) post.run(ts, channel);
-  const result = s.prune({ now });
+  const result = s.prune({ sync: true, now });
   assert.equal(result.posts, 1);
   assert.equal(result.obs, 4);
   assert.equal(result.candles, 6);
@@ -46,7 +46,7 @@ test('retention windows preserve boundary buckets, daily history and official po
   assert.deepEqual(ts('1d'), times);
   assert.equal(s.insertObservations([observation(0)]), 0);
   assert.equal(s.candles({ asset: 'test:one', tf: '1d' })[0].samples, 1);
-  assert.equal(s.prune({ now: now - 1 }).candles, 0);
+  assert.equal(s.prune({ sync: true, now: now - 1 }).candles, 0);
   assert.equal(s.insertObservations([observation(99 * day - 1)]), 0);
 });
 
@@ -97,7 +97,7 @@ test('a daemon prunes legacy candles in bounded transactions and resumes after r
   const options = { segmented: true, clock: () => now };
   let upgraded = open(options);
   upgraded.writer.exec('PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE)');
-  assert.equal(upgraded.prune({ now }).candles, 512);
+  assert.equal(upgraded.prune({ sync: true, now }).candles, 512);
   assert.ok(statSync(upgraded.file + '-wal').size < 256 * 1024);
   const count = () => upgraded.writer.prepare("SELECT count(*) AS n FROM candles WHERE asset='test:one' AND tf='1m'").get().n;
   assert.equal(count(), 129);
@@ -130,14 +130,14 @@ test('small retains its top kept-asset histories by views plus watched and held 
     s.setHolding({ asset: 'test:' + (K + 1), amount: '1' });
     s.setHolding({ asset: 'test:' + (K + 1), amount: '0' });
   });
-  assert.equal(s.prune({ now: day, profile: 'normal' }).candles, 0);
-  assert.equal(s.prune({ now: day, profile: 'small' }).candles, 2);
+  assert.equal(s.prune({ sync: true, now: day, profile: 'normal' }).candles, 0);
+  assert.equal(s.prune({ sync: true, now: day, profile: 'small' }).candles, 2);
   const hasDaily = rank => s.candles({ asset: 'test:' + rank, tf: '1d' }).length;
   assert.deepEqual([K - 1, K, K + 1, K + 2, K + 3, K + 4].map(hasDaily), [1,0,0,1,1,1]);
   assert.equal(s.getPrice('test:' + K).price, '3');
   assert.equal(s.getAsset('test:' + (K + 1)).rank, K + 1);
   s.unwatch('test:' + (K + 3));
-  assert.equal(s.prune({ now: day }).candles, 1);
+  assert.equal(s.prune({ sync: true, now: day }).candles, 1);
 });
 
 test('a throwing package pruning hook rolls back every expiry, including the ingest floor', t => {
@@ -152,11 +152,11 @@ test('a throwing package pruning hook rolls back every expiry, including the ing
     assert.equal(writer.prepare('SELECT count(*) AS n FROM posts').get().n, 0);
     throw new Error('try later');
   });
-  assert.throws(() => s.prune({ now: 31 * day }), /try later/);
+  assert.throws(() => s.prune({ sync: true, now: 31 * day }), /try later/);
   assert.equal(s.reader.prepare('SELECT count(*) AS n FROM posts').get().n, 1);
   assert.equal(s.insertObservations([observation(2)]), 1);
   unsubscribe();
-  assert.equal(s.prune({ now: 31 * day }).obs, 1);
+  assert.equal(s.prune({ sync: true, now: 31 * day }).obs, 1);
 });
 
 test('byte pressure expires raw data before unpinned history and reports protected usage', t => {

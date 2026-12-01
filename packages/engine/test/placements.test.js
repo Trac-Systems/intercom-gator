@@ -102,12 +102,12 @@ test('a live preimage adopts the exact token, queues public metadata, and retain
   f.open();
   await f.intel.start();
   await f.intel.settled();
-  f.store.prune({ now: f.time });
+  f.store.prune({ sync: true, now: f.time });
   assert.ok(f.engine.registry.assets.has(assetId));
   assert.deepEqual(f.intel.placements.state(assetId), { keepUntil: placement.keepUntil, active: null });
   assert.ok(f.engine.search(token).some(t => t.id === assetId));
   f.time++;
-  f.store.prune({ now: f.time });
+  f.store.prune({ sync: true, now: f.time });
   assert.equal(f.intel.placements.state(assetId), null);
   assert.equal(f.engine.search(token).length, 0);
 });

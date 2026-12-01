@@ -73,6 +73,20 @@ export function pruneSlices() {
       else schedule(1);
       return result;
     },
+    /** Run one queued job to completion now (tests and callers that need the finished result). */
+    drain(kind) {
+      const job = jobs.get(kind);
+      if (!job) return;
+      try {
+        while (!job.steps.next().done) {}
+      } catch (error) {
+        jobs.delete(kind);
+        job.reject(error);
+        throw error;
+      }
+      jobs.delete(kind);
+      job.resolve();
+    },
     close() {
       closed = true;
       clearTimeout(timer);
