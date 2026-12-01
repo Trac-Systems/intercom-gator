@@ -1,6 +1,6 @@
 {
   "name": "@gator/social-addon",
-  "version": "0.1.41",
+  "version": "0.1.42",
   "private": true,
   "description": "gator-social: the shared social layer as a standalone program next to any app's agent",
   "type": "module",
@@ -21,10 +21,10 @@
   },
   "license": "MIT",
   "dependencies": {
-    "@gator/bundle": "0.1.41",
-    "@gator/net": "0.1.41",
-    "@gator/social": "0.1.41",
-    "@gator/store": "0.1.41"
+    "@gator/bundle": "0.1.42",
+    "@gator/net": "0.1.42",
+    "@gator/social": "0.1.42",
+    "@gator/store": "0.1.42"
   },
   "devDependencies": {
     "ws": "8.23.0"
