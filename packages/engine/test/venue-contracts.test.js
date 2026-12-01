@@ -4,6 +4,7 @@ import { EventEmitter } from 'node:events'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { gzipSync, gunzipSync } from 'node:zlib'
 import { loadBundle } from '@gator/bundle'
 import { openStore } from '@gator/store'
 import { Engine, migrations } from '../src/index.js'
@@ -223,6 +224,61 @@ test('a pair missing before restart still needs a fresh directory when it return
   } finally {
     await again.engine.stop()
   }
+})
+
+test('the first Bitget job binds a sole liquid deployment and checkpoints the stock cohort after restart', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'gator-bitget-restart-'))
+  const file = join(dir, 'gator.db')
+  let now = 1_800_000_000_000, store, engine
+  t.after(async () => {
+    try { await engine?.stop(); store?.close() }
+    finally { rmSync(dir, { recursive: true, force: true }) }
+  })
+
+  const labels = ['RGATOR', 'RLOCAL', 'RANOTHER'], readAt = now - 60_000
+  const tickerUrl = 'https://api.bitget.com/api/v2/spot/market/tickers'
+  const symbol = label => label + 'USDT'
+  const market = label => 'cex:bitget:' + label + '-USDT'
+  const fetch = async url => {
+    now += 150
+    const data = url === tickerUrl ? labels.map(label => ({ symbol: symbol(label), lastPr: '2', baseVolume: '100',
+      quoteVolume: '200', bidPr: '1.99', askPr: '2.01', ts: String(now) }))
+      : labels.map(label => ({ symbol: symbol(label), baseCoin: 'r' + label.slice(1), quoteCoin: 'USDT',
+        status: 'online', areaSymbol: 'yes' }))
+    assert.ok(url === tickerUrl || url === 'https://api.bitget.com/api/v2/spot/public/symbols')
+    return Response.json({ code: '00000', data })
+  }
+  const open = () => {
+    store = openStore({ file, migrations, profile: 'small', segmented: true, clock: () => now })
+    return new Engine({ bundle: loadBundle(), store, transport: new Transport(), clock: () => now,
+      backgroundJobs: ['cex:bitget'], rpcConfig: { fetch }, patches: { patchFeed: false } })
+  }
+  const seed = open(), { registry } = seed
+  const addresses = [A, B, '0x' + '56'.repeat(20)]
+  const assets = addresses.map(address => registry.registerToken('arbitrum', address, { decimals: 18 }).id)
+  const other = registry.registerToken('polygon', '0x' + '78'.repeat(20), { decimals: 18 }).id
+  registry.pool({ chain: 'arbitrum', pool: '0x' + 'ab'.repeat(20), token0: A, token1: B, dex: 'test',
+    kind: 'v2', firstSeen: now, liquidity: 10_000 })
+  const directory = labels.map((label, i) => [label, i === 0 ? [assets[i], other] : [assets[i]]])
+  for (const label of labels) registry.cex('bitget', label, 'USDT', symbol(label))
+  store.setSetting('engine-cex-contracts/bitget', labels)
+  store.setSetting('engine-cex-baseline/bitget', true)
+  const reader = registry.venues.get('bitget').contracts
+  store.setSetting(reader.directoryKey, { source: reader.url(), at: readAt, entries: directory })
+  const empty = { directoryAt: readAt, tickerUrl, bindings: [], listed: [], missing: [], invalidated: [], tickers: [], volume: [] }
+  store.setSetting(reader.checkpointKey, gzipSync(JSON.stringify(empty)).toString('base64'))
+  store.close()
+  engine = open()
+  await engine.start()
+  clearTimeout(engine.timer)
+  assert.ok(labels.every(label => engine.registry.markets.get(market(label)).base === 'unresolved:bitget:' + label))
+
+  assert.equal(await engine.scheduler.runOne(), 'cex:bitget')
+  assert.ok(engine.scheduler.jobs.get('cex:bitget').lastOk > 0)
+  assert.deepEqual(labels.map(label => store.getMarket(market(label)).base), assets)
+  const saved = JSON.parse(gunzipSync(Buffer.from(store.getSetting(reader.checkpointKey), 'base64')))
+  assert.deepEqual(new Map(saved.bindings), new Map(labels.map((label, i) => [label, assets[i]])))
+  assert.deepEqual(saved.tickers.map(([id]) => id), labels.map(market))
 })
 
 test('multiple deployments need a signed group or a unique known pool-depth winner', () => {

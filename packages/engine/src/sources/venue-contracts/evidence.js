@@ -14,9 +14,9 @@ export function chooseContract(ids, tokens, assets, depths) {
     return [...(issuance.length ? issuance : ids)].sort((a, b) =>
       (depths.get(b) ?? 0) - (depths.get(a) ?? 0) || a.localeCompare(b))[0]
   }
-  const ranked = ids.filter(id => assets.has(id) && depths.get(id) > 0)
+  const [first, second] = ids.filter(id => assets.has(id) && depths.get(id) > 0)
     .sort((a, b) => depths.get(b) - depths.get(a))
-  return ranked.length && depths.get(ranked[0]) > (depths.get(ranked[1]) ?? 0) ? ranked[0] : null
+  return first && (!second || depths.get(first) > depths.get(second)) ? first : null
 }
 
 function add(map, key, value) {
