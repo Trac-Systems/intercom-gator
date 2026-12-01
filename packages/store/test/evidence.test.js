@@ -156,6 +156,34 @@ test('a durable comparison reservation cannot be reused after losing the in-flig
   assert.equal(s.reportsSince('self', 0), 1);
 });
 
+test('pair resets cover evicted and late receipts and survive rollback and restart', t => {
+  const open = storeOpener(t), options = { segmented: true, clock: () => 1000, maxLatestPairs: 1 };
+  const other = 'cex:test:TWO-USD';
+  let s = open(options);
+  register(s);
+  register(s, other);
+  s.insertObservations([row(100), row(200, '2', { market: other })]);
+  s.close();
+
+  s = open(options);
+  const latest = () => [...s.evidence.latestQuotes()].filter(r => r.market === market).map(r => r.srcTs);
+  const clear = () => s.transaction(() => s.evidence.clearLatest(market));
+  assert.deepEqual(latest(), [100]);
+  assert.throws(() => s.transaction(() => { clear(); throw new Error('aborted'); }), /aborted/);
+  assert.deepEqual(latest(), [100]);
+  clear();
+  assert.equal(s.insertObservations([row(90)]), 1);
+  assert.deepEqual(latest(), [90]);
+  clear();
+  assert.deepEqual(latest(), []);
+  s.close();
+
+  s = open(options);
+  assert.deepEqual(latest(), []);
+  s.insertObservations([row(150)]);
+  assert.deepEqual(latest(), [150]);
+});
+
 test('one minute of fixed receipt batches stays below 3 MiB of segment and logical WAL writes', t => {
   const open = storeOpener(t);
   let now = 1_000_000;

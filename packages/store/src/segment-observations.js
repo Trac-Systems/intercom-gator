@@ -60,7 +60,7 @@ export function segmentObservations(db, legacy, clock, { maxLatestPairs = MAX_LA
   const retiredPair = writer.prepare('SELECT row FROM store_evidence_retired WHERE market=? AND reporter=?');
   const expireReset = writer.prepare('DELETE FROM store_evidence_reset WHERE at<? RETURNING market');
   const knownMarket = writer.prepare('SELECT 1 FROM markets WHERE id=?');
-  const latest = new Map(), latestKeys = new Map(), newestMarket = new Map(), pending = new Map();
+  const latest = new Map(), latestKeys = new Map(), marketHeads = new Map(), pending = new Map();
   const resets = new Map(reader.prepare('SELECT market,seq FROM store_evidence_reset').all().map(row => [row.market, row.seq]));
   const pendingReports = deferred.group('report activity', ({ reporter, times }) => legacy.recordReportActivity(reporter, times));
   const initialState = state.get();
@@ -75,17 +75,25 @@ export function segmentObservations(db, legacy, clock, { maxLatestPairs = MAX_LA
   const now = clock(), loadedFrom = Math.max(0, now - DAY);
   const recordedPair = pairFilter();
 
+  // Keep the receipt high-water mark per market even when its reporter heads
+  // leave the cache. Pair rebindings can then reset evidence without scanning files.
+  function noteMarket(row, tentative) {
+    const old = marketHeads.get(row.market);
+    if (old && old.srcTs >= row.srcTs && old.seq >= row.seq) return;
+    marketHeads.set(row.market, { srcTs: Math.max(old?.srcTs ?? 0, row.srcTs), seq: Math.max(old?.seq ?? 0, row.seq) });
+    if (tentative) onRollback(() => old ? marketHeads.set(row.market, old) : marketHeads.delete(row.market));
+  }
+
   function remember(row, tentative) {
     let rows = latest.get(row.market);
     const old = rows?.get(row.reporter);
     if (!later(row, old)) return;
     if (!rows) latest.set(row.market, rows = new Map());
     rows.set(row.reporter, row);
-    const key = pair(row.market, row.reporter), priorMarket = newestMarket.get(row.market);
+    const key = pair(row.market, row.reporter);
     if (!(old?.srcTs >= loadedFrom) && row.srcTs >= loadedFrom) recordedPair(key, true);
     latestKeys.delete(key);
     latestKeys.set(key, row);
-    if (row.srcTs > (priorMarket ?? -1)) newestMarket.set(row.market, row.srcTs);
     if (tentative) onRollback(() => {
       if (old) {
         rows.set(row.reporter, old);
@@ -96,8 +104,6 @@ export function segmentObservations(db, legacy, clock, { maxLatestPairs = MAX_LA
         latestKeys.delete(key);
         if (!rows.size) latest.delete(row.market);
       }
-      if (priorMarket === undefined) newestMarket.delete(row.market);
-      else newestMarket.set(row.market, priorMarket);
     });
     if (!tentative) trimLatest();
   }
@@ -113,11 +119,14 @@ export function segmentObservations(db, legacy, clock, { maxLatestPairs = MAX_LA
     }
   }
 
-  for (const { row } of allRetired.iterate(now - DAY)) {
-    remember(JSON.parse(row), false);
+  function restore(row) {
+    if (row.srcTs < loadedFrom) return;
+    noteMarket(row, false);
+    remember(row, false);
   }
+  for (const { row } of allRetired.iterate(loadedFrom)) restore(JSON.parse(row));
   for (const row of files.rows({ from: loadedFrom })) {
-    if (row.srcTs >= now - DAY) remember(row, false);
+    restore(row);
     if (row.seq > initialState.seq) {
       if (row.at >= now - DAY) {
         const prior = pendingReports.get(row.reporter);
@@ -151,7 +160,7 @@ export function segmentObservations(db, legacy, clock, { maxLatestPairs = MAX_LA
   }
 
   function hasRecent(market, from) {
-    return (newestMarket.get(market) ?? -Infinity) >= from;
+    return (marketHeads.get(market)?.srcTs ?? -Infinity) >= from;
   }
 
   function* rawRows(market, from, to, minFrom) {
@@ -296,6 +305,7 @@ export function segmentObservations(db, legacy, clock, { maxLatestPairs = MAX_LA
           list.pop();
           if (!list.length) pending.delete(market);
         });
+        noteMarket(row, true);
         if (later(row, old)) remember(row, true);
         let times = reports.get(reporter);
         if (!times) reports.set(reporter, times = new Map());
@@ -336,9 +346,7 @@ export function segmentObservations(db, legacy, clock, { maxLatestPairs = MAX_LA
 
   function clearLatest(market) {
     const old = resets.get(market);
-    let touched = false;
-    for (const row of latestByMarket(market) ?? []) if (row.seq > (old ?? -1)) { touched = true; break; }
-    if (!touched) return;
+    if ((marketHeads.get(market)?.seq ?? -1) <= (old ?? -1)) return;
     const stamp = clock();
     resets.set(market, seq);
     onRollback(() => old === undefined ? resets.delete(market) : resets.set(market, old));
@@ -376,7 +384,7 @@ export function segmentObservations(db, legacy, clock, { maxLatestPairs = MAX_LA
       }
       if (!rows.size) latest.delete(market);
     }
-    for (const [market, at] of newestMarket) if (at < now - DAY) newestMarket.delete(market);
+    for (const [market, head] of marketHeads) if (head.srcTs < now - DAY) marketHeads.delete(market);
     return count;
   }
 
