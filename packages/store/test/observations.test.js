@@ -181,3 +181,28 @@ test('a capped latest-pair map gives the same accepts, spans and lookups as an u
   assert.deepEqual(capped, full);
   assert.deepEqual(full.counts, [5, 5, 0, 1, 1, 0, 1]);
 });
+
+test('resident receipt heads in a capped store preserve duplicate and span decisions after restart and rollback', t => {
+  const start = 1_800_000_000_000, minute = 60_000;
+  const run = maxLatestPairs => {
+    const open = storeOpener(t), options = { segmented: true, maxLatestPairs, clock: () => start + 5 * minute };
+    let s = open(options);
+    register(s);
+    const row = (reporter, n) => feed(start + n * minute, '1', { reporter });
+    s.insertObservations([row('a', 0), row('b', 0), row('c', 0), row('a', 1)]);
+    s.close();
+    s = open(options);
+    assert.throws(() => s.transaction(() => {
+      assert.equal(s.insertObservations([row('a', 4)]), 1);
+      throw new Error('rollback');
+    }), /rollback/);
+    const accepted = [];
+    assert.equal(s.insertObservations([row('a', 1), row('a', 2), row('a', 0), row('a', 4)], r => accepted.push(r)), 2);
+    const old = s.nearestObservation(market, 'a', start, 0);
+    const latest = s.nearestObservation(market, 'a', start + 4 * minute, 0);
+    return { accepted, old, latest };
+  };
+  const expected = run(undefined);
+  assert.deepEqual(run(2), expected);
+  assert.equal(expected.latest.span, expected.old.span);
+});

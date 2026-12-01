@@ -93,10 +93,11 @@ export function segmentObservations(db, legacy, clock, { maxLatestPairs = MAX_LA
   }
 
   const now = clock();
+  const loadedFrom = Math.max(0, now - DAY);
   for (const { row } of allRetired.iterate(now - DAY)) {
     remember(JSON.parse(row), false);
   }
-  for (const row of files.rows({ from: Math.max(0, now - DAY) })) {
+  for (const row of files.rows({ from: loadedFrom })) {
     if (row.srcTs >= now - DAY) remember(row, false);
     if (row.seq > initialState.seq) {
       if (row.at >= now - DAY) {
@@ -144,7 +145,10 @@ export function segmentObservations(db, legacy, clock, { maxLatestPairs = MAX_LA
   // of the stored history for every received row (11-30: most of a busy node's CPU).
   function recentPair(market, reporter, floor = 0) {
     const current = latest.get(market)?.get(reporter);
-    if (!capped) return current;
+    // At startup every segment row at or above loadedFrom participates in the
+    // latest map. Thereafter we only remember a receipt if it beats the latest
+    // one, including on a cache miss. An eviction removes the whole pair.
+    if (!capped || current?.srcTs >= loadedFrom) return current;
     const saved = retiredPair.get(market, reporter);
     const retired = saved && JSON.parse(saved.row);
     let best = retired && later(retired, current) ? retired : current;
