@@ -208,18 +208,27 @@ export class Engine extends EventEmitter {
       }
     }
     this.saveDerivative = (...row) => store.transaction(() => this.saveDerivativeRow(...row))
+    const loggedBitgetErrors = new Set()
     for (const venue of this.catalog.exchanges) {
       if (!venue.ticker) continue
+      const id = 'cex:' + venue.id
       const tickers = (client, fromHint = false) => fetchTickers({ venue, registry, http: client, clock,
         publish: (rows, localQuoteVolumes) => this.publishPaced(rows, localQuoteVolumes),
         discover: data => this.discovery(data, fromHint),
         saveDerivative: this.saveDerivativeRow })
       this.scheduler.add({
-        id: 'cex:' + venue.id,
+        id,
         interval: 15000,
         markets: () => registry.jobsForExchange(venue.id),
         run: () => tickers(http),
         spotCheck: () => tickers(publicHttp, true),
+        ...(venue.id === 'bitget' && {
+          onFailure: message => {
+            if (loggedBitgetErrors.has(message)) return
+            loggedBitgetErrors.add(message)
+            this.emit('sourceError', { id, message })
+          },
+        }),
       })
     }
     for (const venue of this.catalog.exchanges) {

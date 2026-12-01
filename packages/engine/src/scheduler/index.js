@@ -308,6 +308,7 @@ export class Scheduler {
     try {
       const result = await withDeadline(run(), job.deadlineMs ?? JOB_DEADLINE_MS, () => { job.lastDeadline = this.clock() })
       job.lastOk = this.clock()
+      job.lastError = null
       job.failures = Math.max(0, job.failures - 1)
       // A job may pace itself (the EVM seeder runs faster while its most valuable probes are pending).
       const interval = typeof job.interval === 'function' ? job.interval() : job.interval
@@ -319,6 +320,10 @@ export class Scheduler {
         job.lastFailed = this.clock()
         job.failures = Math.min(8, job.failures + 1)
         job.next = this.clock() + 1000 * 2 ** job.failures
+        if (job.onFailure) {
+          job.lastError = error?.message ?? String(error)
+          job.onFailure(job.lastError)
+        }
       }
       throw error
     }

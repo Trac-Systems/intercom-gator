@@ -185,6 +185,9 @@ export async function createGator(options = {}) {
       rpcConfig: { endpoints: rpcEndpoints(release, config), requestsPerMinute: config.budgetPerMin, fetch: options.fetch,
         bundleDigest: release.digest, isFollowed } });
     configureMirrors(app);
+    engine.on('sourceError', ({ id, message }) => {
+      if (id) (options.log ?? console.warn)('Gator ' + id + ': ' + message);
+    });
     const account = app.account = createAccount(store, clock, (type, data) => app.events.emit(type, data));
     engine.on('price', p => {
       account.onPrice(p);

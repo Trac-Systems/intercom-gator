@@ -127,7 +127,8 @@ export function sourcesReport(engine) {
     const enabled = !!venue.ticker && allowed('cex:' + venue.id)
     if (!enabled) continue
     cex.push(item({ id: 'cex:' + venue.id, kind: 'cex', name: venue.name ?? venue.id, host: host(urls[0]) },
-      sum, { ...info, state: sourceState(sum, { failures: info.failures, enabled, now }) }))
+      sum, { ...info, ...(job?.lastError != null && { lastError: job.lastError }),
+        state: sourceState(sum, { failures: info.failures, enabled, now }) }))
   }
   groups.push({ id: 'cex', label: 'Exchange APIs', items: cex })
 

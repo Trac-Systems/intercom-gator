@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { keyFromSeed, MemoryTransport } from '@gator/net';
 import { bundleDigest, loadBundle, signBundle } from '@gator/bundle';
 
-export function fixture(t, { paidExtras = {} } = {}) {
+export function fixture(t, { paidExtras = {}, exchanges = ['bitstamp'] } = {}) {
   const dir = mkdtempSync(join(import.meta.dirname, 'runtime-'));
   const apps = [];
   t.after(async () => {
@@ -13,7 +13,7 @@ export function fixture(t, { paidExtras = {} } = {}) {
   });
   const seed = randomBytes(32), root = keyFromSeed(seed.toString('hex'));
   const bundle = structuredClone(loadBundle());
-  bundle.exchanges = bundle.exchanges.filter(e => e.id === 'bitstamp');
+  bundle.exchanges = bundle.exchanges.filter(e => exchanges.includes(e.id));
   bundle.tokens.tokens = bundle.tokens.tokens.filter(t => ['bitcoin:native','ethereum:native'].includes(t.id));
   for (const t of bundle.tokens.tokens) t.links = [];
   bundle.chains = bundle.chains.filter(c => ['bitcoin','ethereum'].includes(c.id));

@@ -17,6 +17,40 @@ async function until(fn) {
   }
 }
 
+test('the Bitget source reports job failures after successful HTTP and logs each distinct message once', async t => {
+  const f = fixture(t, { exchanges: ['bitget'] }), log = [];
+  let now = Date.now();
+  const app = await f.start('bitget', { clock: () => now, log: line => log.push(line),
+    fetch: async () => Response.json({ code: '00000', data: [] }) });
+  const { scheduler, http } = app.engine, job = scheduler.jobs.get('cex:bitget');
+  const api = httpClient(app.dataDir, { owner: true });
+  const source = async () => (await api('GET', '/sources')).groups.find(g => g.id === 'cex').items.find(i => i.id === job.id);
+  const message = 'Provided value cannot be bound to SQLite parameter 1.';
+  async function rejectAfterHttp() {
+    now += 1_000;
+    await assert.rejects(scheduler.execute(job, async () => {
+      await http.getPublic('https://api.bitget.com/api/v2/spot/market/tickers', 1200);
+      throw new Error(message);
+    }), { message });
+  }
+  await rejectAfterHttp();
+  await rejectAfterHttp();
+  const row = await source();
+  assert.deepEqual([row.requests1h, row.errorShare1h, row.lastOk, row.lastError], [2, 0, null, message]);
+
+  job.deadlineMs = 10;
+  await assert.rejects(scheduler.execute(job, () => new Promise(() => {})), /Job exceeded its deadline/);
+  assert.equal((await source()).lastError, 'Job exceeded its deadline');
+  await rejectAfterHttp();
+  assert.equal((await source()).lastError, message);
+  assert.deepEqual(log.filter(line => line.startsWith('Gator cex:bitget:')), [
+    'Gator cex:bitget: ' + message,
+    'Gator cex:bitget: Job exceeded its deadline',
+  ]);
+  await scheduler.execute(job, () => Promise.resolve());
+  assert.equal((await source()).lastError, null);
+});
+
 test('three daemons converge on fixture prices, follow a signed feed and accept only root notices', async t => {
   const f = fixture(t), hub = createMemoryHub(), apps = [];
   for (let i = 0; i < 3; i++) {
