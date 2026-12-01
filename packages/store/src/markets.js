@@ -67,6 +67,42 @@ export function marketAccessors(db) {
     WHERE lastObserved IS NULL OR excluded.lastObserved>lastObserved
       OR (visibility,staleSince) IS NOT (excluded.visibility,excluded.staleSince)`);
   const projected = marketProjection(db, activity, saveVisibility);
+  const priceListeners = new Set();
+  let watchingPrices = false;
+  function priceChanged(asset) {
+    for (const listener of priceListeners) listener(asset);
+    return null;
+  }
+  function watchPriceChanges(listener) {
+    if (!watchingPrices) {
+      writer.function('notify_book_price_change', priceChanged);
+      // Include direct SQL writes and foreign-key cascades on the store writer.
+      writer.exec(`
+        CREATE TEMP TRIGGER IF NOT EXISTS book_price_insert AFTER INSERT ON main.prices
+          BEGIN SELECT notify_book_price_change(new.asset); END;
+        CREATE TEMP TRIGGER IF NOT EXISTS book_price_update AFTER UPDATE ON main.prices
+          BEGIN
+            SELECT notify_book_price_change(old.asset) WHERE old.asset IS NOT new.asset;
+            SELECT notify_book_price_change(new.asset);
+          END;
+        CREATE TEMP TRIGGER IF NOT EXISTS book_price_delete AFTER DELETE ON main.prices
+          BEGIN SELECT notify_book_price_change(old.asset); END;
+        CREATE TEMP TRIGGER IF NOT EXISTS book_asset_delete AFTER DELETE ON main.assets
+          BEGIN SELECT notify_book_price_change(old.id); END;
+        CREATE TEMP TRIGGER IF NOT EXISTS book_visibility_update
+          AFTER UPDATE OF visibility,staleSince ON main.store_market_list
+          WHEN (new.visibility,new.staleSince) IS NOT (old.visibility,old.staleSince)
+          BEGIN SELECT notify_book_price_change(new.asset); END;
+        CREATE TEMP TRIGGER IF NOT EXISTS book_visibility_insert AFTER INSERT ON main.store_market_list
+          WHEN new.visibility<>'unconfirmed' OR new.staleSince IS NOT NULL
+          BEGIN SELECT notify_book_price_change(new.asset); END;
+        CREATE TEMP TRIGGER IF NOT EXISTS book_visibility_delete AFTER DELETE ON main.store_market_list
+          BEGIN SELECT notify_book_price_change(old.asset); END;`);
+      watchingPrices = true;
+    }
+    priceListeners.add(listener);
+    return () => priceListeners.delete(listener);
+  }
   if (projected) {
     reader.function('segment_visibility', (asset, saved) => projected.get(asset)?.visibility?.visibility ?? saved);
     const classifyStale = (asset, saved) => {
@@ -234,12 +270,14 @@ export function marketAccessors(db) {
     if (replace && !snapshots) removeNewerPrice.run(asset, at);
     const changes = snapshots ? snapshots.save(row, replace) : savePrice.run(...row).changes;
     if (projected) {
+      if (changes) priceChanged(asset);
       if (snapshots.get(asset)?.at !== at) return changes;
       const saved = visibilityState.get(asset) ?? {};
       const pending = projected.get(asset), prior = pending?.visibility ?? saved;
       const lastObserved = Math.max(prior.lastObserved ?? -1, pending?.activity ?? -1);
       if (prior.visibility !== visibility || prior.staleSince !== staleSince || at > lastObserved) {
         projected.set(asset, { visibility: { asset, at, visibility, staleSince, lastObserved: Math.max(at, lastObserved) } });
+        if (!changes) priceChanged(asset);
         return 1;
       }
       return changes;
@@ -351,8 +389,19 @@ export function marketAccessors(db) {
         return changed;
       });
     },
-    removePrice: asset => snapshots ? snapshots.remove(asset) : removePrice.run(asset).changes,
-    clearPriceMarketCap: asset => snapshots ? snapshots.clearMarketCap(asset) : clearMarketCap.run(asset).changes,
+    watchPriceChanges,
+    removePrice(asset) {
+      if (!snapshots) return removePrice.run(asset).changes;
+      const changed = snapshots.remove(asset);
+      if (changed) priceChanged(asset);
+      return changed;
+    },
+    clearPriceMarketCap(asset) {
+      if (!snapshots) return clearMarketCap.run(asset).changes;
+      const changed = snapshots.clearMarketCap(asset);
+      if (changed) priceChanged(asset);
+      return changed;
+    },
     flushPriceProjection() { snapshots?.materialize(); },
     getPrice: id => price.get(id),
     listMarkets,
