@@ -25,7 +25,8 @@ export function marketAccessors(db) {
   // Join the indexed inputs directly. A LEFT JOIN on the union view would
   // materialize every price even for a single-asset lookup.
   const priceColumn = name => deferred ? `(CASE WHEN d.asset IS NULL THEN p.${name} ELSE d.${name} END)` : 'p.' + name;
-  const assetsAt = time => ` FROM main.assets a LEFT JOIN main.prices p ON p.asset=a.id
+  const assetsAt = (time, candidates) => (candidates ? ` FROM (${candidates}) c CROSS JOIN main.assets a ON a.id=c.asset` :
+    ' FROM main.assets a') + ` LEFT JOIN main.prices p ON p.asset=a.id
     ${deferred ? 'LEFT JOIN price_buffer.price_deltas d ON d.asset=a.id' : ''}
     LEFT JOIN store_market_list s ON s.asset=a.id CROSS JOIN (SELECT ${time} AS now) list_clock`;
   const joined = assetsAt('?');
@@ -69,8 +70,9 @@ export function marketAccessors(db) {
       OR (visibility,staleSince) IS NOT (excluded.visibility,excluded.staleSince)`);
   const projected = marketProjection(db, activity, saveVisibility);
   const priceListeners = new Set();
-  let watchingPrices = false;
+  let watchingPrices = false, priceRevision = 0;
   function priceChanged(asset) {
+    priceRevision++;
     for (const listener of priceListeners) listener(asset);
     return null;
   }
@@ -219,6 +221,7 @@ export function marketAccessors(db) {
   }
   const recent = `SELECT asset FROM main.prices WHERE at>=?-${MARKET_POLICY.maxPriceAge}` + (deferred ?
     ` UNION SELECT asset FROM price_buffer.price_deltas WHERE at>=?-${MARKET_POLICY.maxPriceAge}` : '');
+  const recentAssets = assetsAt('?', recent);
   // Most rows on an established node are expired. Count the price b-tree and
   // subtract exceptions. Only recent prices need a visibility lookup per row.
   const defaultCounts = reader.prepare(`WITH excluded AS MATERIALIZED (
@@ -236,8 +239,8 @@ export function marketAccessors(db) {
         ${deferred ? 'LEFT JOIN price_buffer.price_deltas d ON d.asset=x.id' : ''}
       ) AS priced
   ), states AS (
-    SELECT ${visibility} AS state,count(*) AS n ${joined}
-    WHERE a.id IN (${recent}) AND ${atPrice} >= list_clock.now - ${MARKET_POLICY.maxPriceAge}
+    SELECT ${visibility} AS state,count(*) AS n ${recentAssets}
+    WHERE ${atPrice} >= list_clock.now - ${MARKET_POLICY.maxPriceAge}
       AND a.id NOT IN (SELECT id FROM excluded) GROUP BY state
   ) SELECT assets, priced, ${deferred ? '(SELECT adjustment FROM overlap) AS adjustment,' : ''}
     coalesce((SELECT n FROM states WHERE state='live'),0) AS live,
@@ -287,11 +290,11 @@ export function marketAccessors(db) {
     const now = options.now ?? clock(), visible = visibleFilter(options);
     // Both layers can admit a recent price. The ordinary visibility check
     // still arbitrates a projected replacement or tombstone.
-    const candidates = visible ? ` AND a.id IN (${recent})` : '';
-    const times = visible ? deferred ? [now, now] : [now] : [];
-    return reader.prepare('SELECT ' + columns + joined + filter + candidates + visible + ' ORDER BY ' +
+    const source = visible ? recentAssets : joined;
+    const times = visible ? (deferred ? [now, now, now] : [now, now]) : [now];
+    return reader.prepare('SELECT ' + columns + source + filter + visible + ' ORDER BY ' +
       (sort === 'rank' ? effectiveRank : sorts[sort]) + ' ' + order +
-      ' NULLS LAST, a.id LIMIT ? OFFSET ?').all(now, ...params, ...times, ...page(options));
+      ' NULLS LAST, a.id LIMIT ? OFFSET ?').all(...times, ...params, ...page(options));
   }
 
   function writePrice({ asset, price, at, change1h = null, change24h = null, change7d = null,
@@ -301,8 +304,12 @@ export function marketAccessors(db) {
       volume24h, marketCap, fdv, trust, agents, exchanges, trending, floor === null ? null : decimal(floor, 'floor'), floorCurrency];
     if (replace && !snapshots) removeNewerPrice.run(asset, at);
     if (projected) {
-      const { changes, at: priceAt } = snapshots.save(row, replace);
-      if (changes) priceChanged(asset);
+      let { changes, at: priceAt } = snapshots.save(row, replace);
+      if (changes) {
+        const revision = priceRevision + 1;
+        priceChanged(asset);
+        if (priceRevision !== revision) priceAt = snapshots.get(asset)?.at;
+      }
       if (priceAt !== at) return changes;
       const pending = projected.get(asset), prior = pending?.visibility ?? visibilityState.get(asset) ?? {};
       const lastObserved = Math.max(prior.lastObserved ?? -1, pending?.activity ?? -1);
@@ -361,10 +368,11 @@ export function marketAccessors(db) {
     },
     rankedAssetIds(options = {}, ids) {
       const { filter, params } = selection(options);
-      const candidates = ids ? ' AND a.id IN (SELECT value FROM json_each(?))' : '';
-      const members = ids ? [JSON.stringify([...ids])] : [];
-      return new Set(reader.prepare('SELECT a.id' + joined + filter + candidates + visibleFilter(options))
-        .all(options.now ?? clock(), ...params, ...members).map(r => r.id));
+      const visible = visibleFilter(options), now = options.now ?? clock();
+      const source = ids ? assetsAt('?', 'SELECT DISTINCT value AS asset FROM json_each(?)') : visible ? recentAssets : joined;
+      const input = ids ? [JSON.stringify([...ids]), now] : visible ? (deferred ? [now, now, now] : [now, now]) : [now];
+      return new Set(reader.prepare('SELECT a.id' + source + filter + visible)
+        .all(...input, ...params).map(r => r.id));
     },
     marketCounts(options = {}) {
       const { tab = 'all', categorized, chain, category, trust } = options;

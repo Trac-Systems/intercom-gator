@@ -78,6 +78,12 @@ test('projected writes compare SQLite-coerced numbers and classify only the curr
   assert.equal(store.upsertPrice({ ...row, visibility: 'dust' }), 1);
   assert.equal(store.getAsset(asset).visibility, 'dust');
   assert.throws(() => store.upsertPrice({ ...row, asset: 'gw:unregistered' }), /FOREIGN KEY/);
+  const stop = store.watchPriceChanges(() => {
+    stop();
+    store.upsertPrice({ ...row, at: 1002, visibility: 'dust' });
+  });
+  store.upsertPrice({ ...row, at: 1001 });
+  assert.deepEqual([store.getPrice(asset).at, store.getAsset(asset).visibility], [1002, 'dust']);
 });
 
 test('a wide price book checkpoints packed snapshots without rewriting legacy price rows', t => {
