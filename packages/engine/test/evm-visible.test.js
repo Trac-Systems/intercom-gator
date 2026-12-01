@@ -47,7 +47,7 @@ function swapLog(source, pool, block, idx) {
     data: '0x' + [10n ** 19n, 0, 0, 2n * 10n ** 19n].map(word).join('') }
 }
 
-const tracked = (source, now) => source.tracked.all(now - DAY, now - 3600_000, 'bsc', source.limits.tracked)
+const tracked = source => source.tradePlan.select()
 
 test('a funded tracked pool without a swap looks back once, newest chunk first, and enqueues only its newest swap', async t => {
   const { engine, store, advance, now } = node(t), source = engine.evm.get('bsc')
@@ -67,20 +67,20 @@ test('a funded tracked pool without a swap looks back once, newest chunk first, 
     const near = head - source.chain.range - 20
     return [swapLog(source, pool, near - 80, 1), swapLog(source, pool, near, 3), swapLog(source, pool, near, 2)]
   }
-  await source.lookback(tracked(source, now()))
+  await source.lookback(await tracked(source))
   const first = source.chain.range
   assert.deepEqual(calls.map(c => [c.from, c.to]), [[head - first + 1, head]])
   assert.deepEqual([...calls[0].address].sort(), [pool, empty].sort(), 'funded pools only, deepest first')
-  await source.lookback(tracked(source, now()))
+  await source.lookback(await tracked(source))
   assert.equal(calls.length, 1, 'one call per max(15 s, hot interval)')
   advance(source.limits.hotInterval)
-  await source.lookback(tracked(source, now()))
+  await source.lookback(await tracked(source))
   assert.deepEqual([calls[1].from, calls[1].to], [head - 3 * first + 1, head - first], 'walks back, doubling, no overlap')
   assert.deepEqual(store.reader.prepare('SELECT block,idx FROM engine_logs WHERE chain=?').all('bsc').map(r => ({ ...r })),
     [{ block: head - first - 20, idx: 3 }], 'only the newest swap is queued')
   assert.deepEqual(calls[1].address, [pool, empty])
   advance(source.limits.hotInterval)
-  await source.lookback(tracked(source, now()))
+  await source.lookback(await tracked(source))
   assert.deepEqual(calls[2].address, [empty], 'a found pool leaves the look-back')
 
   // The decode turns the queued swap into 24 h turnover; the trades job never looks back at it again.
@@ -104,22 +104,22 @@ test('the look-back ends after a day of blocks or three failures, survives a res
     return []
   }
   fail = new RateLimited(now() + 2 * source.limits.hotInterval)
-  await source.lookback(tracked(source, now()))
+  await source.lookback(await tracked(source))
   advance(source.limits.hotInterval)
-  await source.lookback(tracked(source, now()))
+  await source.lookback(await tracked(source))
   assert.equal(calls, 1, 'a refused call waits for the budget')
   advance(source.limits.hotInterval)
   fail = new Error('response too large')
   for (let i = 0; i < 3; i++) {
     const span = source.lookbackJob.span
-    await source.lookback(tracked(source, now()))
+    await source.lookback(await tracked(source))
     if (source.lookbackJob) assert.equal(source.lookbackJob.span, Math.floor(span / 2))
     advance(source.limits.hotInterval)
   }
   assert.equal(source.lookbackJob, null, 'given up after three failures')
   assert.deepEqual(engine.store.getSetting('engine-lookback/bsc'), [pool])
   const before = calls
-  await source.lookback(tracked(source, now()))
+  await source.lookback(await tracked(source))
   assert.equal(calls, before, 'done pools are remembered')
 
   // A day of blocks without any swap: the walk ends.
@@ -127,7 +127,7 @@ test('the look-back ends after a day of blocks or three failures, survives a res
   fail = null
   calls = 0
   for (let i = 0; i < 100 && (i === 0 || source.lookbackJob); i++) {
-    await source.lookback(tracked(source, now()))
+    await source.lookback(await tracked(source))
     advance(source.limits.hotInterval)
   }
   assert.equal(source.lookbackJob, null)

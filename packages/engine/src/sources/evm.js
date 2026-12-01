@@ -9,6 +9,7 @@ import { RateLimited } from '../scheduler/index.js'
 import { seedMemo, seedMemoKey } from './seed-memo.js'
 import { packedLogQueue } from './evm-log-queue.js'
 import { evmTrades } from './evm-trades.js'
+import { TradePoolPlan } from '../coverage/trades.js'
 
 // One address/ID chunk per trade job. Reserve queue capacity for factory discoveries.
 // seed: probes per seed page (one Multicall3 eth_call per 128 lookups, so a page costs the same RPCs at any size);
@@ -193,25 +194,7 @@ export class EvmSource {
       SELECT block FROM engine_logs WHERE chain=? ORDER BY creation DESC,block LIMIT 1) ORDER BY idx`)
     this.laneSize = db.prepare('SELECT count(*) AS n FROM engine_logs WHERE chain=? AND creation=?')
     this.trackCursor = db.prepare('INSERT OR REPLACE INTO engine_pool_scans VALUES (?,?,?,?)')
-    // Joining the effective prices view here would materialize its entire union.
-    const price = field => store.evidence ? `(CASE WHEN pd.asset IS NULL THEN px.${field} ELSE pd.${field} END)` : 'px.' + field
-    this.tracked = store.reader.prepare(`WITH bounds AS (SELECT ? AS tradeFrom, ? AS priceFrom), candidates AS (
-      SELECT p.*,s.block AS scanned,s.polled,
-        (m.base IN (SELECT asset FROM watchlist UNION SELECT asset FROM portfolio)
-          OR m.quote IN (SELECT asset FROM watchlist UNION SELECT asset FROM portfolio)) AS pinned,
-        EXISTS (SELECT 1 FROM asset_markets a JOIN markets c ON c.id=a.market
-          WHERE a.asset=m.base AND c.kind='cex') AS listed,
-        CASE WHEN ${price('at')}>=bounds.priceFrom AND ${price('trust')}<>'red' THEN
-          (SELECT sum(t.baseVolume) FROM engine_trades t WHERE t.market=m.id AND t.at>=bounds.tradeFrom) * ${price('priceReal')}
-        END AS turnoverUsd
-      FROM pools p JOIN markets m ON m.id='dex:'||p.chain||':'||p.pool
-      JOIN engine_market_data d ON d.market=m.id LEFT JOIN engine_pool_scans s USING(chain,pool)
-      LEFT JOIN main.prices px ON px.asset=m.base
-      ${store.evidence ? 'LEFT JOIN price_buffer.price_deltas pd ON pd.asset=m.base' : ''}
-      CROSS JOIN bounds
-      WHERE p.chain=? AND d.fromHint=0)
-      SELECT * FROM candidates ORDER BY pinned DESC,
-        max(coalesce(liquidity,0),coalesce(turnoverUsd,0)) * (1 + listed) DESC, listed DESC, pool LIMIT ?`)
+    this.tradePlan = new TradePoolPlan(store, this.chain, this.limits.tracked, profile, clock)
     this.pending = db.prepare('SELECT 1 FROM engine_logs WHERE chain=? LIMIT 1')
     this.localPool = db.prepare(`SELECT 1 FROM pools p JOIN engine_market_data d
       ON d.market='dex:'||p.chain||':'||p.pool WHERE p.chain=? AND d.fromHint=0 LIMIT 1`)
@@ -482,7 +465,7 @@ export class EvmSource {
   }
   async trades() {
     const chain = this.chain.id
-    const tracked = this.coverage?.trades(this) ?? this.tracked.all(this.clock() - DAY, this.clock() - MARKET_POLICY.maxPriceAge, chain, this.limits.tracked)
+    const tracked = await (this.coverage?.trades(this) ?? this.tradePlan.select())
     if (this.logBatches) for (const p of tracked) {
       const pending = this.logBatches.scan(p.pool)
       if (pending) ({ scanned: p.scanned, polled: p.polled } = pending)

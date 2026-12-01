@@ -65,7 +65,8 @@ test('one to three signers preserve the legacy seed plan, tracked pool prioritie
     if (n > 1) peer(n)
     advance(300_000)
     assert.deepEqual(seedPlan(source), legacy)
-    assert.equal(engine.dexCoverage.trades(source), null)
+    assert.deepEqual((await engine.dexCoverage.trades(source)).map(p => 'dex:bsc:' + p.pool),
+      ids.slice(0, source.limits.tracked))
     const page = []
     source.readPoolState = async (rows, rpc) => {
       assert.equal(rpc, source.rpc)

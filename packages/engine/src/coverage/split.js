@@ -1,5 +1,9 @@
 import { hash } from 'node:crypto'
 
+export const POOL_PIN_LIMIT = { small: 4, normal: 8, large: 16 }
+export const poolRelevance = (a, b) => b.topRanked - a.topRanked || (b.liquidity ?? 0) - (a.liquidity ?? 0) ||
+  (a.id < b.id ? -1 : Number(a.id !== b.id))
+
 // A 52-bit score is exactly representable as a JS number. The signing key breaks ties.
 function score(market, reporter) {
   return parseInt(hash('sha256', market + '\0' + reporter).slice(0, 13), 16)

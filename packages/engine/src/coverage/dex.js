@@ -1,5 +1,5 @@
 import { seedPair } from './seed-identity.js'
-import { ReporterSlice, nextPoolPage, trackedPools } from './split.js'
+import { POOL_PIN_LIMIT, ReporterSlice, nextPoolPage, poolRelevance } from './split.js'
 import { STATE_KINDS } from '../sources/evm-abi.js'
 import { PROVEN } from '../aggregate/book.js'
 import { RateLimited } from '../scheduler/index.js'
@@ -12,9 +12,6 @@ export const PLAN_ROWS_TTL = 5 * MINUTE
 // A refresh reads the rows in primary-key pages with a yield between them, while the previous rows stay in use
 // (11-30: one synchronous read of a Solana DEX's pools held the main thread ~5 s every 5 minutes).
 export const PLAN_CHUNK = 1000
-
-const sortPlanRows = pools => pools.sort((a, b) => b.topRanked - a.topRanked || (b.liquidity ?? 0) - (a.liquidity ?? 0) ||
-  (a.id < b.id ? -1 : Number(a.id !== b.id)))
 
 /** Scheduling inputs are registered markets and local reporter standing. No network messages or RPCs for membership. */
 export class DexCoverage {
@@ -44,9 +41,7 @@ export class DexCoverage {
     this.nextHint = db.prepare(`SELECT m.id,m.chain,m.exchange FROM engine_market_data d JOIN markets m ON m.id=d.market
       WHERE d.market>? AND d.market<'dex;' AND d.fromHint=1 ORDER BY d.market LIMIT 1`)
     this.historical = db.prepare('SELECT 1 FROM engine_history_pools WHERE chain=? AND pool=?')
-    this.scan = db.prepare('SELECT block AS scanned,polled FROM engine_pool_scans WHERE chain=? AND pool=?')
     this.plans = new Map()
-    this.tradeSets = new WeakMap()
     this.announced = new Map()
     this.announcementAt = -Infinity
     this.checkAt = -Infinity
@@ -121,12 +116,12 @@ export class DexCoverage {
         for (const pool of dex ? this.dexPools.iterate(chain, dex) : this.pools.iterate(chain)) if (accepts(pool)) pools.push(pool)
         // The plan already holds these rows. Sort references after rejecting
         // other pool kinds, avoiding a SQLite sort of every full row on disk.
-        sortPlanRows(pools)
+        pools.sort(poolRelevance)
         rowsUntil = now + PLAN_ROWS_TTL
       }
       // Watching a chain's main quote can pin almost every pool. Keep the deepest local interests
       // ahead of the slice while leaving capacity for other owners' markets and the shared core.
-      const pinLimit = { small: 4, normal: 8, large: 16 }[this.engine.profile]
+      const pinLimit = POOL_PIN_LIMIT[this.engine.profile]
       const pins = new Set(pools.filter(p => p.pinned || this.engine.scheduler.focus?.market(p.id, now)).slice(0, pinLimit))
       const plan = roster.partition(pools, row => row.id, 4, row => pins.has(row))
       this.plans.set(key, cached = { plan, rows: pools, rowsUntil, until: now + 2 * MINUTE, version: roster.version,
@@ -153,23 +148,14 @@ export class DexCoverage {
         after = page[page.length - 1].pool
         await new Promise(resolve => setImmediate(resolve))
       }
-      return sortPlanRows(rows)
+      return rows.sort(poolRelevance)
     })().then(rows => settle(rows, PLAN_ROWS_TTL), () => settle(null, MINUTE))
     this.plans.get(key).loading = loading
     return loading
   }
 
   trades(source) {
-    if (!this.members().split) return null
-    const chain = source.chain.id
-    const plan = this.plan(chain, 'trades', p => source.chain.deployments.some(d => d.name === p.dex && d.kind === p.kind))
-    const hour = Math.floor(this.engine.clock() / HOUR)
-    let set = this.tradeSets.get(plan)
-    if (set?.hour !== hour) {
-      set = { hour, rows: trackedPools(plan, source.limits.tracked, hour, this.engine.transport.publicKey) }
-      this.tradeSets.set(plan, set)
-    }
-    return set.rows.map(p => ({ ...p, ...this.scan.get(chain, p.pool) }))
+    return source.tradePlan.select(this.members(), this.engine.scheduler.focus)
   }
 
   /** Advance only after completion. Retry the same selection on a budget deferral and rotate past broken pools. */
