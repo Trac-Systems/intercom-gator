@@ -373,8 +373,22 @@ export function registerSupplyJobs(engine) {
   }
 
   let attempt, nextScan = 0, candidate = null, scanned = -Infinity
-  let topVolume = new Set()
-  const gap = asset => needsMeasured(asset) && (priorityDeployments.has(asset.id) || topVolume.has(asset.id))
+  let inputs
+  function scanInputs() {
+    const snapshots = book.snapshots
+    if (inputs?.snapshots === snapshots) return inputs
+    const ids = [], liquid = [], missing = new Set(issuancePeers.keys())
+    for (const [id, price] of snapshots) {
+      if (missing.delete(id) || (!price.why.stale && price.price > 0)) ids.push(id)
+      if (price.visibility === 'live' && price.volume24h > 0) liquid.push(price)
+    }
+    for (const id of missing) ids.push(id)
+    const topVolume = new Set(liquid.sort((a, b) => b.volume24h - a.volume24h).slice(0, 100).map(p => p.asset))
+    // A book publishes a new map for each rebuild. Refresh mutable inputs
+    // such as rank, retry windows and supply evidence on every scan.
+    return inputs = { snapshots, ids, topVolume }
+  }
+  const gap = asset => needsMeasured(asset) && (priorityDeployments.has(asset.id) || inputs?.topVolume.has(asset.id))
   const order = a => a.rank ?? Infinity
   // Lowest rank first. One scan per second at most, because readiness is polled every step.
   function scan(now, force = false) {
@@ -382,9 +396,8 @@ export function registerSupplyJobs(engine) {
     scanned = now
     candidate = null
     let routine = null
-    topVolume = new Set([...book.snapshots.values()].filter(p => p.visibility === 'live' && p.volume24h > 0)
-      .sort((a, b) => b.volume24h - a.volume24h).slice(0, 100).map(p => p.asset))
-    for (const id of new Set([...book.snapshots.keys(), ...issuancePeers.keys()])) {
+    const { ids } = scanInputs()
+    for (const id of ids) {
       const a = registry.assets.get(id)
       if (!tokenDue(a, now)) continue
       if (gap(a)) {

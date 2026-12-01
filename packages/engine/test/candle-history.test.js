@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { CandleHistory, deadHistory } from '../src/candles/index.js'
+import { MarketMap } from '../src/registry/index.js'
 
 const HOUR = 3_600_000
 const to = 1_800_000_000_000 - (1_800_000_000_000 % HOUR)
@@ -32,6 +33,19 @@ test('dead history: at least 80% flat bars over a dozen or more', () => {
   assert.equal(deadHistory(flat()), true)
   assert.equal(deadHistory(live(10)), false)
   assert.equal(deadHistory(flat().slice(0, 11)), false)
+})
+
+test('indexed history candidates follow rebinds and preserve venue ranking', () => {
+  const { h } = history({ bars: {} })
+  const before = h.candidates('x:native', '1h')
+  const markets = new MarketMap()
+  for (const row of h.registry.markets.values()) markets.set(row.id, row)
+  h.registry.markets = markets
+  assert.deepEqual(h.candidates('x:native', '1h'), before)
+  const [main, ...rest] = before
+  markets.set(main.id, { ...main, base: 'y:native' })
+  assert.deepEqual(h.candidates('x:native', '1h'), rest)
+  assert.deepEqual(h.candidates('y:native', '1h').map(m => m.id), [main.id])
 })
 
 test('imported history comes from the main market first and skips a market nobody trades', async () => {

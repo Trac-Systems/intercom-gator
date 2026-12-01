@@ -175,6 +175,16 @@ test('a due top-100 token read outranks market polling until it is done', async 
   e.registry.assets.get(uni).rank = 101
   f.advance(1001)
   assert.equal(e.scheduler.choose().id, 'fixture:markets')
+  const tokenJob = e.scheduler.jobs.get('supply:tokens'), live = e.book.snapshots.get(uni)
+  e.registry.assets.get(uni).rank = 1
+  e.book.snapshots = new Map([[uni, { ...live, why: { ...live.why, stale: true } }]])
+  f.advance(1001)
+  tokenJob.ready()
+  assert.equal(tokenJob.relevance, 1)
+  e.book.snapshots = new Map([[uni, live]])
+  f.advance(1001)
+  tokenJob.ready()
+  assert.ok(tokenJob.relevance > 1)
 })
 
 test('missing deployment and high-turnover supplies precede a higher-ranked routine refresh', async t => {

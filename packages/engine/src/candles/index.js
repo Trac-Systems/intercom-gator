@@ -65,16 +65,13 @@ export class CandleHistory {
     const outlying = new Set(this.outliers(asset) ?? [])
     const rank = (m) =>
       m.id === main ? 0 : m.quote === 'fiat:USD' ? 1 : registry.assets.get(m.quote)?.stable ? 2 : 3
-    return [...registry.markets.values()]
-      .filter(
-        (m) =>
-          m.base === asset &&
-          m.kind === 'cex' &&
-          !outlying.has(m.id) &&
-          m.symbol &&
-          registry.venues.get(m.exchange)?.candles?.intervals?.[tf] != null
-      )
-      .sort(
+    const markets = registry.markets.where?.('base', asset) ?? registry.markets.values()
+    const candidates = []
+    for (const m of markets) {
+      if (m.base === asset && m.kind === 'cex' && !outlying.has(m.id) && m.symbol &&
+          registry.venues.get(m.exchange)?.candles?.intervals?.[tf] != null) candidates.push(m)
+    }
+    return candidates.sort(
         (a, b) =>
           rank(a) - rank(b) ||
           Number(registry.active?.get(b.id) ?? 0) - Number(registry.active?.get(a.id) ?? 0) ||
