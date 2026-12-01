@@ -12,11 +12,16 @@ export function poolAdmissionCache(writer) {
 
   const version = writer.prepare('PRAGMA main.data_version')
   const depths = new Map()
-  let dataVersion, revision = 0
+  // Assets whose depth is being read right now. A pool or market write for one of them during the read marks it,
+  // and the read result is then not cached. Writes for other assets keep the read: the live node writes pools and
+  // markets continuously, and a global revision discarded nearly every read (12-01 profile on 0.1.41).
+  const reading = new Map()
+  let dataVersion
   writer.function('invalidate_pool_admission', (base, quote) => {
     depths.delete(base)
     depths.delete(quote)
-    revision++
+    if (reading.has(base)) reading.set(base, true)
+    if (reading.has(quote)) reading.set(quote, true)
     return null
   })
   const invalidateMarket = row => `SELECT invalidate_pool_admission(base,quote) FROM main.markets
@@ -48,19 +53,27 @@ export function poolAdmissionCache(writer) {
       const currentVersion = version.get().data_version
       if (dataVersion !== currentVersion) {
         depths.clear()
-        revision++
+        for (const asset of reading.keys()) reading.set(asset, true)
         dataVersion = currentVersion
       }
       const result = new Map()
+      let hits = 0
       for (const asset of assets) {
         let depth = depths.get(asset)
         if (depth === undefined) {
-          const before = revision
-          depth = (yield* readDepth(asset, threshold)) ?? null
-          if (revision === before) {
-            if (depths.size >= MAX_ASSETS) depths.delete(depths.keys().next().value)
-            depths.set(asset, depth)
+          reading.set(asset, false)
+          try {
+            depth = (yield* readDepth(asset, threshold)) ?? null
+            if (!reading.get(asset)) {
+              if (depths.size >= MAX_ASSETS) depths.delete(depths.keys().next().value)
+              depths.set(asset, depth)
+            }
+          } finally {
+            reading.delete(asset)
           }
+        } else if (++hits % 256) {
+          if (depth !== null) result.set(asset, depth)
+          continue
         }
         if (depth !== null) result.set(asset, depth)
         yield

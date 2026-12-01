@@ -205,6 +205,44 @@ test('cached pool admission distinguishes missing and thin depths and invalidate
   assert.deepEqual(depths(), [])
 })
 
+test('pool admission keeps a read when other assets change during it and drops it when the same asset changes', t => {
+  const { book, store } = fixture(t)
+  const pool = (name, token0, token1, liquidity) =>
+    ({ chain: 'eth', pool: name, dex: 'swap', token0, token1, firstSeen: start, liquidity })
+  store.upsertMarket({ id: 'dex:eth:one', kind: 'dex', base: 'test:a', quote: 'test:b' })
+  store.upsertMarket({ id: 'dex:eth:two', kind: 'dex', base: 'test:c', quote: 'test:d' })
+  store.upsertPool(pool('one', 'a', 'b', 99))
+  store.upsertPool(pool('two', 'c', 'd', 99))
+  let reads = 0
+  const read = (assets, during) => {
+    const original = book.poolDepth.bind(book)
+    book.poolDepth = function* (asset, enough) {
+      reads++
+      const depth = yield* original(asset, enough)
+      during?.(asset)
+      return depth
+    }
+    try {
+      const steps = book.poolAdmissionDepths(assets)
+      for (let step = steps.next(); ; step = steps.next()) if (step.done) return [...step.value]
+    } finally { book.poolDepth = original }
+  }
+  // The live node writes pools and markets all the time. A new market for an unrelated asset during the read
+  // must not discard it.
+  let n = 0
+  assert.deepEqual(read(['test:a'], () => store.upsertMarket({ id: 'dex:eth:x' + n++, kind: 'dex', base: 'test:x', quote: 'test:y' })),
+    [['test:a', 99]])
+  reads = 0
+  assert.deepEqual(read(['test:a']), [['test:a', 99]])
+  assert.equal(reads, 0, 'cached')
+  // A write for the asset being read discards that read, so the next read sees the new depth.
+  assert.deepEqual(read(['test:c'], asset => asset === 'test:c' && store.upsertPool(pool('two', 'c', 'd', 50_000))),
+    [['test:c', 99]])
+  reads = 0
+  assert.deepEqual(read(['test:c']), [['test:c', 50_000]])
+  assert.equal(reads, 1)
+})
+
 test('coverage candidates include newly covered markets and drop expired evidence', t => {
   const { book, registry, clock, advance, quote, market } = fixture(t)
   registry.cex('spot', 'OTHER', 'USD')
