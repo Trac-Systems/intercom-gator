@@ -256,14 +256,14 @@ export class Registry {
     if (!fallback || fallback.startsWith('fiat:') || this.curated.get(venue.id)?.has(label)) return false
     return fallback.startsWith('unresolved:') || (!venue.symbolMap?.[label] && !fallback.endsWith(':native'))
   }
-  resolve(venue, label) {
-    const fallback = this.resolveDefault(venue, label)
+  resolve(venue, label, reviewing = false) {
+    const fallback = this.resolveDefault(venue, label, reviewing)
     if (!venue.contracts?.bindings.has(label) || !this.canBindContract(venue, label, fallback)) return fallback
     const id = venue.contracts.bindings.get(label), split = this.splits.get(venue.id + ':' + label)
-    if (id && (split?.asset !== id || split.reviewing)) return id
+    if (id && (reviewing || split?.asset !== id || split.reviewing)) return id
     return 'unresolved:' + venue.id + ':' + label
   }
-  resolveDefault(venue, label) {
+  resolveDefault(venue, label, reviewing = false) {
     if (
       [
         'USD',
@@ -292,7 +292,7 @@ export class Registry {
     // A label split off as another project on this venue stays unresolved until the daily re-check.
     const native = this.nativeSymbols.get(label)
     const split = this.splits.get(venue.id + ':' + label)
-    if (split && !split.reviewing && (!native || split.asset === native)) return 'unresolved:' + venue.id + ':' + label
+    if (!reviewing && split && !split.reviewing && (!native || split.asset === native)) return 'unresolved:' + venue.id + ':' + label
     if (native) return native
     if (explicit) return this.assets.has(explicit) ? explicit : null
     const ids = this.symbols.get(label)
@@ -373,17 +373,23 @@ export class Registry {
     return !!(label && this.curated.get(label.venue)?.has(label.label))
   }
   /** Reclassify a venue's base label after a price split. A contract-managed quote carries the same identity. */
-  rebindLabel(key, asset) {
-    const changed = []
+  *splitMarkets(key, asset, preview) {
     const [venue, label] = key.split(':')
     const managesQuote = this.venues.get(venue)?.contracts?.bindings.has(label)
-    for (const market of this.markets.values()) {
-      if (market.kind !== 'cex' || market.exchange !== venue) continue
+    for (const registered of this.markets.where('exchange', venue)) {
+      if (registered.kind !== 'cex') continue
+      const market = preview?.get(registered.id) ?? registered
       const [baseLabel, quoteLabel] = market.id.split(':')[2].split('-')
       const base = baseLabel === label ? asset : market.base
       const quote = managesQuote && quoteLabel === label ? asset : market.quote
-      if (market.base === base && market.quote === quote) continue
-      const next = { ...market, base, quote }
+      if (market.base !== base || market.quote !== quote) yield { ...market, base, quote }
+    }
+  }
+  rebindLabel(key, asset) {
+    const changed = []
+    for (const next of this.splitMarkets(key, asset)) {
+      const market = this.markets.get(next.id)
+      const { base, quote } = next
       if (this.wireMarkets?.get(market.id)) {
         this.wireMarkets.set(market.id, next)
         this.markets.set(market.id, next)
@@ -415,7 +421,7 @@ export class Registry {
     }))
   }
   /**
-   * Splits checked a day ago or more go back to their asset for one aggregation; applySplits confirms or drops them.
+   * Preview splits checked a day ago or more against their original asset for one aggregation.
    * A split is reviewed early (at most every 10 minutes) when the asset's reference price sits near the detached price
    * and far from the kept one (a turnover or venue-count choice that the token's own price contradicts).
    */
@@ -426,17 +432,12 @@ export class Registry {
       return now - s.checkedAt >= 600_000 && ref > 0 && s.price > 0 && s.keptPrice > 0 &&
         !far(s.price, ref) && far(s.keptPrice, ref)
     }
-    const due = [...this.splits].filter(([, s]) => !s.reviewing &&
-      (!(now - s.checkedAt < SPLIT_REVIEW_MS) || contradicted(s)))
-    if (!due.length) return []
-    this.store.transaction(() => {
-      for (const [key, split] of due) {
-        split.reviewing = true
-        const base = this.resolve(this.venues.get(split.venue) ?? { id: split.venue }, split.label)
-        if (base) this.rebindLabel(key, base)
-      }
-    })
-    return due.map(([key]) => key)
+    const due = new Map()
+    for (const [key, split] of this.splits) {
+      if (now - split.checkedAt < SPLIT_REVIEW_MS && !contradicted(split)) continue
+      due.set(key, this.resolve(this.venues.get(split.venue) ?? { id: split.venue }, split.label, true))
+    }
+    return due
   }
   /**
    * Persist the detachments of one aggregation (collisions from aggregateAssets) and rebind those markets to
@@ -446,14 +447,14 @@ export class Registry {
    */
   /** Whether applySplits would change anything: a split under review, or a supported asset with a proven, current
    * detached group. The book classifies before the last slice when it would not. */
-  splitsPending(collisions, review = []) {
-    if (review.length) return true
+  splitsPending(collisions, review = new Map()) {
+    if (review.size) return true
     for (const record of collisions.values()) {
       if (record.kept?.supported && (record.detached ?? []).some(d => d.proven && d.current)) return true
     }
     return false
   }
-  applySplits(collisions, prices, now, review = []) {
+  applySplits(collisions, prices, now, review = new Map()) {
     const confirmed = new Set()
     const durable = []
     for (const [asset, record] of collisions) {
@@ -463,8 +464,9 @@ export class Registry {
         if (d.proven && d.current) groups.set(d.key, [...(groups.get(d.key) ?? []), d])
       for (const [key, items] of groups) durable.push({ asset, record, key, items })
     }
-    if (!durable.length && !review.length) return confirmed
+    if (!durable.length && !review.size) return confirmed
     this.store.transaction(() => {
+      for (const [key, base] of review) if (base) this.rebindLabel(key, base)
       for (const { asset, record, key, items } of durable) {
         const values = items.map(d => d.price).sort((a, b) => a - b)
         const price = values[(values.length - 1) >> 1] / 2 + values[values.length >> 1] / 2
@@ -475,6 +477,7 @@ export class Registry {
           at: previous?.asset === asset ? previous.at : now, checkedAt: now }
         this.store.setSetting(SPLIT + venue + '/' + label, split)
         this.splits.set(key, split)
+        this.store.onRollback(() => previous ? this.splits.set(key, previous) : this.splits.delete(key))
         confirmed.add(key)
         for (const id of this.rebindLabel(key, 'unresolved:' + key)) {
           const p = prices?.get(id)
@@ -485,11 +488,12 @@ export class Registry {
           }
         }
       }
-      for (const key of review) {
+      for (const key of review.keys()) {
         const split = this.splits.get(key)
-        if (confirmed.has(key) || !split?.reviewing) continue
+        if (confirmed.has(key) || !split) continue
         this.db.prepare('DELETE FROM settings WHERE key=?').run(SPLIT + split.venue + '/' + split.label)
         this.splits.delete(key)
+        this.store.onRollback(() => this.splits.set(key, split))
       }
     })
     return confirmed
@@ -601,8 +605,8 @@ export class Registry {
     }
     return market
   }
-  rankMarkets(snapshots, prices, now, suspects = new Map()) {
-    this.pinned = new Set(
+  rankMarkets(snapshots, prices, now, suspects = new Map(), staleRanks = []) {
+    const pinned = new Set(
       this.db
         .prepare('SELECT asset FROM watchlist UNION SELECT asset FROM portfolio')
         .all()
@@ -616,12 +620,17 @@ export class Registry {
     const reserved = new Set(this.fixedRanks.values())
     let rank = 0
     this.store.transaction(() => {
+      const setRank = (asset, rank) => {
+        const previous = asset.rank
+        this.store.setAssetRank(asset.id, rank)
+        asset.rank = rank
+        this.store.onRollback(() => { asset.rank = previous })
+      }
       const supported = new Set(ranked.map(p => p.asset))
-      for (const id of snapshots.keys()) {
-        const asset = this.assets.get(id)
-        if (asset?.rank != null && !this.fixedRanks.has(id) && !supported.has(id)) {
-          this.store.setAssetRank(asset.id, null)
-          asset.rank = null
+      for (const ids of [snapshots.keys(), staleRanks]) {
+        for (const id of ids) {
+          const asset = this.assets.get(id)
+          if (asset?.rank != null && !this.fixedRanks.has(id) && !supported.has(id)) setRank(asset, null)
         }
       }
       for (const p of ranked) {
@@ -630,14 +639,10 @@ export class Registry {
         do {
           rank++
         } while (reserved.has(rank))
-        if (a.rank !== rank) {
-          a.rank = rank
-          this.store.setAssetRank(a.id, rank)
-        }
+        if (a.rank !== rank) setRank(a, rank)
       }
     })
-    this.main.clear()
-    this.active.clear()
+    const main = new Map(), active = new Map()
     for (const p of prices.values()) {
       // An unverified volume (including zero) cannot pick a main market or stop exploration.
       if (!p.provenAgents.length) continue
@@ -645,13 +650,16 @@ export class Registry {
       const fx = snapshots.get(p.quote)
       const rate = p.quote === 'fiat:USD' ? 1 : fx?.why.provenSources || fx?.why.referenceProviders?.length ? fx.price : 0
       const reported = p.usdVolume ?? p.baseVolume * p.price * rate
-      this.active.set(p.id, (reported > 0 || p.baseVolume > 0) && now - p.at <= 3600000)
+      active.set(p.id, (reported > 0 || p.baseVolume > 0) && now - p.at <= 3600000)
       // An implausible venue volume (volume-guard.js) never picks the main market.
       const volume = suspects.has(p.id) ? 0 : reported
-      const best = this.main.get(p.base)
+      const best = main.get(p.base)
       if (!best || volume > best.volume || (volume === best.volume && p.id < best.id))
-        this.main.set(p.base, { id: p.id, volume })
+        main.set(p.base, { id: p.id, volume })
     }
+    const previous = { main: this.main, active: this.active, pinned: this.pinned }
+    Object.assign(this, { pinned, main, active })
+    this.store.onRollback(() => Object.assign(this, previous))
   }
   marketRank(market) {
     const rank = this.assets.get(market.base)?.rank

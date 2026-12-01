@@ -7,6 +7,7 @@ import { zeroTickerBook, marketHalts } from '../sources/cex.js'
 import { marketUsdVolume, quoteRate } from './collisions.js'
 import { volumeSuspects } from './volume-guard.js'
 import { evidenceComparisons } from './evidence-comparisons.js'
+import { PersistedBookPrices } from './persisted-prices.js'
 
 /** Largest spread between an asset's references that still makes one anchor (stablecoins: their 1% de-peg rule x2). */
 export const REFERENCE_AGREEMENT = Object.freeze({ stable: 0.02, other: 0.1 })
@@ -57,7 +58,8 @@ const REBUILD_SPACING = 4
 // routine calls failed with "Daemon unavailable"). Only the first rebuild after start runs inside a read.
 const READ_LIMIT_MS = 15_000
 const SLICE_MS = 25
-const STALE_SLICE_MS = 100
+const STALE_SLICE_MS = 50
+const POOL_DEPTH_PAGE = 512
 // A background rebuild waits at most this long for its spacing, so a long first (cold) rebuild cannot push the next one
 // past READ_LIMIT_MS (bench 11-20: 15.6 s -> one read rebuilt at once, 578 ms).
 // Change-figure candle lookups are reused this long (same bucket) instead of re-read on every rebuild.
@@ -220,8 +222,7 @@ export class MarketBook {
     this.history = store.candleClose ?? (({ asset, tf, at, from, to }) => history.get(at, asset, tf, at, from, to - 1))
     this.historyCache = new Map()
     this.referenceRows = db.prepare('SELECT * FROM engine_references WHERE at>=? ORDER BY asset,provider')
-    this.persistedPrices = (this.evidence ? store.reader : db).prepare(`SELECT p.*,${this.evidence ? 'segment_stale_since(p.asset,s.staleSince)' : 's.staleSince'} AS staleSince FROM prices p
-      LEFT JOIN store_market_list s ON s.asset=p.asset`)
+    this.persistedPrices = new PersistedBookPrices(store)
     this.rebuilding = null
     this.rebuildTimer = null
     this.rebuildError = null
@@ -237,6 +238,13 @@ export class MarketBook {
       WHERE m.id GLOB 'dex:*:*' AND (m.base IN wanted OR m.quote IN wanted)
       AND p.chain=substr(m.id,5,${separator}-1) AND p.pool=substr(m.id,5+${separator})
       AND p.liquidity IS NOT NULL`)
+    // Both side indexes end in rowid, so the join probes at most one page of pools per call.
+    this.poolPages = ['base', 'quote'].map(side => db.prepare(`WITH page AS MATERIALIZED (
+      SELECT id,rowid FROM markets INDEXED BY engine_${side}_markets WHERE ${side}=? AND rowid>?
+      ORDER BY rowid LIMIT ${POOL_DEPTH_PAGE}
+    ) SELECT max(m.rowid) AS last,count(*) AS n,max(p.liquidity) AS depth FROM page m
+      LEFT JOIN pools p ON m.id GLOB 'dex:*:*' AND p.chain=substr(m.id,5,${separator}-1)
+      AND p.pool=substr(m.id,5+${separator})`))
   }
   coverage(id, window) {
     if (this.halted.has(id)) return 0
@@ -569,17 +577,40 @@ export class MarketBook {
     }
     return depths
   }
-  classify(snapshots, now, priorStale, depths = this.poolDepthMap(snapshots), prices = this.marketPrices) {
-    const dexAssets = new Set(), tradedOnDex = new Set(), supportedCex = new Set()
-    const supported = new Set(), zeroTurnover = new Map(), lastMarketExpiry = new Map(), turnoverChains = new Set()
-    for (const m of this.registry.markets.values()) {
-      if (m.kind !== 'dex') continue
-      if (snapshots.has(m.base)) dexAssets.add(m.base)
-      if (snapshots.has(m.quote)) dexAssets.add(m.quote)
+  *poolDepthPages(assets, enough = Infinity) {
+    const depths = new Map()
+    for (const asset of assets) {
+      let depth
+      for (const query of this.poolPages) {
+        let after = -Infinity
+        while (!(depth >= enough)) {
+          const page = query.get(asset, after)
+          if (page.depth != null) depth = Math.max(depth ?? 0, page.depth)
+          yield
+          if (page.n < POOL_DEPTH_PAGE) break
+          after = page.last
+        }
+      }
+      if (depth != null) depths.set(asset, depth)
     }
+    return depths
+  }
+  *dexAssets(snapshots) {
+    const assets = new Set()
+    let n = 0
+    for (const m of this.registry.markets.values()) {
+      if (++n % 2048 === 0) yield
+      if (m.kind !== 'dex') continue
+      if (snapshots.has(m.base)) assets.add(m.base)
+      if (snapshots.has(m.quote)) assets.add(m.quote)
+    }
+    return assets
+  }
+  visibilityInputs(snapshots, now, prices) {
+    const tradedOnDex = new Set(), supportedCex = new Set()
+    const supported = new Set(), zeroTurnover = new Map(), lastMarketExpiry = new Map(), turnoverChains = new Set()
     for (const m of prices.values()) {
-      if (snapshots.has(m.base))
-        lastMarketExpiry.set(m.base, Math.max(lastMarketExpiry.get(m.base) ?? 0, m.at + 3 * m.window))
+      lastMarketExpiry.set(m.base, Math.max(lastMarketExpiry.get(m.base) ?? 0, m.at + 3 * m.window))
       if (!m.provenAgents.length || now - m.at > Math.min(3 * m.window, MARKET_POLICY.maxPriceAge)) continue
       if (m.kind === 'cex') {
         supportedCex.add(m.base)
@@ -601,6 +632,10 @@ export class MarketBook {
         zeroTurnover.set(m.base, [Math.min(range[0], usd), Math.max(range[1], usd)])
       }
     }
+    return { tradedOnDex, supportedCex, supported, zeroTurnover, lastMarketExpiry, turnoverChains }
+  }
+  classify(snapshots, now, depths, dexAssets, inputs) {
+    const { tradedOnDex, supportedCex, supported, zeroTurnover, lastMarketExpiry, turnoverChains } = inputs
     for (const p of snapshots.values()) {
       p.staleSince = null
       const range = zeroTurnover.get(p.asset)
@@ -609,7 +644,7 @@ export class MarketBook {
         (!p.why.fresh && range && p.price >= range[0] * (1 - 1e-12) && p.price <= range[1] * (1 + 1e-12))
       if (p.why.stale || now - p.at > MARKET_POLICY.maxPriceAge) {
         p.visibility = 'stale'
-        p.staleSince = Math.min(priorStale.get(p.asset) ?? now, p.at + MARKET_POLICY.maxPriceAge,
+        p.staleSince = Math.min(this.persistedPrices.rows.get(p.asset)?.source.staleSince ?? now, p.at + MARKET_POLICY.maxPriceAge,
           lastMarketExpiry.get(p.asset) ?? now)
       } else if (!confirmed) {
         p.visibility = 'unconfirmed'
@@ -674,9 +709,8 @@ export class MarketBook {
     this.rebuildTimer = setTimeout(() => { this.rebuildTimer = null; this.rebuildSliced() }, wait)
     this.rebuildTimer.unref?.()
   }
-  /** Run one rebuild in slices of about SLICE_MS, yielding to the event loop in between. Shared state (medians,
-   * snapshots, ranks, splits, stored prices) changes only in the last slice, so a read never sees half a rebuild.
-   * A synchronous rebuild meanwhile supersedes it; an error makes the next read rebuild at once and report it. */
+  /** Run one rebuild in slices of about SLICE_MS. Publish medians, snapshots, ranks, splits and stored prices
+   * together before recording candle samples. An error makes the next read rebuild at once and report it. */
   rebuildSliced() {
     if (this.rebuilding || this.stopped) return
     const token = this.rebuilding = { steps: this.rebuildSteps(this.clock(), true) }
@@ -711,6 +745,7 @@ export class MarketBook {
     this.rebuilding = null
     clearTimeout(this.rebuildTimer)
     this.rebuildTimer = null
+    this.persistedPrices.stop()
   }
   *rebuildSteps(now, sliced) {
     let busy = 0, mark = performance.now()
@@ -718,18 +753,30 @@ export class MarketBook {
     const sliceMs = now - this.refreshed >= READ_LIMIT_MS && this.refreshed > -Infinity
       ? Math.max(this.sliceMs, STALE_SLICE_MS) : this.sliceMs
     const late = () => sliced && performance.now() - mark > sliceMs
+    const finish = function* (steps) {
+      for (;;) {
+        const { done, value } = steps.next()
+        if (done) return value
+        if (late()) { busy += performance.now() - mark; yield; mark = performance.now() }
+      }
+    }
     // Ingests during a sliced rebuild mark the book dirty again for the next one.
     if (sliced) this.dirty = false
     this.haltRevision = this.registry.haltRevision
     const referencePrices = this.registry.referencePrices(now)
     const review = this.registry.reviewSplits(now, referencePrices)
+    const reviewMarkets = new Map()
+    for (const [key, base] of review) {
+      if (!base) continue
+      for (const market of this.registry.splitMarkets(key, base, reviewMarkets)) reviewMarkets.set(market.id, market)
+    }
     const prices = new Map()
     const followed = new Map()
     const observed = new Set(), haltedBases = new Set()
     if (!this.latest || now - this.latestChecked >= LATEST_CHECK_MS) this.checkLatest(now)
     const standing = new Map()
     for (const [id, rows] of this.latest) {
-      const market = this.registry.markets.get(id)
+      const market = reviewMarkets.get(id) ?? this.registry.markets.get(id)
       if (!market) continue
       if (late()) { busy += performance.now() - mark; yield; mark = performance.now() }
       const eligible = []
@@ -808,82 +855,36 @@ export class MarketBook {
     const collisions = new Map()
     const suspects = this.guardVolumes(prices)
     if (late()) { busy += performance.now() - mark; yield; mark = performance.now() }
-    const aggregate = aggregateAssetsSteps(this.registry.assets, prices.values(), now, anchors,
+    const next = yield* finish(aggregateAssetsSteps(this.registry.assets, prices.values(), now, anchors,
       { pinned: m => this.registry.mapped(m), collisions, referencePrices, dayRatio: m => this.dayRatio(m, now),
-        lenders: this.siblings, suspects })
-    let next
-    for (;;) {
-      const { done, value } = aggregate.next()
-      if (done) { next = value; break }
-      if (late()) { busy += performance.now() - mark; yield; mark = performance.now() }
-    }
+        lenders: this.siblings, suspects }))
     // Candle lookups for the change figures read only history written by earlier rebuilds: done before the last slice.
     const changes = [['change1h', 3600000, '1m', 120000], ['change24h', DAY, '1h', 7200000],
-      ['change7d', 7 * DAY, '1h', 7200000]]
-    const history = asset => changes.map(([, offset, frame, tolerance]) => {
-      const cutoff = now - offset
-      const width = frame === '1m' ? 60000 : 3600000
-      const ts = Math.floor(cutoff / width) * width
-      // The older candles behind the change figures barely move between rebuilds (every few seconds on a
-      // busy node). Reuse each lookup within the same candle bucket for HISTORY_TTL_MS (hourly: HOURLY_HISTORY_TTL_MS).
-      const key = asset + '|' + offset + '|' + ts
-      const hit = this.historyCache.get(key)
+      ['change7d', 7 * DAY, '1h', 7200000]].map(([field, offset, tf, tolerance]) => {
+        const at = now - offset
+        const width = tf === '1m' ? 60000 : 3600000
+        const ts = Math.floor(at / width) * width
+        return { field, tf, at, from: ts - tolerance, to: ts + 1, key: '|' + offset + '|' + ts,
+          until: now + (tf === '1h' ? HOURLY_HISTORY_TTL_MS : HISTORY_TTL_MS) }
+      })
+    const history = (asset, cached) => changes.map(({ tf, at, from, to, key, until }) => {
+      // The older candles behind the live figures barely move between rebuilds.
+      const cacheKey = cached ? asset + key : null
+      const hit = cached && this.historyCache.get(cacheKey)
       if (hit && hit.until > now) return hit.value
-      const value = this.history({ asset, tf: frame, at: cutoff, from: ts - tolerance, to: ts + 1 }) ?? null
-      this.historyCache.set(key, { value, until: now + (frame === '1h' ? HOURLY_HISTORY_TTL_MS : HISTORY_TTL_MS) })
+      const value = this.history({ asset, tf, at, from, to }) ?? null
+      if (cached) this.historyCache.set(cacheKey, { value, until })
       return value
     })
-    const looked = new Map()
-    for (const asset of next.keys()) {
-      if (late()) { busy += performance.now() - mark; yield; mark = performance.now() }
-      looked.set(asset, history(asset))
-    }
-    if (this.historyCache.size > 4 * changes.length * next.size) {
-      for (const [key, hit] of this.historyCache) if (hit.until <= now) this.historyCache.delete(key)
-    }
-    if (late()) { busy += performance.now() - mark; yield; mark = performance.now() }
-    // Retain a last-known value after raw-history pruning. If raw evidence still exists
-    // but is now ineligible (mute, missing FX), remove its cached valuation on restart too.
-    const retired = [], priorStale = new Map()
-    for (const row of this.persistedPrices.iterate()) {
-      if (row.staleSince != null) priorStale.set(row.asset, row.staleSince)
-      if (next.has(row.asset)) continue
-      // A remaining fiat-only market may still trade without a live USD conversion.
-      if (observed.has(row.asset) && !haltedBases.has(row.asset)) {
-        retired.push(row.asset)
-        continue
-      }
-      next.set(row.asset, {
-        ...row,
-        price: +row.price,
-        priceText: row.price,
-        trust: 'red',
-        agents: 0,
-        exchanges: 0,
-        why: {
-          agents: 0,
-          provenAgents: 0,
-          provenSources: 0,
-          provenVolume24h: 0,
-          exchanges: 0,
-          pools: 0,
-          independentSources: 0,
-          fresh: false,
-          stale: true,
-          ageMs: Math.max(0, now - row.at),
-          spreadPct: null,
-          depegs: [],
-        },
-      })
-    }
+    yield* finish(this.persistedPrices.load())
     // Change figures, history breaks and candle samples: this rebuild's own objects and book-private state only.
     const samples = [], drops = []
     for (const result of next.values()) {
       if (late()) { busy += performance.now() - mark; yield; mark = performance.now() }
       const day = result.dayRatio
       delete result.dayRatio
-      const old = looked.get(result.asset) ?? history(result.asset)
-      changes.forEach(([field], i) => {
+      const old = history(result.asset, true)
+      changes.forEach(({ field }, i) => {
         result[field] = old[i] && +old[i].close > 0 ? (result.price / +old[i].close - 1) * 100 : null
       })
       const off = day > 0 && result.change24h != null ? Math.abs(Math.log((1 + result.change24h / 100) / day)) : 0
@@ -916,78 +917,139 @@ export class MarketBook {
       )
         samples.push({ asset: result.asset, price: sample, at: result.at })
     }
-    // Visibility depends on the medians' base and quote, which applySplits can rebind: classified ahead of the last
-    // slice unless a split is pending (rare), then after it as before.
-    const depths = this.poolDepthMap(next)
-    const splitting = this.registry.splitsPending(collisions, review)
-    if (!splitting) this.classify(next, now, priorStale, depths, prices)
-    if (late()) { busy += performance.now() - mark; yield; mark = performance.now() }
-    // The last slice: everything shared changes together.
-    this.marketPrices = prices
-    this.volumeSuspects = suspects
-    this.registry.applySplits(collisions, this.marketPrices, now, review)
-    this.collisions = collisions
-    if (splitting) this.classify(next, now, priorStale, depths, prices)
-    this.registry.rankMarkets(next, this.marketPrices, now, this.volumeSuspects)
-    // Stored prices are collected here and written after the swap (next slice).
-    const changed = [], writes = []
-    for (const result of next.values()) {
-      const previous = this.snapshots.get(result.asset)
-      if (
-        !previous ||
-        result.visibility !== previous.visibility ||
-        result.staleSince !== previous.staleSince ||
-        result.price !== previous.price ||
-        result.priceText !== previous.priceText ||
-        result.trust !== previous.trust ||
-        result.at !== previous.at ||
-        result.marketCap !== previous.marketCap ||
-        result.fdv !== previous.fdv ||
-        result.exchanges !== previous.exchanges ||
-        result.agents !== previous.agents ||
-        result.volume24h !== previous.volume24h ||
-        result.change24h !== previous.change24h ||
-        result.change1h !== previous.change1h ||
-        result.change7d !== previous.change7d
-      ) {
-        const price = result.priceText ?? decimal(result.price)
-        if (price == null) continue
-        writes.push({ asset: result.asset, at: result.at, row: { ...result, price } })
-        changed.push(result)
+    if (this.historyCache.size > 4 * changes.length * next.size) {
+      let n = 0
+      for (const [key, hit] of this.historyCache) {
+        if (hit.until <= now) this.historyCache.delete(key)
+        if (++n % 256 === 0 && late()) { busy += performance.now() - mark; yield; mark = performance.now() }
       }
     }
+
+    const aggregated = new Map(next)
+    const retired = new Set(), staleRanks = new Set(), staleWrites = new Map()
+    let inputs = this.visibilityInputs(aggregated, now, prices)
+    const staleHistory = asset => history(asset, false)
+    const addFallback = (asset, entry) => {
+      const result = this.persistedPrices.fallback(asset, entry, now, inputs.lastMarketExpiry.get(asset), staleHistory)
+      next.set(asset, result)
+      if (entry.needsWrite) staleWrites.set(asset, result)
+      else staleWrites.delete(asset)
+    }
+    let n = 0
+    const shouldRetire = asset => observed.has(asset) && !haltedBases.has(asset)
+    for (const [asset, entry] of this.persistedPrices.rows) {
+      if (++n % 128 === 0 && late()) { busy += performance.now() - mark; yield; mark = performance.now() }
+      if (aggregated.has(asset)) {
+        entry.snapshot = null
+        entry.basedOn = null
+        entry.refreshAt = null
+        continue
+      }
+      // A remaining fiat-only market may still trade without a live USD conversion.
+      if (shouldRetire(asset)) {
+        retired.add(asset)
+        continue
+      }
+      if (this.registry.assets.get(asset)?.rank != null) staleRanks.add(asset)
+      if (this.historyBreaks.size) this.historyBreaks.delete(asset)
+      addFallback(asset, entry)
+    }
+
+    // Only an aggregate can be classified as live or dust. Persisted fallbacks are always stale.
+    const dexAssets = yield* finish(this.dexAssets(aggregated))
+    const depths = next.size <= 8192 ? this.poolDepthMap(next)
+      : yield* finish(this.poolDepthPages(dexAssets, MARKET_POLICY.minPoolLiquidityUsd))
+    const splitting = this.registry.splitsPending(collisions, review)
+    const changed = [], writes = []
+    const collectChanges = () => {
+      for (const result of aggregated.values()) {
+        const previous = this.snapshots.get(result.asset)
+        if (
+          !previous ||
+          result.visibility !== previous.visibility ||
+          result.staleSince !== previous.staleSince ||
+          result.price !== previous.price ||
+          result.priceText !== previous.priceText ||
+          result.trust !== previous.trust ||
+          result.at !== previous.at ||
+          result.marketCap !== previous.marketCap ||
+          result.fdv !== previous.fdv ||
+          result.exchanges !== previous.exchanges ||
+          result.agents !== previous.agents ||
+          result.volume24h !== previous.volume24h ||
+          result.change24h !== previous.change24h ||
+          result.change1h !== previous.change1h ||
+          result.change7d !== previous.change7d
+        ) {
+          const price = result.priceText ?? decimal(result.price)
+          if (price == null) continue
+          writes.push({ ...result, price })
+          changed.push(result)
+        }
+      }
+    }
+    if (!splitting) {
+      this.classify(aggregated, now, depths, dexAssets, inputs)
+      collectChanges()
+    }
+    if (sliced) { busy += performance.now() - mark; yield; mark = performance.now() }
+    // Include independent price edits (such as a supply cap expiry) which happened
+    // after the persisted rows were read. Both the fallback and its write use the new row.
+    this.store.deferred?.relieve()
+    for (const asset of this.persistedPrices.dirty) {
+      if (aggregated.has(asset)) continue
+      const entry = this.persistedPrices.reload(asset)
+      if (!entry || shouldRetire(asset)) {
+        next.delete(asset)
+        staleWrites.delete(asset)
+        staleRanks.delete(asset)
+        if (entry) retired.add(asset)
+        else retired.delete(asset)
+        continue
+      }
+      if (this.registry.assets.get(asset)?.rank != null) staleRanks.add(asset)
+      addFallback(asset, entry)
+    }
+    // Publish prices, medians, splits and ranks together.
+    this.store.transaction(() => {
+      this.registry.applySplits(collisions, prices, now, review)
+      if (splitting) {
+        const before = inputs.lastMarketExpiry
+        inputs = this.visibilityInputs(aggregated, now, prices)
+        this.classify(aggregated, now, depths, dexAssets, inputs)
+        collectChanges()
+        for (const asset of new Set([...before.keys(), ...inputs.lastMarketExpiry.keys()])) {
+          if (next.has(asset) && !aggregated.has(asset)) addFallback(asset, this.persistedPrices.rows.get(asset))
+        }
+      }
+      for (const [asset, result] of staleWrites) {
+        writes.push({ ...result, price: result.priceText })
+        changed.push(result)
+      }
+      // A mute or source expiry can make the newest eligible source timestamp move backwards.
+      if (this.evidence) writes.sort((a, b) => a.asset < b.asset ? -1 : Number(a.asset !== b.asset))
+      if (writes.length) this.store.upsertPrices(writes, { replace: true })
+      for (const id of retired) this.store.removePrice(id)
+      this.registry.rankMarkets(aggregated, prices, now, suspects, staleRanks)
+    })
+    this.marketPrices = prices
+    this.volumeSuspects = suspects
+    this.collisions = collisions
     this.snapshots = next
+    this.persistedPrices.publication.at = now
     this.refreshed = this.clock()
     if (!sliced) this.dirty = false
     if (late()) { busy += performance.now() - mark; yield; mark = performance.now() }
-    // A synchronous rebuild that supersedes this one finishes it first (rebuildNow), so these writes are never lost.
-    // Background rebuilds write in transactions of about one slice each: a live node changes thousands of prices and
-    // candles per rebuild (owner node 11-20: one 0.4-0.7 s write). Each row stays whole; a sync rebuild writes once.
+
+    // Candle history is read before publication and recorded afterward as before.
     const ops = []
-    // Keep adjacent primary-key pages in the same write slice.
-    if (this.evidence) {
-      const byAsset = (a, b) => a.asset < b.asset ? -1 : Number(a.asset !== b.asset)
-      writes.sort(byAsset)
-      samples.sort(byAsset)
-      retired.sort()
-    }
+    if (this.evidence) samples.sort((a, b) => a.asset < b.asset ? -1 : Number(a.asset !== b.asset))
     for (const asset of drops) ops.push(() => this.store.clearCandles(asset))
-    // A mute or source expiry can make the newest eligible source timestamp move backwards.
-    if (this.evidence) {
-      for (let i = 0; i < writes.length; i += 128) {
-        const rows = writes.slice(i, i + 128).map(({ row }) => row)
-        ops.push(() => this.store.upsertPrices(rows, { replace: true }))
-      }
-    } else {
-      for (const { row } of writes) ops.push(() => this.store.upsertPrice(row, { replace: true }))
-    }
     const firstSample = ops.length
     for (let i = 0; i < samples.length; i += 200) {
       const chunk = samples.slice(i, i + 200)
       ops.push(() => this.store.recordPrices(chunk))
     }
-    const endSamples = ops.length
-    for (const id of retired) ops.push(() => this.store.removePrice(id))
     for (let i = 0; i < ops.length;) {
       this.store.deferred?.relieve()
       this.store.relieveCandleProjection()
@@ -996,8 +1058,7 @@ export class MarketBook {
       let end = ops.length
       if (this.evidence) {
         if (i < firstSample) end = Math.min(firstSample, i + 64)
-        else if (i < endSamples) end = Math.min(endSamples, i + 16)
-        else end = Math.min(end, i + 4096)
+        else end = Math.min(end, i + 16)
       }
       this.store.transaction(() => {
         while (i < end) {
@@ -1007,8 +1068,11 @@ export class MarketBook {
       })
       if (i < ops.length) { busy += performance.now() - mark; yield; mark = performance.now() }
     }
+    for (const result of changed) {
+      this.onPrice(result)
+      if (late()) { busy += performance.now() - mark; yield; mark = performance.now() }
+    }
     this.rebuildMs = busy + performance.now() - mark
-    for (const result of changed) this.onPrice(result)
     return next
   }
 }

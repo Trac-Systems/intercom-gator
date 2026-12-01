@@ -477,4 +477,10 @@ export const migrations = [
       db.exec('UPDATE reporters SET strikes=0, mutedUntil=0 WHERE strikes>0 OR mutedUntil>0')
     },
   },
+  {
+    id: 'engine-025-market-base',
+    up(db) {
+      db.exec('CREATE INDEX engine_base_markets ON markets(base)')
+    },
+  },
 ]
