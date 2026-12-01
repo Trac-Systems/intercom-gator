@@ -1,3 +1,4 @@
+import { gzipSync, gunzipSync } from 'node:zlib'
 import { RateLimited } from '../../scheduler/index.js'
 import { currencyContracts, directoryFor } from './catalog.js'
 import { checkPrice, chooseContract, dexEvidence, venueQuotes } from './evidence.js'
@@ -5,13 +6,17 @@ import { registerVenueTokens } from './tokens.js'
 
 const HOUR = 3_600_000
 const DAY = 24 * HOUR
+const MAX_SAVED_PAIRS = 25_000
+const MAX_CHECKPOINT_BYTES = 16 * 1024 ** 2
 
-/** Local evidence for one spot venue. Only the names of labels this reader took ownership of survive restart.
- * Old associations stay quarantined until both a fresh directory and an independent live ticker are available. */
+/** Local evidence for one spot venue. A restart can reuse a binding while the directory and the
+ * independently read ticker that supported it are still current. */
 class VenueContracts {
   constructor(engine, venue, evidence, tokens) {
     Object.assign(this, { engine, venue, evidence, tokens })
     this.key = 'engine-cex-contracts/' + venue.id
+    this.directoryKey = 'engine-cex-contract-directory/' + venue.id
+    this.checkpointKey = 'engine-cex-contract-checkpoint/' + venue.id
     this.bindings = new Map((engine.store.getSetting(this.key) ?? []).map(label => [label, null]))
     this.directory = new Map()
     this.readAt = -Infinity
@@ -30,17 +35,88 @@ class VenueContracts {
     this.marketRows = engine.store.writer.prepare("SELECT id FROM markets WHERE exchange=? AND kind='cex'")
     this.spec = directoryFor(venue)
     venue.contracts = this
-    if (this.bindings.size) this.apply(this.bindings, new Set(this.bindings.keys()))
+    this.restore()
+    if (this.bindings.size) this.apply(this.bindings, new Set(this.bindings.keys()), { persist: false })
   }
 
   url() { return new URL(this.spec.path, this.venue.ticker.url).href }
 
-  apply(next, changed) {
+  restore() {
+    const { registry, store, clock } = this.engine, now = clock()
+    const directory = store.getSetting(this.directoryKey)
+    if (directory?.source !== this.url() || !(directory.at <= now && now - directory.at <= DAY + HOUR)) return
+    const saved = store.getSetting(this.checkpointKey)
+    if (typeof saved !== 'string') return
+    let checkpoint
+    try {
+      checkpoint = JSON.parse(gunzipSync(Buffer.from(saved, 'base64'), { maxOutputLength: MAX_CHECKPOINT_BYTES }))
+    } catch {
+      return
+    }
+    if (checkpoint?.directoryAt !== directory.at || checkpoint.tickerUrl !== this.venue.ticker.url) return
+
+    this.directory = new Map(directory.entries)
+    this.source = directory.source
+    this.readAt = directory.at
+    this.nextDirectory = directory.at + DAY
+    this.listed = new Set(checkpoint.listed)
+    this.missing = new Set(checkpoint.missing)
+    this.invalidated = new Set(checkpoint.invalidated)
+    this.venue.lastTickers = new Map(checkpoint.tickers.filter(([, tick]) => tick.at <= now))
+    this.venue.volumeEvidence = new Map(checkpoint.volume)
+    const quotes = venueQuotes(this.venue, registry, now)
+    for (const [label, asset] of checkpoint.bindings) {
+      if (!this.bindings.has(label) || this.invalidated.has(label) || !this.directory.get(label)?.includes(asset)) continue
+      const token = registry.assets.get(asset), fallback = registry.resolveDefault(this.venue, label)
+      if (!token || !registry.chains.has(token.chain) || token.kind === 'nft' ||
+          (!registry.seedIds.has(asset) && token.decimals == null) ||
+          !registry.canBindContract(this.venue, label, fallback)) continue
+      // Only a ticker on an already-associated pair can carry a binding through startup.
+      // A detached pair's older rows must still be excluded by Registry.register.
+      const current = quotes.get(label)?.filter(({ market }) => {
+        const registered = registry.markets.get(market)
+        const [base] = market.split(':')[2].split('-')
+        return (base === label ? registered.base : registered.quote) === asset
+      })
+      if (!current?.length) continue
+      this.bindings.set(label, asset)
+      for (const tick of current) this.nextTickerExpiry = Math.min(this.nextTickerExpiry, tick.until)
+    }
+  }
+
+  saveCheckpoint(next, saveDirectory) {
+    const { store } = this.engine, { lastTickers, volumeEvidence } = this.venue
+    if (saveDirectory) store.setSetting(this.directoryKey, {
+      source: this.source, at: this.readAt, entries: [...this.directory],
+    })
+    if (!this.directory.size || lastTickers?.size > MAX_SAVED_PAIRS || this.missing.size > MAX_SAVED_PAIRS) {
+      store.setSetting(this.checkpointKey, null)
+      return
+    }
+    // Keep the frequently overwritten ticker checkpoint compact. The directory
+    // is saved only with a successful refresh, in the same transaction.
+    const checkpoint = JSON.stringify({
+      directoryAt: this.readAt,
+      tickerUrl: this.venue.ticker.url,
+      bindings: [...next].filter(([, asset]) => asset != null),
+      listed: [...this.listed],
+      missing: [...this.missing],
+      invalidated: [...this.invalidated],
+      tickers: [...(lastTickers ?? [])],
+      volume: [...(volumeEvidence ?? [])],
+    })
+    store.setSetting(this.checkpointKey, Buffer.byteLength(checkpoint) <= MAX_CHECKPOINT_BYTES
+      ? gzipSync(checkpoint, { level: 1 }).toString('base64') : null)
+  }
+
+  apply(next, changed, { persist = true, saveDirectory = false } = {}) {
     const { registry, book, store } = this.engine, previous = this.bindings
     const markets = []
-    for (const { id } of this.marketRows.all(this.venue.id)) {
-      const [base, quote] = id.split(':')[2].split('-')
-      if (changed.has(base) || changed.has(quote)) markets.push({ previous: registry.markets.get(id), base, quote })
+    if (changed.size) {
+      for (const { id } of this.marketRows.iterate(this.venue.id)) {
+        const [base, quote] = id.split(':')[2].split('-')
+        if (changed.has(base) || changed.has(quote)) markets.push({ previous: registry.markets.get(id), base, quote })
+      }
     }
     this.bindings = next
     try {
@@ -48,13 +124,14 @@ class VenueContracts {
         if ([...changed].some(label => previous.has(label) !== next.has(label)))
           store.setSetting(this.key, [...next.keys()])
         for (const m of markets) registry.cex(this.venue.id, m.base, m.quote, m.previous.symbol)
+        if (persist) this.saveCheckpoint(next, saveDirectory)
       })
     } catch (error) {
       this.bindings = previous
       for (const m of markets) registry.markets.set(m.previous.id, m.previous)
       throw error
     }
-    book.dirty = true
+    if (changed.size) book.dirty = true
   }
 
   // Absence is meaningful only after a full catalog of spot tickers. Coinbase can span many cursor pages.
@@ -68,7 +145,7 @@ class VenueContracts {
       this.listed = this.pages
       this.pages = new Set()
     }
-    this.sync()
+    this.sync({ checkpoint: true })
   }
 
   expire(now = this.engine.clock()) {
@@ -93,7 +170,7 @@ class VenueContracts {
       this.logged.clear()
       this.retry.clear()
       this.partial.clear()
-      this.sync()
+      this.sync({ saveDirectory: true })
     } catch (error) {
       if (!(error instanceof RateLimited) && this.duringRead === during) this.nextDirectory = clock() + HOUR
       throw error
@@ -113,7 +190,7 @@ class VenueContracts {
     this.engine.emit('sourceError', { message: this.venue.id + ' ' + label + ' contract binding withheld: ' + reason })
   }
 
-  sync() {
+  sync({ checkpoint = false, saveDirectory = false } = {}) {
     const { engine, venue } = this, { registry, clock, book } = engine
     this.nextTickerExpiry = Infinity
     if (!this.directory.size && !this.bindings.size && !this.duringRead) {
@@ -173,7 +250,7 @@ class VenueContracts {
     const changed = new Set(), old = this.bindings
     for (const [label, asset] of next) if (old.get(label) !== asset) changed.add(label)
     for (const label of old.keys()) if (!next.has(label)) changed.add(label)
-    if (changed.size) this.apply(next, changed)
+    if (changed.size || saveDirectory || (checkpoint && this.directory.size)) this.apply(next, changed, { saveDirectory })
   }
 
   async verify() {

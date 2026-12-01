@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { EventEmitter } from 'node:events'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { loadBundle } from '@gator/bundle'
 import { openStore } from '@gator/store'
 import { Engine, migrations } from '../src/index.js'
@@ -24,8 +27,8 @@ class Transport extends EventEmitter {
   send(ch, message) { this.sent.push([ch, message]); return true }
 }
 
-async function setup(t, store) {
-  let now = 1_800_000_000_000
+async function setup(t, store, initialNow = 1_800_000_000_000) {
+  let now = initialNow
   const http = { directory: [currency('LOCALX', A)], tickers: [tick('LOCALX')], calls: [] }
   const fetch = async (url, init) => {
     http.calls.push({ url, method: init.method ?? 'GET' })
@@ -140,7 +143,7 @@ test('a fresh independent DEX price vetoes a >3x disagreement, logs locally and 
   assert.equal(f.base('LOCALX'), 'unresolved:gate:LOCALX')
 })
 
-test('delist, halt, relist and restart require fresh venue evidence and detach the old contract', async t => {
+test('delist, halt and relist require fresh venue evidence and detach the old contract', async t => {
   const f = await setup(t)
   for (const address of [A, B]) f.registry.registerToken('ethereum', address, { symbol: 'LOCALX', decimals: 18 })
   await f.poll(); await f.directory()
@@ -160,13 +163,66 @@ test('delist, halt, relist and restart require fresh venue evidence and detach t
   await f.poll(); await f.directory()
   assert.equal(f.base('LOCALX'), NEW)
   assert.equal(f.store.writer.prepare('SELECT * FROM asset_markets WHERE asset=? AND market=?').get(ID, 'cex:gate:LOCALX-USD'), undefined)
+})
+
+test('the first book after restart keeps a verified venue contract live until its original ticker expires', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'gator-venue-restart-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const file = join(dir, 'gator.db')
+  let now = 1_800_000_000_000
+  const open = () => openStore({ file, migrations, profile: 'small', segmented: true, clock: () => now })
+  const fields = p => [p?.price, p?.at, p?.visibility, p?.trust, p?.agents, p?.exchanges]
+  let expected
+  {
+    const store = open()
+    const f = await setup(t, store, now)
+    try {
+      f.registry.registerToken('ethereum', A, { decimals: 18 })
+      await f.poll()
+      await f.directory()
+      await f.poll()
+      expected = fields(f.engine.book.refresh().get(ID))
+      assert.equal(expected[2], 'live')
+      now = f.now() + 1_000
+    } finally {
+      await f.engine.stop()
+      store.close()
+    }
+  }
+  const store = open()
+  const f = await setup(t, store, now)
+  try {
+    assert.deepEqual(fields(f.engine.book.snapshots.get(ID)), expected)
+    assert.equal(f.base('LOCALX'), ID)
+    assert.equal(f.http.calls.length, 0)
+    f.advance(3_599_001)
+    const expired = f.engine.book.refresh().get(ID)
+    assert.equal(f.base('LOCALX'), 'unresolved:gate:LOCALX')
+    assert.equal(expired.visibility, 'stale')
+  } finally {
+    await f.engine.stop()
+    store.close()
+  }
+})
+
+test('a pair missing before restart still needs a fresh directory when it returns', async t => {
+  const f = await setup(t)
+  f.registry.registerToken('ethereum', A, { decimals: 18 })
+  await f.poll(); await f.directory()
+  assert.equal(f.base('LOCALX'), ID)
+  f.http.tickers = []
+  await f.poll()
+  assert.equal(f.base('LOCALX'), 'unresolved:gate:LOCALX')
   await f.engine.stop()
-  const again = await setup(t, f.store)
-  assert.equal(again.base('LOCALX'), 'unresolved:gate:LOCALX')
-  again.http.directory = [currency('LOCALX', B)]
-  await again.directory(); await again.poll()
-  assert.equal(again.base('LOCALX'), NEW)
-  await again.engine.stop()
+  const again = await setup(t, f.store, f.now())
+  try {
+    await again.poll()
+    assert.equal(again.base('LOCALX'), 'unresolved:gate:LOCALX')
+    await again.directory()
+    assert.equal(again.base('LOCALX'), ID)
+  } finally {
+    await again.engine.stop()
+  }
 })
 
 test('multiple deployments need a signed group or a unique known pool-depth winner', () => {

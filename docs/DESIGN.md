@@ -453,8 +453,9 @@ the market. Graduation and sender standing confer no authority to register it.
 
 #### Binding spot listings to venue-reported contracts
 
-A node reads a venue's public currency directory when it starts and about once a day thereafter. Each reader uses the
-shared request budget and host bucket. It uses the chain and contract from the same network entry, or Hyperliquid
+A node refreshes a venue's public currency directory about once a day and reads it after startup if it has no
+current directory. Each reader uses the shared request budget and host bucket. It uses the chain and contract
+from the same network entry, or Hyperliquid
 spot's explicit HyperEVM contract link. It also requires a valid, independently fetched, active spot ticker for that
 venue and label within the last hour. Identity applies to both sides of the pair. Fiat and authoritative signed
 mappings retain priority. An unresolved label or an incidental unique-symbol match can acquire a venue-specific
@@ -474,8 +475,9 @@ If it has a DEX price but cannot convert a quote, it waits for a comparable pair
 
 A halted or absent pair stops supplying identity evidence. If all trading for the label halts or disappears, a
 return requires a fresh directory. Continuous trading of another pair preserves its shared quote's evidence.
-Directory evidence expires after 25 hours. Only the names of managed labels survive restart, so old observations
-cannot attach to a replacement contract before local revalidation. The existing halt, age and visibility rules
+Directory evidence expires after 25 hours. Startup can reuse an existing binding when the saved directory still
+supports the contract and a saved local ticker for the same registered pair is still fresh. It also restores missing
+pairs and invalidations so relisted contracts still require revalidation. The existing halt, age and visibility rules
 continue to govern delisted markets.
 
 Directories and bindings stay on the receiving node. Peers exchange the usual `cex:<venue>:<BASE>-<QUOTE>` market
