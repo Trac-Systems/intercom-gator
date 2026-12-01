@@ -271,4 +271,9 @@ export const migrations = [{
   up(db) {
     db.exec('DROP INDEX IF EXISTS candles_expiry');
   },
+}, {
+  id: 'store:011-recent-market-prices',
+  up(db) {
+    db.exec('CREATE INDEX IF NOT EXISTS prices_by_time ON prices(at,asset)');
+  },
 }];

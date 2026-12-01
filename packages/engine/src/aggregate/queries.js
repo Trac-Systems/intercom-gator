@@ -284,7 +284,7 @@ export class Queries {
       if (!units.has(key)) units.set(key, { group, rows: [] })
       units.get(key).rows.push(row)
     }
-    const hidden = showAll && hiding ? { stale: 0, unconfirmed: 0, dust: 0 } : { ...store.marketCounts(options).hidden }
+    const hidden = showAll ? { stale: 0, unconfirmed: 0, dust: 0 } : { ...store.marketCounts(options).hidden }
     if (hiding && !showAll) this.correctHidden(options, units, hidden)
     const listed = []
     const field = sort === 'price' ? 'priceReal' : sort
@@ -315,7 +315,9 @@ export class Queries {
     const groups = new Set()
     for (const group of new Set([...this.coinByAsset.values(), ...this.linkByAsset.values()])) if (group.collapse) groups.add(group)
     if (!groups.size) return
-    const matching = store.rankedAssetIds({ ...options, include: 'hidden' })
+    const candidates = new Set()
+    for (const group of groups) for (const member of group.members) candidates.add(member.id)
+    const matching = store.rankedAssetIds({ ...options, include: 'hidden' }, candidates)
     for (const group of groups) {
       const members = group.members.filter(t => matching.has(t.id))
       if (!members.length) continue
@@ -717,10 +719,13 @@ export class Queries {
     // main thread, dashboards slow to load). Book coverage itself only refreshes every 15 s, so count at most that often.
     let cached = this.underCoveredCache
     if (!cached || now - cached.at >= UNDER_COVERED_TTL_MS || now < cached.at || cached.items !== registry.markets.size) {
-      let underCovered = 0
-      for (const market of registry.markets.values()) {
+      let underCovered = registry.markets.size
+      const candidates = book.coverageCandidates?.(now) ?? registry.markets.keys()
+      for (const id of candidates) {
+        const market = registry.markets.get(id)
+        if (!market) continue
         const target = coverageTarget(registry.marketRank(market), scheduler.targets)
-        if (book.coverage(market.id, target.window) < target.count) underCovered++
+        if (book.coverage(id, target.window, now) >= target.count) underCovered--
       }
       cached = this.underCoveredCache = { at: now, underCovered, items: registry.markets.size }
     }

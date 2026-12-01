@@ -46,6 +46,7 @@ export function priceProjection({ writer, reader, deferred, onRollback, transact
     PRIMARY KEY(asset)
   ) STRICT, WITHOUT ROWID;
   CREATE INDEX price_buffer.price_deltas_bucket ON price_deltas(bucket);
+  CREATE INDEX price_buffer.price_deltas_by_time ON price_deltas(at,asset);
   CREATE TEMP VIEW prices AS
   SELECT p.* FROM main.prices p WHERE NOT EXISTS (SELECT 1 FROM price_deltas d WHERE d.asset=p.asset)
   UNION ALL SELECT d.asset,d.price,d.priceReal,d.at,d.change1h,d.change24h,d.change7d,d.volume24h,d.marketCap,
@@ -64,6 +65,8 @@ export function priceProjection({ writer, reader, deferred, onRollback, transact
   const savePack = writer.prepare('INSERT INTO store_price_packs(bucket,part,data) VALUES (?,?,?)');
   const clearPack = writer.prepare('DELETE FROM store_price_packs WHERE bucket=?');
   const packedRows = reader.prepare(`SELECT ${PRICE_FIELDS} FROM price_deltas WHERE bucket=? ORDER BY asset`);
+  const dataVersion = writer.prepare('PRAGMA main.data_version');
+  let version = dataVersion.get().data_version, adjustment = 0;
   const dirty = new Map(), journalBuckets = new Set();
   let count = 0, journalRows = 0, started = performance.now(), discarded;
 
@@ -89,6 +92,26 @@ export function priceProjection({ writer, reader, deferred, onRollback, transact
       touch(journalBuckets, previous?.bucket, bucket);
       journalRows++;
     }
+  }
+  if (count) adjustment = undefined;
+
+  // The adjustment only depends on the presence of a legacy price or asset.
+  // Ordinary quote updates can move time and visibility without changing it.
+  const buffered = reader.prepare('SELECT 1 FROM price_deltas WHERE asset=?');
+  writer.function('invalidate_price_projection_count', asset => {
+    if (adjustment !== undefined && buffered.get(asset)) adjustment = undefined;
+    return null;
+  });
+  for (const [table, key] of [['assets', 'id'], ['prices', 'asset']]) {
+    writer.exec(`CREATE TEMP TRIGGER price_count_${table}_insert AFTER INSERT ON main.${table}
+      BEGIN SELECT invalidate_price_projection_count(new.${key}); END;
+    CREATE TEMP TRIGGER price_count_${table}_delete AFTER DELETE ON main.${table}
+      BEGIN SELECT invalidate_price_projection_count(old.${key}); END;
+    CREATE TEMP TRIGGER price_count_${table}_update AFTER UPDATE OF ${key} ON main.${table}
+      WHEN old.${key} IS NOT new.${key} BEGIN
+        SELECT invalidate_price_projection_count(old.${key});
+        SELECT invalidate_price_projection_count(new.${key});
+      END;`);
   }
 
   function values(row) { return PRICE_FIELDS.map(field => row[field] ?? null); }
@@ -154,21 +177,31 @@ export function priceProjection({ writer, reader, deferred, onRollback, transact
     if (!pending && count >= MAX_ASSETS) {
       return row ? save.run(...row).changes : erase.run(asset).changes;
     }
-    show(row ?? values({ asset }));
+    const bucket = bucketOf(asset, row?.[2] ?? null);
+    show(row ?? values({ asset }), bucket);
     if (!pending) count++;
     const prior = dirty.get(asset);
-    const normalized = get.get(asset);
-    if (previous && PRICE_FIELDS.every(field => previous[field] === normalized[field])) {
+    // The usual book row already has the SQLite column types. A caller can
+    // also pass coercible values (such as numeric text), which SQLite checks
+    // and normalizes before comparing with the previous row.
+    const typed = !row || row.every((value, i) => value === null || (TYPES[i] === 'TEXT' ? typeof value === 'string' :
+      typeof value === 'number' && !Number.isNaN(value)));
+    const normalized = !typed && get.get(asset);
+    if (normalized && previous && PRICE_FIELDS.every(field => previous[field] === normalized[field])) {
       if (pending) show(values(pending), pending.bucket);
       else { hide.run(asset); count--; }
       return 0;
     }
-    dirty.set(asset, { before: prior ? prior.before : pending?.bucket, after: normalized.bucket });
+    dirty.set(asset, { before: prior ? prior.before : pending?.bucket, after: bucket });
+    const change = Number(row !== null) - Number(previous?.at != null);
+    const counted = change && (row !== null || !pending || !!registered.get(asset));
+    if (counted && adjustment !== undefined) adjustment += change;
     onRollback(() => {
       if (pending) show(values(pending), pending.bucket);
       else { hide.run(asset); count--; }
       if (prior) dirty.set(asset, prior);
       else dirty.delete(asset);
+      if (counted && adjustment !== undefined) adjustment -= change;
     });
     if (!queue.get(1)) queue.set(1, true);
     return 1;
@@ -176,11 +209,26 @@ export function priceProjection({ writer, reader, deferred, onRollback, transact
   const current = asset => get.get(asset) ?? stored.get(asset);
   return {
     get: current,
+    countWithAdjustment(read) {
+      if (inTransaction()) return read(null);
+      const currentVersion = dataVersion.get().data_version;
+      if (currentVersion !== version) { version = currentVersion; adjustment = undefined; }
+      const counts = read(adjustment ?? null);
+      if (dataVersion.get().data_version !== currentVersion) {
+        adjustment = undefined;
+        return read(null);
+      }
+      adjustment = counts.adjustment;
+      return counts;
+    },
     save(row, replace) {
       const [asset,,at] = row, pending = get.get(asset), old = pending ?? stored.get(asset);
-      if (old?.at != null && old.at > at && !replace) return 0;
-      if (!registered.get(asset)) return save.run(...row).changes; // Keep SQLite's foreign key error.
-      return stage(asset, row, pending, old);
+      if (old?.at != null && old.at > at && !replace) return { changes: 0, at: old.at };
+      // A legacy row has a foreign key to assets. A buffered row still needs
+      // the check, since a later asset deletion can hide it from the view.
+      const known = (!pending && old) || registered.get(asset);
+      const changes = known ? stage(asset, row, pending, old) : save.run(...row).changes;
+      return { changes, at };
     },
     remove(asset) {
       const pending = get.get(asset), old = pending ?? stored.get(asset);

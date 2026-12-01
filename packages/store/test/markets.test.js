@@ -250,6 +250,48 @@ test('ranked filters run before paging and stale prices cannot overwrite newer v
   assert.equal(store.getAsset('test:2').staleSince, null);
 });
 
+test('indexed market counts and lists agree through overlays, retention and exact price expiry', t => {
+  const store = fixture(t, { segmented: true });
+  const now = 1_800_000_000_000, hour = 3_600_000;
+  store.trackMarketActivity(() => now, store.onPrune);
+  for (const name of ['fresh', 'retired', 'pinned', 'missing', 'old', 'dust', 'gone', 'nft']) {
+    store.upsertAsset({ id: 'test:' + name, symbol: name, name, kind: name === 'nft' ? 'nft' : 'token' });
+  }
+  store.writer.exec(`INSERT INTO prices(asset,price,at,trust) VALUES
+    ('test:fresh','1',${now - hour},'green'),('test:retired','1',${now},'green'),('test:pinned','1',1,'red'),
+    ('test:old','1',${now},'green'),('test:nft','1',${now},'green');
+    UPDATE store_market_list SET visibility='live';
+    UPDATE store_market_list SET forgotten=1 WHERE asset IN ('test:gone','test:pinned');`);
+  store.watch('test:pinned', now);
+  store.upsertPrice({ asset: 'test:old', at: now - 2 * hour, price: '2', visibility: 'live' }, { replace: true });
+  store.upsertPrice({ asset: 'test:dust', at: now, price: '2', visibility: 'dust' });
+  store.removePrice('test:retired');
+  for (const time of [now, now + 1, now + hour + 1, now]) {
+    for (const include of [undefined, 'hidden']) {
+      assert.deepEqual(store.marketCounts({ now: time, include }), store.marketCounts({ now: time, include, chain: 'test' }));
+      assert.deepEqual(store.listMarkets({ now: time }).map(r => r.id),
+        store.listMarkets({ now: time, include: 'hidden' }).filter(r => r.visibility === 'live').map(r => r.id));
+    }
+  }
+  assert.deepEqual(store.marketCounts({ now }), { total: 1, hidden: { stale: 2, unconfirmed: 2, dust: 1 } });
+  assert.equal(store.recordMarketActivity('test:gone', now + 1), undefined);
+  assert.equal(store.marketCounts({ now }).hidden.unconfirmed, 3);
+  store.unwatch('test:pinned');
+  assert.equal(store.marketCounts({ now }).hidden.stale, 1);
+  assert.throws(() => store.transaction(() => {
+    store.removePrice('test:dust');
+    assert.equal(store.marketCounts({ now }).hidden.dust, 0);
+    throw new Error('rollback');
+  }), /rollback/);
+  assert.equal(store.marketCounts({ now }).hidden.dust, 1);
+  // A direct legacy write beneath a live projection still counts once.
+  store.writer.exec(`INSERT INTO prices(asset,price,at) VALUES ('test:dust','3',${now});`);
+  assert.deepEqual(store.marketCounts({ now }), store.marketCounts({ now, chain: 'test' }));
+  store.writer.exec("DELETE FROM assets WHERE id='test:dust'");
+  store.removePrice('test:dust');
+  assert.deepEqual(store.marketCounts({ now }), store.marketCounts({ now, chain: 'test' }));
+});
+
 test('retention seeds existing databases from price and raw source times without assuming a legacy price is confirmed', t => {
   const open = storeOpener(t), old = open(), now = 1_800_000_000_000, week = 7 * 86_400_000;
   for (const id of ['priced', 'raw', 'quote', 'fresh', 'never']) old.upsertAsset({ id: 'test:' + id, symbol: id, name: id });

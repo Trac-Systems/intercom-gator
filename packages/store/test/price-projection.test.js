@@ -65,6 +65,21 @@ test('price frames coalesce rows without delaying readers or losing corrections 
   assert.equal(s.getPrice(retired), undefined);
 });
 
+test('projected writes compare SQLite-coerced numbers and classify only the current timestamp', t => {
+  const store = storeOpener(t)({ segmented: true, clock: () => 1000 });
+  store.trackMarketActivity(() => 1000, store.onPrune);
+  const asset = 'gw:price';
+  store.upsertAsset({ id: asset, name: asset, symbol: 'GW' });
+  const row = { asset, at: 1000, price: '1.23', change24h: 2.5, agents: 3, visibility: 'live' };
+  assert.equal(store.upsertPrice(row), 1);
+  assert.equal(store.upsertPrice({ ...row, change24h: '2.5', agents: '3' }), 0);
+  assert.equal(store.upsertPrice({ ...row, at: 999, visibility: 'dust' }), 0);
+  assert.equal(store.getAsset(asset).visibility, 'live');
+  assert.equal(store.upsertPrice({ ...row, visibility: 'dust' }), 1);
+  assert.equal(store.getAsset(asset).visibility, 'dust');
+  assert.throws(() => store.upsertPrice({ ...row, asset: 'gw:unregistered' }), /FOREIGN KEY/);
+});
+
 test('a wide price book checkpoints packed snapshots without rewriting legacy price rows', t => {
   const open = storeOpener(t);
   let s = open();
