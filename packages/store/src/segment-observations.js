@@ -6,9 +6,27 @@ import { comparisonHistory } from './comparison-history.js';
 
 const DAY = 86_400_000;
 const MAX_LATEST_PAIRS = 262_144;
+const PAIR_FILTER_WORDS = 1 << 18;
 const pair = (market, reporter) => market + '\0' + reporter;
 const receipt = row => ({ ...row, id: -row.seq, ordinal: 0 });
 const later = (a, b) => !b || a.srcTs > b.srcTs || (a.srcTs === b.srcTs && a.seq > b.seq);
+
+// A negative match skips a segment search. Evictions and rollbacks leave
+// bits set because extra matches only cause a read.
+function pairFilter() {
+  const words = new Uint32Array(PAIR_FILTER_WORDS);
+  return (key, add = false) => {
+    let hash = 2166136261;
+    for (let i = 0; i < key.length; i++) hash = Math.imul(hash ^ key.charCodeAt(i), 16777619);
+    const step = (hash >>> 16) | 1;
+    for (let i = 0; i < 4; i++, hash += step) {
+      const word = (hash >>> 5) & (PAIR_FILTER_WORDS - 1), mask = 1 << (hash & 31);
+      if (add) words[word] |= mask;
+      else if (!(words[word] & mask)) return false;
+    }
+    return true;
+  };
+}
 
 export function segmentObservations(db, legacy, clock, { maxLatestPairs = MAX_LATEST_PAIRS } = {}) {
   const { writer, reader, transaction, inTransaction, onRollback, deferred } = db;
@@ -54,6 +72,8 @@ export function segmentObservations(db, legacy, clock, { maxLatestPairs = MAX_LA
   let archivedThrough = initialState.archivedThrough;
   let capped = false;
   const recovered = new Map();
+  const now = clock(), loadedFrom = Math.max(0, now - DAY);
+  const recordedPair = pairFilter();
 
   function remember(row, tentative) {
     let rows = latest.get(row.market);
@@ -62,6 +82,7 @@ export function segmentObservations(db, legacy, clock, { maxLatestPairs = MAX_LA
     if (!rows) latest.set(row.market, rows = new Map());
     rows.set(row.reporter, row);
     const key = pair(row.market, row.reporter), priorMarket = newestMarket.get(row.market);
+    if (!(old?.srcTs >= loadedFrom) && row.srcTs >= loadedFrom) recordedPair(key, true);
     latestKeys.delete(key);
     latestKeys.set(key, row);
     if (row.srcTs > (priorMarket ?? -1)) newestMarket.set(row.market, row.srcTs);
@@ -92,8 +113,6 @@ export function segmentObservations(db, legacy, clock, { maxLatestPairs = MAX_LA
     }
   }
 
-  const now = clock();
-  const loadedFrom = Math.max(0, now - DAY);
   for (const { row } of allRetired.iterate(now - DAY)) {
     remember(JSON.parse(row), false);
   }
@@ -135,9 +154,9 @@ export function segmentObservations(db, legacy, clock, { maxLatestPairs = MAX_LA
     return (newestMarket.get(market) ?? -Infinity) >= from;
   }
 
-  function* rawRows(market, from, to) {
+  function* rawRows(market, from, to, minFrom) {
     for (const row of pending.get(market) ?? []) if (row.srcTs >= from && row.srcTs <= to) yield row;
-    yield* files.rows({ market, from, to });
+    yield* files.rows({ market, from, to, minFrom });
   }
 
   // `floor`: callers that only act on rows at or after it (a span check, a tolerance window) need not read older
@@ -152,7 +171,11 @@ export function segmentObservations(db, legacy, clock, { maxLatestPairs = MAX_LA
     const saved = retiredPair.get(market, reporter);
     const retired = saved && JSON.parse(saved.row);
     let best = retired && later(retired, current) ? retired : current;
-    for (const row of rawRows(market, Math.max(0, best?.srcTs ?? 0, floor), Number.MAX_SAFE_INTEGER)) {
+    const from = Math.max(0, best?.srcTs ?? 0, floor);
+    if (from >= loadedFrom && !recordedPair(pair(market, reporter))) return best;
+    // Files are written in receipt order. They can contain older quotes, so
+    // only skip a frame when its maximum source time cannot beat the head.
+    for (const row of rawRows(market, from, Number.MAX_SAFE_INTEGER, () => Math.max(from, best?.srcTs ?? 0))) {
       if (row.reporter === reporter && later(row, best)) best = row;
     }
     return best;

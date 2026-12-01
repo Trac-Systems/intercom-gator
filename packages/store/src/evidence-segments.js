@@ -150,6 +150,8 @@ export function openEvidenceSegments(path) {
     } else corrupt.push(file);
   }
   sealed.sort((a, b) => a.seq - b.seq);
+  let latestTime = 0;
+  for (const bucket of sealed) bucket.maxEarlierTime = latestTime = Math.max(latestTime, bucket.to);
 
   function block(bucket, frame, lane, content) {
     const at = PREFIX + lane * DIRECTORY;
@@ -235,6 +237,7 @@ export function openEvidenceSegments(path) {
       }
       renameSync(open.path, destination);
       open.path = destination;
+      open.maxEarlierTime = latestTime = Math.max(latestTime, open.to);
       sealed.push(open);
       maxSeq = Math.max(maxSeq, open.seq);
       open = undefined;
@@ -243,13 +246,18 @@ export function openEvidenceSegments(path) {
       if (open?.fd !== undefined) closeSync(open.fd);
       open = undefined;
     },
-    *rows({ market, from = 0, to = Number.MAX_SAFE_INTEGER } = {}) {
+    *rows({ market, from = 0, to = Number.MAX_SAFE_INTEGER, minFrom } = {}) {
       const h = market === undefined ? 0 : hash(market);
       for (let i = sealed.length; i >= 0; i--) {
         const bucket = i === sealed.length ? open : sealed[i];
-        if (!bucket || bucket.to < from) continue;
+        const lower = minFrom?.() ?? from;
+        if (!bucket) continue;
+        // The bound also includes expired files. That can only keep the scan
+        // going longer, including when a later file contains old source times.
+        if (i < sealed.length && bucket.maxEarlierTime < lower) break;
+        if (bucket.to < lower) continue;
         for (let j = bucket.frames.length - 1; j >= 0; j--) {
-          yield* frameRows(bucket, bucket.frames[j], market, from, to, h);
+          yield* frameRows(bucket, bucket.frames[j], market, minFrom?.() ?? lower, to, h);
         }
       }
     },

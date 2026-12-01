@@ -206,3 +206,20 @@ test('resident receipt heads in a capped store preserve duplicate and span decis
   assert.deepEqual(run(2), expected);
   assert.equal(expected.latest.span, expected.old.span);
 });
+
+test('a later sealed segment with older source times does not hide an evicted receipt head', t => {
+  const start = 1_800_000_000_000;
+  const open = storeOpener(t), options = { segmented: true, maxLatestPairs: 1, clock: () => start + 120_000 };
+  let s = open(options);
+  register(s);
+  const row = (reporter, offset) => feed(start + offset, '1', { reporter });
+  s.insertObservations([row('a', 60_000)]);
+  s.flushObservations();
+  s.insertObservations([row('a', 10_000), row('b', 20_000)]);
+  s.close();
+  s = open(options);
+  const accepted = [];
+  assert.equal(s.insertObservations([row('a', 60_000), row('a', 10_000), row('a', 90_000)], r => accepted.push(r)), 1);
+  assert.equal(accepted[0].firstTs, start + 60_000);
+  assert.equal(s.nearestObservation(market, 'a', start + 10_000, 0).srcTs, start + 10_000);
+});
