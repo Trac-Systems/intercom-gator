@@ -3,8 +3,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { EventEmitter } from 'node:events'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { loadBundle } from '@gator/bundle'
 import { openStore } from '@gator/store'
+import { MARKET_POLICY } from '../../store/src/markets.js'
 import { Engine, migrations } from '../src/index.js'
 import { word } from '../src/sources/evm-abi.js'
 import { RateLimited } from '../src/scheduler/index.js'
@@ -202,4 +206,71 @@ test('the general reference takes a price-scanner turn when due, and its validit
   await job.run()
   assert.ok(engine.book.referenceValidity > base, 'a slower cadence lengthens the validity')
   assert.ok(engine.book.referenceValidity <= 3_600_000)
+})
+
+test('the first published book after restart keeps reference prices within the measured rotation', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'gator-reference-restart-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const bundle = loadBundle()
+  let now = start
+  const clock = () => now
+  const open = () => {
+    const store = openStore({ file: join(dir, 'gator.db'), migrations, profile: 'large', segmented: true, clock })
+    const transport = Object.assign(new EventEmitter(), { publicKey: word(1), join: async () => true,
+      leave: async () => true, send: () => false, peerCount: () => 0 })
+    const engine = new Engine({ store, bundle, transport, clock, backgroundJobs: [], patches: { patchFeed: false },
+      rpcConfig: { fetch: () => assert.fail('unexpected upstream request') } })
+    return { store, engine, async close() { try { await engine.stop() } finally { store.close() } } }
+  }
+  const stamp = start + 10 * 60_000
+  const dependent = 'test:dependent', bare = 'test:no-evidence'
+  const published = snapshot => {
+    if (!snapshot) return null
+    const { price, trust, agents, exchanges, visibility, at } = snapshot
+    return { price, trust, agents, exchanges, visibility, at }
+  }
+  let asset, expected
+  const running = open()
+  try {
+    const { engine, store } = running
+    const job = engine.scheduler.jobs.get('api:llama-prices')
+    engine.http.get = async () => ({ coins: {} })
+    await engine.start()
+    const startupWindow = engine.book.referenceValidity
+    await job.run()
+    now = stamp
+    await job.run()
+    assert.equal(engine.book.referenceValidity, MARKET_POLICY.maxPriceAge)
+    asset = engine.catalog.assets.find(a => a.chain === 'polygon' && a.symbol === 'WBTC').id
+    store.writer.prepare('INSERT INTO engine_references VALUES (?,?,?,?)').run(asset, 'llama-prices', 90_000, now)
+    engine.registry.registerToken('test', 'dependent', { symbol: 'TAIL' })
+    const market = engine.registry.register({ id: 'cex:bitstamp:TAIL-WBTC', kind: 'cex', exchange: 'bitstamp',
+      base: dependent, quote: asset })
+    now += startupWindow + 1
+    engine.publish([[market.id, '0.001', '10', null, null, null, now]])
+
+    const warm = engine.book.refresh()
+    expected = [asset, dependent].map(id => published(warm.get(id)))
+    assert.deepEqual(expected.map(p => p.visibility), ['live', 'live'])
+    assert.deepEqual([expected[1].price, expected[1].agents, expected[1].exchanges], [90, 1, 1])
+    store.upsertAsset({ id: bare, symbol: 'BARE', name: 'Snapshot only' })
+    store.upsertPrice({ asset: bare, price: '1', at: now, visibility: 'live', trust: 'green', agents: 5 })
+  } finally {
+    await running.close()
+  }
+  const restarted = open()
+  try {
+    const { engine, store } = restarted
+    await engine.start()
+    assert.deepEqual([asset, dependent].map(id => published(engine.book.snapshots.get(id))), expected)
+    assert.deepEqual([asset, dependent].map(id => store.getAsset(id).visibility), ['live', 'live'])
+    assert.equal(engine.book.snapshots.get(bare).visibility, 'stale')
+
+    now = stamp + MARKET_POLICY.maxPriceAge + 1
+    const expired = engine.book.rebuildNow(now).get(asset)
+    assert.equal(expired.visibility, 'stale')
+    assert.equal(store.getAsset(asset).visibility, 'stale')
+  } finally {
+    await restarted.close()
+  }
 })

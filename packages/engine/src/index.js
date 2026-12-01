@@ -58,6 +58,8 @@ const REFERENCE_PINNED = 8
  * reference validity, so the row stops flipping live/stale. Same request, same budget (11-20, WP-evmcov2). */
 const REFERENCE_ROTATING = 24
 const REFERENCE_TOP = 192
+const REFERENCE_INTERVAL = 30_000
+const REFERENCE_CADENCE = 'engine-reference-cadence/llama-prices'
 /** A reference stays valid for one full rotation plus the 10 min a provider timestamp may already lag on arrival
  * (at most an hour): with 10 min against a ~23 min rotation, reference-only rows went live/stale periodically. */
 export function referenceValidity(rotationMs) {
@@ -314,18 +316,29 @@ export class Engine extends EventEmitter {
         const assets = this.catalog.assets
           .filter((a) => a.address !== 'native' && (!jupiter || a.chain === sol?.id))
           .sort((a, b) => Number(b.stable) - Number(a.stable))
-        let cursor = 0, rotationStart = clock(), rotationMs = 0, lastRun = null, gap = 30000
         const size = source.id === 'dexscreener' ? 1 : 32
         const general = source.id === 'llama-prices'
         const batches = Math.ceil(assets.length / size)
-        if (general) this.book.referenceValidity = referenceValidity(batches * gap)
+        const saved = general && store.getSetting(REFERENCE_CADENCE)
+        let gap = Number.isFinite(saved?.gap) && saved.gap >= REFERENCE_INTERVAL ? saved.gap : REFERENCE_INTERVAL
+        let rotationMs = Number.isFinite(saved?.rotationMs) && saved.rotationMs >= 0 ? saved.rotationMs : 0
+        let savedRotation = rotationMs, cursor = 0, rotationStart = clock(), lastRun = null
+        if (general) this.book.referenceValidity = referenceValidity(Math.max(batches * gap, rotationMs))
         const reference = async () => {
           if (general) {
             // The validity follows the observed cadence: a busy scheduler stretches the rotation.
+            // Restore the estimates after restart, but measure gaps only between runs of this process.
             const now = clock()
-            if (lastRun != null) gap = 0.75 * gap + 0.25 * Math.max(30000, now - lastRun)
+            const nextGap = lastRun === null ? gap : 0.75 * gap + 0.25 * Math.max(REFERENCE_INTERVAL, now - lastRun)
+            if (nextGap !== gap || savedRotation !== rotationMs) {
+              store.setSetting(REFERENCE_CADENCE, { gap: nextGap, rotationMs })
+              gap = nextGap
+              savedRotation = rotationMs
+              const next = referenceValidity(Math.max(batches * gap, rotationMs))
+              if (next !== this.book.referenceValidity) this.book.dirty = true
+              this.book.referenceValidity = next
+            }
             lastRun = now
-            this.book.referenceValidity = referenceValidity(Math.max(batches * gap, rotationMs))
           }
           await fetchReferences({
             source,
@@ -341,14 +354,15 @@ export class Engine extends EventEmitter {
           })
           cursor = cursor + size >= assets.length ? 0 : cursor + size
           if (general && cursor === 0) {
-            rotationMs = clock() - rotationStart
-            rotationStart = clock()
+            const now = clock()
+            rotationMs = Math.max(0, now - rotationStart)
+            rotationStart = now
           }
         }
         if (assets.length)
           this.scheduler.add({
             id: (jupiter ? 'sol:' : 'api:') + source.id,
-            interval: 30000,
+            interval: REFERENCE_INTERVAL,
             // The general reference refreshes up to 64 prices per request. As a job without markets it waited behind
             // ~1,000 maintenance jobs for its every-fourth turn: one run in 22 min on a fresh normal node (11-20), so
             // the chains' reference-only USD quotes lapsed. It takes a price-scanner turn when due, and the scanners'
