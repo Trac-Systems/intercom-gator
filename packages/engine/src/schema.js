@@ -483,4 +483,10 @@ export const migrations = [
       db.exec('CREATE INDEX engine_base_markets ON markets(base)')
     },
   },
+  {
+    id: 'engine-026-pool-depth-order',
+    up(db) {
+      db.exec('CREATE INDEX engine_pool_liquidity ON pools(liquidity DESC) WHERE liquidity IS NOT NULL')
+    },
+  },
 ]

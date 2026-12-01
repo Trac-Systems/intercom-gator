@@ -22,13 +22,13 @@ export function withDeadline(promise, ms, onTimeout) {
     }),
   ])
 }
-const WINDOWS = [60_000, 600_000, 3_600_000]
+export const COVERAGE_WINDOWS = Object.freeze([60_000, 600_000, 3_600_000])
 const TARGETS = [5, 3, 2]
 
 /** Coverage counts distinct locally proven reporters plus this node in the target window. */
 export function coverageTarget(rank, targets = TARGETS) {
   const tier = rank > 0 && rank <= 50 ? 0 : rank > 0 && rank <= 500 ? 1 : 2
-  return { window: WINDOWS[tier], count: targets[tier], tier: tier + 1 }
+  return { window: COVERAGE_WINDOWS[tier], count: targets[tier], tier: tier + 1 }
 }
 
 export function seededRandom(seed) {

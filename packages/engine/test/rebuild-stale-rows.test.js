@@ -173,6 +173,51 @@ test('pool depth pages match the full join on both sides, across page boundaries
   do { result = pages.next(); count++ } while (!result.done)
   assert.ok(count > wanted.size * 2)
   assert.deepEqual(result.value, full)
+  for (const id of wanted.keys()) assert.equal(book.poolDepthForAsset(id), full.get(id))
+})
+
+test('cached pool admission distinguishes missing and thin depths and invalidates after rebinds and rollback', t => {
+  const { book, store } = fixture(t)
+  const pools = { chain: 'eth', pool: 'one', dex: 'swap', token0: 'a', token1: 'b', firstSeen: start }
+  const market = { id: 'dex:eth:one', kind: 'dex', base: 'test:a', quote: 'test:b' }
+  store.upsertMarket(market)
+  const depths = () => {
+    const steps = book.poolAdmissionDepths(['test:a', 'test:b', 'test:c'])
+    for (let step = steps.next(); ; step = steps.next()) if (step.done) return [...step.value]
+  }
+  assert.deepEqual(depths(), [])
+  store.upsertPool({ ...pools, liquidity: 99 })
+  assert.deepEqual(depths(), [['test:a', 99], ['test:b', 99]])
+  store.rebindMarketPair(market.id, 'test:c', 'test:b')
+  assert.deepEqual(depths(), [['test:b', 99], ['test:c', 99]])
+  assert.throws(() => store.transaction(() => {
+    store.upsertPool({ ...pools, liquidity: 50_000 })
+    assert.deepEqual(depths(), [['test:b', 50_000], ['test:c', 50_000]])
+    throw new Error('rollback')
+  }), /rollback/)
+  assert.deepEqual(depths(), [['test:b', 99], ['test:c', 99]])
+  const { DatabaseSync } = process.getBuiltinModule('node:sqlite')
+  const other = new DatabaseSync(store.file)
+  try { other.exec("UPDATE pools SET liquidity=12000 WHERE chain='eth' AND pool='one'") }
+  finally { other.close() }
+  assert.deepEqual(depths(), [['test:b', 12_000], ['test:c', 12_000]])
+  store.writer.exec("DELETE FROM pools WHERE chain='eth' AND pool='one'")
+  assert.deepEqual(depths(), [])
+})
+
+test('coverage candidates include newly covered markets and drop expired evidence', t => {
+  const { book, registry, clock, advance, quote, market } = fixture(t)
+  registry.cex('spot', 'OTHER', 'USD')
+  const second = registry.cex('spot', 'THIRD', 'USD').id
+  quote()
+  assert.deepEqual([...book.coverageCandidates(clock())], [market])
+  book.ingest(ownKey, [[second, '1', null, null, null, null, clock()]], true)
+  assert.deepEqual(new Set(book.coverageCandidates(clock())), new Set([market, second]))
+  assert.equal(book.coverage(second, hour), 1)
+  book.halted.set(second, {})
+  assert.equal(book.coverage(second, hour), 0)
+  advance(hour + 1)
+  assert.deepEqual([...book.coverageCandidates(clock())], [])
 })
 
 test('the large book uses fresh pool depth on the next rebuild', t => {

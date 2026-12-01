@@ -35,7 +35,7 @@ function rate(book, id, now) {
  * so a token/USDT pool and a token/USDT listing can be compared even before this node has a dollar rate. */
 export function dexEvidence(engine) {
   const { book, clock } = engine, now = clock()
-  const prices = new Map(), depths = new Map()
+  const prices = new Map(), found = new Map()
   for (const p of book.marketPrices.values()) {
     if (p.kind !== 'dex' || !p.provenAgents.length || !(p.price > 0) || now - p.at > HOUR) continue
     const weight = Math.max(1, p.usdVolume || 0)
@@ -46,10 +46,12 @@ export function dexEvidence(engine) {
     "SELECT asset,price FROM engine_references WHERE provider='dexscreener' AND at>=? AND price>0")
   for (const r of references.iterate(now - HOUR))
     add(prices, r.asset, { quote: 'fiat:USD', price: r.price, weight: 1 })
-  for (const { base, quote, liquidity } of book.poolDepths.iterate()) {
-    depths.set(base, Math.max(depths.get(base) ?? 0, liquidity))
-    depths.set(quote, Math.max(depths.get(quote) ?? 0, liquidity))
-  }
+  // Only ambiguous labels ask for depth. Probe both indexed market sides once
+  // per competing asset, then share the answer with the other venues.
+  const depths = { get(asset) {
+    if (!found.has(asset)) found.set(asset, book.poolDepthForAsset(asset))
+    return found.get(asset)
+  } }
   return { prices, depths }
 }
 

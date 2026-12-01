@@ -2,12 +2,13 @@ import { MARKET_POLICY } from '../../../store/src/markets.js'
 import { multiplyPrice } from './decimal.js'
 import { aggregateAssetsSteps, capSupply, marketMedian, totalCapCheck, weightedMedian } from './index.js'
 import { decimal } from '../obs/index.js'
-import { coverageTarget } from '../scheduler/index.js'
+import { coverageTarget, COVERAGE_WINDOWS } from '../scheduler/index.js'
 import { zeroTickerBook, marketHalts } from '../sources/cex.js'
 import { marketUsdVolume, quoteRate } from './collisions.js'
 import { volumeSuspects } from './volume-guard.js'
 import { evidenceComparisons } from './evidence-comparisons.js'
 import { PersistedBookPrices } from './persisted-prices.js'
+import { poolAdmissionCache } from './pool-depths.js'
 
 /** Largest spread between an asset's references that still makes one anchor (stablecoins: their 1% de-peg rule x2). */
 export const REFERENCE_AGREEMENT = Object.freeze({ stable: 0.02, other: 0.1 })
@@ -245,10 +246,22 @@ export class MarketBook {
     ) SELECT max(m.rowid) AS last,count(*) AS n,max(p.liquidity) AS depth FROM page m
       LEFT JOIN pools p ON m.id GLOB 'dex:*:*' AND p.chain=substr(m.id,5,${separator}-1)
       AND p.pool=substr(m.id,5+${separator})`))
+    this.largestPoolDepth = db.prepare(`WITH largest AS MATERIALIZED (
+      SELECT chain,pool,liquidity FROM pools WHERE liquidity IS NOT NULL ORDER BY liquidity DESC LIMIT 64
+    ) SELECT max(p.liquidity) AS depth FROM largest p JOIN markets m ON m.id='dex:'||p.chain||':'||p.pool
+    WHERE m.base=? OR m.quote=?`)
   }
-  coverage(id, window) {
+  coverage(id, window, now = this.clock()) {
     if (this.halted.has(id)) return 0
-    const now = this.clock()
+    const cache = this.coverageCache(window, now)
+    if (cache.stale.delete(id)) {
+      const n = this.countMarket(id, now - window, now, cache.eligible)
+      if (n) cache.markets.set(id, n)
+      else cache.markets.delete(id)
+    }
+    return cache.markets.get(id) ?? 0
+  }
+  coverageCache(window, now) {
     let cache = this.covered.get(window)
     // Coverage steers the scheduler; windows are minutes long. Recounting every second cost ~15% of a busy node's
     // main thread (profile 11-19 15:40).
@@ -256,12 +269,17 @@ export class MarketBook {
       const eligible = new Map()
       cache = { at: now, eligible, stale: new Set(), markets: this.countCoverage(now - window, now, eligible) }
       this.covered.set(window, cache)
-    } else if (cache.stale.delete(id)) {
-      const n = this.countMarket(id, now - window, now, cache.eligible)
-      if (n) cache.markets.set(id, n)
-      else cache.markets.delete(id)
     }
-    return cache.markets.get(id) ?? 0
+    return cache
+  }
+  coverageCandidates(now) {
+    const ids = new Set()
+    for (const window of COVERAGE_WINDOWS) {
+      const { markets, stale } = this.coverageCache(window, now)
+      for (const id of markets.keys()) ids.add(id)
+      for (const id of stale) ids.add(id)
+    }
+    return ids
   }
   /** Rows per market since `since` from unmuted, weighted reporters that are this node or proven; a local-only market
    * counts this node's own row. Counted from the in-memory latest rows: the engine_latest query took ~70 ms and every
@@ -577,23 +595,45 @@ export class MarketBook {
     }
     return depths
   }
+  *poolDepth(asset, enough) {
+    let depth
+    for (const query of this.poolPages) {
+      let after = -Infinity
+      while (!(depth >= enough)) {
+        const page = query.get(asset, after)
+        if (page.depth != null) depth = Math.max(depth ?? 0, page.depth)
+        yield
+        if (page.n < POOL_DEPTH_PAGE) break
+        after = page.last
+      }
+    }
+    return depth
+  }
   *poolDepthPages(assets, enough = Infinity) {
     const depths = new Map()
     for (const asset of assets) {
-      let depth
-      for (const query of this.poolPages) {
-        let after = -Infinity
-        while (!(depth >= enough)) {
-          const page = query.get(asset, after)
-          if (page.depth != null) depth = Math.max(depth ?? 0, page.depth)
-          yield
-          if (page.n < POOL_DEPTH_PAGE) break
-          after = page.last
-        }
-      }
+      const depth = yield* this.poolDepth(asset, enough)
       if (depth != null) depths.set(asset, depth)
     }
     return depths
+  }
+  poolDepthForAsset(asset) {
+    const scan = this.poolDepth(asset, Infinity)
+    for (let pages = 0; ; pages++) {
+      const step = scan.next()
+      if (step.done) return step.value
+      // For a widely traded asset, matching any of the largest pools can
+      // prove its exact maximum without visiting the rest of its markets.
+      if (pages === 2) {
+        const { depth } = this.largestPoolDepth.get(asset, asset)
+        if (depth !== null) return Math.max(0, depth)
+      }
+    }
+  }
+  *poolAdmissionDepths(assets) {
+    if (this.store.inTransaction()) return yield* this.poolDepthPages(assets, MARKET_POLICY.minPoolLiquidityUsd)
+    const cache = poolAdmissionCache(this.store.writer)
+    return yield* cache.read(assets, (asset, threshold) => this.poolDepth(asset, threshold))
   }
   *dexAssets(snapshots) {
     const assets = new Set()
@@ -958,7 +998,7 @@ export class MarketBook {
     // Only an aggregate can be classified as live or dust. Persisted fallbacks are always stale.
     const dexAssets = yield* finish(this.dexAssets(aggregated))
     const depths = next.size <= 8192 ? this.poolDepthMap(next)
-      : yield* finish(this.poolDepthPages(dexAssets, MARKET_POLICY.minPoolLiquidityUsd))
+      : yield* finish(this.poolAdmissionDepths(dexAssets))
     const splitting = this.registry.splitsPending(collisions, review)
     const changed = [], writes = []
     const collectChanges = () => {
