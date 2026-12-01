@@ -114,10 +114,12 @@ export function marketAccessors(db) {
     };
     reader.function('segment_stale_since', classifyStale);
     writer.function('segment_stale_since', classifyStale);
-    reader.function('segment_market_active', (asset, lastObserved) => {
+    const activeAt = (asset, lastObserved) => {
       const pending = projected.get(asset);
-      return Number(Math.max(pending?.activity ?? -1, pending?.visibility?.lastObserved ?? -1) > (lastObserved ?? -1));
-    });
+      return Math.max(pending?.activity ?? -1, pending?.visibility?.lastObserved ?? -1, lastObserved ?? -1);
+    };
+    reader.function('segment_market_active', (asset, lastObserved) => Number(activeAt(asset, lastObserved) > (lastObserved ?? -1)));
+    writer.function('segment_market_activity', activeAt);
   }
   const projectedVisibility = projected ? 'segment_visibility(a.id,s.visibility)' : 's.visibility';
   const projectedStale = projected ? 'segment_stale_since(a.id,s.staleSince)' : 's.staleSince';
@@ -141,7 +143,8 @@ export function marketAccessors(db) {
     UNION SELECT asset FROM alerts ${hasMoveAlerts ? 'UNION SELECT asset FROM api_move_alerts' : ''})`;
   const retained = `(coalesce(s.forgotten,0)=0
     ${projected ? 'OR segment_market_active(a.id,s.lastObserved)' : ''} OR ${protectedAsset})`;
-  const forget = writer.prepare(`UPDATE store_market_list SET forgotten=1 WHERE forgotten=0 AND coalesce(lastObserved,firstSeen)<=?
+  const observed = projected ? 'segment_market_activity(asset,coalesce(lastObserved,firstSeen))' : 'coalesce(lastObserved,firstSeen)';
+  const forget = writer.prepare(`UPDATE store_market_list SET forgotten=1 WHERE forgotten=0 AND ${observed}<=?
     AND asset NOT IN (SELECT a.id FROM assets a WHERE ${protectedAsset})`);
   const member = reader.prepare(`SELECT ${retained} AS kept FROM assets a
     LEFT JOIN store_market_list s ON s.asset=a.id WHERE a.id=?`);
@@ -407,7 +410,7 @@ export function marketAccessors(db) {
     effectiveAssetRank: ranks.get,
     setAssetRank: ranks.set,
     flushAssetRanks: ranks.materialize,
-    flushMarketProjection() { projected?.materialize(); },
+    flushMarketProjection(maxRows) { projected?.materialize(maxRows); },
     upsertMarket({ id, kind, exchange = null, chain = null, base, quote, instrument = 'spot',
       volume24h = null, funding = null, openInterest = null, oiChange24h = null }) {
       const values = [kind, exchange, chain, base, quote, instrument, volume24h, funding, openInterest, oiChange24h];

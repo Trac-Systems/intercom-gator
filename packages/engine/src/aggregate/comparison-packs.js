@@ -19,7 +19,7 @@ export function comparisonPacks({ writer, onRollback }, protect) {
   CREATE TABLE IF NOT EXISTS engine_evidence_floor (cutoff INTEGER PRIMARY KEY) STRICT;`);
   const append = writer.prepare('INSERT INTO engine_evidence_packs(shard,firstTs,lastTs,data) VALUES (?,?,?,?)');
   const candidates = writer.prepare(`SELECT id,data FROM engine_evidence_packs WHERE shard=? AND lastTs>=? AND firstTs<=?`);
-  const expired = writer.prepare('SELECT id,data FROM engine_evidence_packs WHERE lastTs<? LIMIT 64');
+  const expired = writer.prepare('SELECT id,data FROM engine_evidence_packs WHERE lastTs<? LIMIT 1');
   const drop = writer.prepare('DELETE FROM engine_evidence_packs WHERE id=?');
   const saveFloor = writer.prepare('INSERT INTO engine_evidence_floor VALUES (?)');
   const clearFloor = writer.prepare('DELETE FROM engine_evidence_floor');
@@ -81,7 +81,7 @@ export function comparisonPacks({ writer, onRollback }, protect) {
         }
       }
     },
-    expire(before, preserve) {
+    *expire(before, preserve) {
       if (before > cutoff) {
         const prior = cutoff;
         clearFloor.run();
@@ -89,7 +89,10 @@ export function comparisonPacks({ writer, onRollback }, protect) {
         cutoff = before;
         onRollback(() => { cutoff = prior; });
       }
-      for (const { id, data } of expired.all(before)) {
+      yield;
+      let pack;
+      while ((pack = expired.get(before))) {
+        const { id, data } = pack;
         const frame = decode(id, data);
         for (const kind of ['checks', 'spots']) {
           for (const rows of frame[kind].values()) {
@@ -99,6 +102,7 @@ export function comparisonPacks({ writer, onRollback }, protect) {
         drop.run(id);
         const cached = cache.get(id);
         if (cached) { cacheBytes -= cached.bytes; cache.delete(id); }
+        yield;
       }
     },
   };

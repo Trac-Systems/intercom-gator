@@ -54,11 +54,14 @@ export function segmentObservations(db, legacy, clock, { maxLatestPairs = MAX_LA
     ON CONFLICT(market,reporter) DO UPDATE SET srcTs=excluded.srcTs,row=excluded.row WHERE excluded.srcTs>srcTs`);
   const saveReset = writer.prepare(`INSERT INTO store_evidence_reset VALUES (?,?,?)
     ON CONFLICT(market) DO UPDATE SET seq=excluded.seq,at=excluded.at WHERE excluded.seq>seq`);
-  const expireRetired = writer.prepare('DELETE FROM store_evidence_retired WHERE srcTs<?');
+  const retiredPage = writer.prepare(`SELECT market,reporter,srcTs FROM store_evidence_retired
+    WHERE (market,reporter)>(?,?) ORDER BY market,reporter LIMIT 512`);
+  const expireRetired = writer.prepare('DELETE FROM store_evidence_retired WHERE market=? AND reporter=?');
   const allRetired = reader.prepare('SELECT row FROM store_evidence_retired WHERE srcTs>=?');
   const retiredMarket = reader.prepare('SELECT row FROM store_evidence_retired WHERE market=?');
   const retiredPair = writer.prepare('SELECT row FROM store_evidence_retired WHERE market=? AND reporter=?');
-  const expireReset = writer.prepare('DELETE FROM store_evidence_reset WHERE at<? RETURNING market');
+  const resetPage = writer.prepare('SELECT market,at FROM store_evidence_reset WHERE market>? ORDER BY market LIMIT 512');
+  const expireReset = writer.prepare('DELETE FROM store_evidence_reset WHERE market=?');
   const knownMarket = writer.prepare('SELECT 1 FROM markets WHERE id=?');
   const latest = new Map(), latestKeys = new Map(), marketHeads = new Map(), pending = new Map();
   const resets = new Map(reader.prepare('SELECT market,seq FROM store_evidence_reset').all().map(row => [row.market, row.seq]));
@@ -354,11 +357,11 @@ export function segmentObservations(db, legacy, clock, { maxLatestPairs = MAX_LA
     reserve.run(seq);
   }
 
-  function expire(cutoff, budget, now) {
+  function expireBatch(cutoff, budget, now) {
     floor = Math.max(floor, cutoff);
     // Commit the surviving latest rows before unlinking their raw segments. A crash
     // between these operations can leave an extra copy with the same receipt ID.
-    const count = files.expire(cutoff - 30_000, budget, (rows, pressure) => transaction(() => {
+    const batch = files.expireBatch(cutoff - 30_000, budget, (rows, pressure) => transaction(() => {
       function* preserve() {
         for (const row of rows) {
           const current = latest.get(row.market)?.get(row.reporter);
@@ -372,20 +375,47 @@ export function segmentObservations(db, legacy, clock, { maxLatestPairs = MAX_LA
       else for (const _row of preserve()) {}
     }));
     archivedThrough = state.get().archivedThrough;
-    const expiredResets = transaction(() => {
-      expireRetired.run(now - DAY);
-      return expireReset.all(now - DAY);
-    });
-    for (const { market } of expiredResets) resets.delete(market);
-    for (const [market, rows] of latest) {
-      for (const [reporter, row] of rows) if (row.srcTs < now - DAY) {
-        rows.delete(reporter);
-        latestKeys.delete(pair(market, reporter));
+    return batch;
+  }
+
+  function* expireMetadata(now) {
+    const cutoff = now - DAY;
+    let after = { market: '', reporter: '' }, rows;
+    do {
+      rows = retiredPage.all(after.market, after.reporter);
+      const expired = rows.filter(row => row.srcTs < cutoff);
+      if (expired.length) transaction(() => {
+        for (const row of expired) expireRetired.run(row.market, row.reporter);
+      });
+      after = rows.at(-1);
+      yield;
+    } while (rows.length === 512);
+    let afterMarket = '';
+    do {
+      rows = resetPage.all(afterMarket);
+      const expired = rows.filter(row => row.at < cutoff);
+      if (expired.length) {
+        transaction(() => { for (const row of expired) expireReset.run(row.market); });
+        for (const row of expired) resets.delete(row.market);
       }
-      if (!rows.size) latest.delete(market);
+      afterMarket = rows.at(-1)?.market;
+      yield;
+    } while (rows.length === 512);
+    let visited = 0;
+    for (const [market, rows] of latest) {
+      for (const [reporter, row] of rows) {
+        if (row.srcTs < cutoff) {
+          rows.delete(reporter);
+          latestKeys.delete(pair(market, reporter));
+        }
+        if (++visited % 512 === 0) yield;
+      }
+      if (!rows.size && latest.get(market) === rows) latest.delete(market);
     }
-    for (const [market, head] of marketHeads) if (head.srcTs < now - DAY) marketHeads.delete(market);
-    return count;
+    for (const [market, head] of marketHeads) {
+      if (head.srcTs < cutoff) marketHeads.delete(market);
+      if (++visited % 512 === 0) yield;
+    }
   }
 
   function observations({ market, ...options }) {
@@ -435,7 +465,7 @@ export function segmentObservations(db, legacy, clock, { maxLatestPairs = MAX_LA
   }
 
   const evidence = {
-    insertObservations, nearestObservation, latestQuotes, clearLatest, rawRows, observations, expire, prepareIngest,
+    insertObservations, nearestObservation, latestQuotes, clearLatest, rawRows, observations, expireBatch, expireMetadata, prepareIngest,
     close: () => files.close(),
     latestByMarket,
     reserveSequence: seq => reserve.run(seq),

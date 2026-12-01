@@ -122,6 +122,7 @@ export class Social extends EventEmitter {
           this.#store.prune(this.now());
           this.#store.retention.initialize();
         });
+        db.expirePostHistory?.(this.now());
         await this.#sync();
         if (this.#sendLedger) {
           // A fresh data directory may have received only the signing key. Seed its profile using
@@ -148,9 +149,10 @@ export class Social extends EventEmitter {
         for (const channel of this.#joined.keys()) await this.#leave(channel);
         throw err;
       }
-      this.#unregisterPrune = db.onPrune?.((_writer, { now }) => this.#store.prune(now));
+      this.#unregisterPrune = db.onPrune?.((_writer, { now }) => this.#store.expirePostHistory
+        ? this.#store.pruneSteps(now) : this.#store.prune(now));
       this.#unregisterEvict = db.onEvict?.((_writer, pressure) => this.#store.retention.pressure(pressure));
-      this.#timer = setInterval(() => this.maintain().catch(err => this.#warn(err)), HOUR);
+      this.#timer = setInterval(() => this.maintain({ prune: !this.#store.expirePostHistory }).catch(err => this.#warn(err)), HOUR);
       this.#timer.unref();
     });
   }
@@ -528,10 +530,16 @@ export class Social extends EventEmitter {
     return this.#enqueue(() => writeFiles(this.#store, dir));
   }
   /** Also callable with an injected clock for deterministic maintenance. */
-  maintain() {
+  maintain({ prune = true } = {}) {
     return this.#enqueue(async () => {
       const now = this.now();
-      this.#store.transaction(() => this.#store.prune(now));
+      if (prune) {
+        if (this.#store.expirePostHistory) {
+          const result = this.#store.expirePostHistory(now, this.#store.pruneSteps(now));
+          await result.done;
+          if (result.cancelled) return;
+        } else this.#store.transaction(() => this.#store.prune(now));
+      }
       try {
         await this.#sync();
         await this.#requestPosts({ onlyIfEmpty: true });

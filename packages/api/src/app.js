@@ -16,6 +16,7 @@ import { createAccount, migrations as accountMigrations } from './account.js';
 import { CREDENTIALS, defaultDir, ensureToken, lockDirectory, readJson, writePrivate } from './local.js';
 
 const HOUR = 3_600_000, MINUTE = 60_000;
+const BACKOFF_MIN_GROWTH = 32 * 1024 ** 2;
 
 function seenLockRecord(dataDir, platform) {
   const seen = join(dataDir, 'seen'), lock = join(seen, '.writer.lock');
@@ -226,28 +227,57 @@ export async function createGator(options = {}) {
     const liveBytes = () => liveSize.get().bytes + store.observationFileBytes();
     // The cap may never take more than half of the disk space that is still free (a 10 GiB large cap on a nearly
     // full disk): live pages plus half of the free space.
-    app.storageCapBytes = () => {
+    app.storageCapBytes = (bytes = liveBytes()) => {
       let free = NaN;
       try { const disk = statfsSync(dataDir); free = disk.bavail * disk.bsize; } catch {}
-      return storageCapBytes(app.config.storageCapMB, liveBytes(), free);
+      return storageCapBytes(app.config.storageCapMB, bytes, free);
+    };
+    let budgetWork, hourlyWork, backoff;
+    function budgetCheck(watermark) {
+      const bytes = liveBytes(), cap = app.storageCapBytes(bytes), now = clock();
+      const configuredCap = app.config.storageCapMB;
+      if (backoff && (bytes <= cap * 0.9 || backoff.configuredCap !== configuredCap ||
+          bytes - backoff.bytes >= Math.max(BACKOFF_MIN_GROWTH, cap * 0.05))) backoff = undefined;
+      if (bytes <= cap * watermark || backoff?.until > now) return;
+      if (budgetWork) return budgetWork;
+      const result = store.reclaimStorage(cap * 0.9, now, cap, () => app.config.storageCapMB === configuredCap);
+      budgetWork = result.done.then(() => {
+        if (!result.cancelled && result.overBudgetBytes > 0) {
+          backoff = { configuredCap, bytes: result.liveBytes, until: clock() + HOUR };
+        }
+      }).finally(() => { budgetWork = undefined; });
+      return budgetWork;
+    }
+    app.storageStatus = () => {
+      const bytes = liveBytes(), cap = app.storageCapBytes(bytes);
+      const until = backoff?.configuredCap === app.config.storageCapMB ? backoff.until : 0;
+      return {
+        storageOverCap: bytes > cap,
+        pruneBackoffUntil: until > clock() && bytes > cap * 0.9 ? until : null,
+      };
     };
     app.prune = () => {
-      const cap = app.storageCapBytes();
-      const result = store.prune({ now: clock(), profile: app.config.profile });
-      // Leave 10% headroom so a busy network does not trigger a prune every minute.
-      if (result.liveBytes > cap * 0.9) store.fitStorageBudget(cap * 0.9, clock());
+      if (hourlyWork) return hourlyWork;
+      const result = store.prune({ now: clock(), profile: app.config.profile, capBytes: app.storageCapBytes() });
+      hourlyWork = result.done.then(() => {
+        if (!result.cancelled) return budgetCheck(0.9);
+      }).finally(() => { hourlyWork = undefined; });
+      return hourlyWork;
     };
-    const timer = setInterval(() => { try { app.prune(); } catch { process.emitWarning('Scheduled prune failed'); } }, HOUR);
+    const timer = setInterval(async () => {
+      try { await app.prune(); } catch { process.emitWarning('Scheduled prune failed'); }
+    }, HOUR);
     timer.unref();
     cleanups.push(() => clearInterval(timer));
     // Raw observations can arrive at ~10 MB/min on a busy network, so the hourly prune alone would overshoot a small
-    // cap by hundreds of MB. Check the live size every minute and prune early.
-    app.checkBudget = () => {
-      if (liveBytes() > app.storageCapBytes() * 0.95) app.prune();
-    };
-    const budgetTimer = setInterval(() => { try { app.checkBudget(); } catch { process.emitWarning('Storage check failed'); } }, MINUTE);
+    // cap by hundreds of MB. Start resumable reclamation at 95%, leaving 10% headroom.
+    app.checkBudget = () => hourlyWork ?? budgetCheck(0.95);
+    const budgetTimer = setInterval(async () => {
+      try { await app.checkBudget(); } catch { process.emitWarning('Storage check failed'); }
+    }, MINUTE);
     budgetTimer.unref();
     cleanups.push(() => clearInterval(budgetTimer));
+    cleanups.push(() => store.stopPruning());
     step('starting the API');
     saveConfig(dataDir, config);
     const token = ensureToken(dataDir, CREDENTIALS.agent), login = ensureToken(dataDir, CREDENTIALS.owner);

@@ -295,8 +295,8 @@ function stagedCandles({ transaction, inTransaction, writer, reader, deferred, o
     else if (deltas.size) { deltas.clear(); batches++; }
   });
 
-  function materialize() {
-    if (inTransaction() || !views.size && !countBatches.get().n) return;
+  function materialize(maxRows = Infinity) {
+    if (inTransaction() || views.size > maxRows || !views.size && !countBatches.get().n) return;
     finish(transaction(() => compact(true)));
   }
 
@@ -426,7 +426,7 @@ export function candleAccessors(db) {
       return db.batchWrites(() => writeHourlyCandles(asset, bars, true));
     },
     candleClose: staged?.closeBefore,
-    flushCandleProjection() { staged?.materialize(); },
+    flushCandleProjection(maxRows) { staged?.materialize(maxRows); },
     relieveCandleProjection() { staged?.relieve(); },
     clearCandles(asset) {
       return transaction(() => {

@@ -197,6 +197,7 @@ export function createRouter(app) {
         avatarRoom: social.avatarRoom(social.card(own)) };
       case 'global': return engine.global();
       case 'network': return { ...engine.network(), peers: app.transport.peerCount(), storageCapMB: app.config.storageCapMB,
+        ...app.storageStatus(),
         agents24h: agents24h(), blindRelay: app.transport.relayStats?.() ?? null, patches: engine.patches.status() };
       case 'fear-greed': return intel.fearGreed.snapshot();
       // GET only reads. POST /briefing also records the read (MCP acknowledges its reads that way).

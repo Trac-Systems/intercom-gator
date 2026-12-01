@@ -69,8 +69,8 @@ export function marketProjection({ writer, reader, transaction, inTransaction, o
   return {
     get: asset => current.get(asset),
     set,
-    materialize() {
-      if (inTransaction() || (!current.size && !batches)) return;
+    materialize(maxRows = Infinity) {
+      if (inTransaction() || current.size > maxRows || (!current.size && !batches)) return;
       transaction(compact);
       clear();
     },

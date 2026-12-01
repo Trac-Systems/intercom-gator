@@ -1,5 +1,6 @@
 import { gzipSync, gunzipSync } from 'node:zlib';
 import { PROJECTION_COMPACT_BATCHES, PROJECTION_COMPACT_MS } from '../../../store/src/deferred-writes.js';
+import { pruneByKey } from '../../../store/src/prune-slices.js';
 import { comparisonPacks } from './comparison-packs.js';
 
 const MAX_COMPARISONS = 65_536;
@@ -40,7 +41,7 @@ export function evidenceComparisons(store) {
     last: row => putNewest.run(row.market, row.localId, row.reporter, row.srcTs, row.seq),
   };
   const spotSnapshots = lastSpotSnapshots(store, writes.last);
-  const packs = comparisonPacks(store, {
+  const protectedComparison = {
     checks(row) {
       const latest = current(row.market);
       return latest?.reporter === row.reporter && Math.abs(row.srcTs - latest.srcTs) <= 30_000;
@@ -49,7 +50,12 @@ export function evidenceComparisons(store) {
       const latest = current(row.market);
       return latest?.localId === row.localId && latest.reporter === row.reporter;
     },
-  });
+  };
+  writer.function('engine_keep_evidence_check', (market, reporter, srcTs) =>
+    Number(protectedComparison.checks({ market, reporter, srcTs })));
+  writer.function('engine_keep_evidence_spot', (market, reporter, localId) =>
+    Number(protectedComparison.spots({ market, reporter, localId })));
+  const packs = comparisonPacks(store, protectedComparison);
   const journal = comparisonJournal(store, writes, tables => {
     const checks = tables.checks.current.values(), spots = tables.spots.current.values();
     packs.append(
@@ -66,16 +72,13 @@ export function evidenceComparisons(store) {
     AND srcTs BETWEEN ? AND ? LIMIT 2`);
   const matchingChecks = reader.prepare('SELECT seq FROM engine_evidence_checks WHERE market=? AND srcTs>=? AND srcTs<?');
   const matchingSpots = reader.prepare('SELECT localId FROM engine_evidence_spots WHERE market=? AND srcTs>=? AND srcTs<?');
-  const expireChecks = writer.prepare(`DELETE FROM engine_evidence_checks AS c WHERE srcTs<? AND NOT EXISTS (
-    SELECT 1 FROM engine_last_spot h WHERE h.market=c.market AND h.reporter=c.reporter
-    AND h.srcTs BETWEEN c.srcTs-30000 AND c.srcTs+30000)`);
-  const expireSpots = writer.prepare(`DELETE FROM engine_evidence_spots AS c WHERE srcTs<? AND NOT EXISTS (
-    SELECT 1 FROM engine_last_spot h WHERE h.market=c.market AND h.localId=c.localId AND h.reporter=c.reporter)`);
-  onPrune((_db, { now }) => {
+  onPrune(function* (db, { now }) {
     const cutoff = now - 2 * 3_600_000 - 30_000;
-    packs.expire(cutoff, writes);
-    expireChecks.run(cutoff);
-    expireSpots.run(cutoff);
+    yield* packs.expire(cutoff, writes);
+    yield* pruneByKey(db, 'engine_evidence_checks', ['seq'],
+      'srcTs<? AND NOT engine_keep_evidence_check(market,reporter,srcTs)', cutoff);
+    yield* pruneByKey(db, 'engine_evidence_spots', ['localId', 'reporter'],
+      'srcTs<? AND NOT engine_keep_evidence_spot(market,reporter,localId)', cutoff);
   });
   const rowKey = (id, reporter) => id + ':' + reporter;
   const current = market => {
@@ -92,9 +95,9 @@ export function evidenceComparisons(store) {
   }
 
   return {
-    flushProjection() {
-      journal.flushProjection();
-      spotSnapshots.materialize();
+    flushProjection(maxRows) {
+      journal.flushProjection(maxRows);
+      spotSnapshots.materialize(maxRows);
     },
     check(row) {
       if (checks.get(row.seq) || hasCheck.get(row.seq)) return false;
@@ -226,8 +229,8 @@ function lastSpotSnapshots({ writer, transaction, inTransaction, onRollback }, w
         frames--;
       }
     },
-    materialize() {
-      if (inTransaction() || !frames) return;
+    materialize(maxRows = Infinity) {
+      if (inTransaction() || !frames || current.size > maxRows) return;
       transaction(() => {
         for (const { row } of current.values()) write(row);
         clear.run();
@@ -315,8 +318,8 @@ function comparisonJournal(store, writers, pack) {
 
   return {
     table,
-    flushProjection() {
-      if (inTransaction() || (!size && !batches)) return;
+    flushProjection(maxRows = Infinity) {
+      if (inTransaction() || size > maxRows || (!size && !batches)) return;
       transaction(() => compact(false));
       clear();
     },

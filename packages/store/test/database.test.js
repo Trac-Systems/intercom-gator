@@ -74,7 +74,8 @@ test('new daemons use smaller pages and upgrades are rewritten once into them', 
   assert.equal(pageSize(upgraded), 1024);
   assert.equal(upgraded.getSetting('upgrade-fixture'), 'preserved');
   const { wal_autocheckpoint: frames } = upgraded.writer.prepare('PRAGMA wal_autocheckpoint').get();
-  assert.equal(frames, Math.floor((192 * 1024 ** 2 - 32) / (1024 + 24)));
+  assert.equal(frames, Math.floor((16 * 1024 ** 2 - 32) / (1024 + 24)));
+  assert.equal(upgraded.writer.prepare('PRAGMA journal_size_limit').get().journal_size_limit, 192 * 1024 ** 2);
 });
 
 test('transactions return results and isolate nested rollbacks', t => {

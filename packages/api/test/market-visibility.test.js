@@ -91,7 +91,7 @@ test('HTTP venue, derivative and New lists apply exact age boundaries, counters 
     assert.equal(all.hidden.stale, size);
   }
   now += 7 * day;
-  app.prune();
+  await app.prune();
   assert.deepEqual((await api('GET', '/new', { include: 'hidden' })).items, []);
 });
 
@@ -103,7 +103,7 @@ test('a move alert alone pins forgotten membership through hourly maintenance an
   const api = httpClient(app.dataDir);
   await api('POST', '/alerts', {}, { asset: btc, op: 'move', value: 10 });
   now += 7 * day;
-  app.prune();
+  await app.prune();
   const list = await api('GET', '/markets', { include: 'hidden' });
   assert.deepEqual(list.items.map(r => r.id), [btc]);
   await app.close();

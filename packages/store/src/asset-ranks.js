@@ -81,8 +81,8 @@ export function assetRanks({ writer, reader, transaction, inTransaction, onRollb
   return {
     get: rank,
     set,
-    materialize() {
-      if (inTransaction() || (!current.size && !batches)) return;
+    materialize(maxRows = Infinity) {
+      if (inTransaction() || current.size > maxRows || (!current.size && !batches)) return;
       transaction(compact);
       clear();
     },

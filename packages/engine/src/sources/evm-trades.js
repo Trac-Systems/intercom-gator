@@ -25,6 +25,8 @@ export function evmTrades(store) {
   const expireWriter = writer.prepare('DELETE FROM trade_buffer.pending_trades WHERE at<?')
   const expireReader = reader.prepare('DELETE FROM trade_buffer.pending_trades WHERE at<?')
   const expired = writer.prepare('SELECT * FROM trade_buffer.pending_trades WHERE at<?')
+  const purgeBatch = writer.prepare(`DELETE FROM main.engine_trades WHERE (market,block,idx) IN
+    (SELECT market,block,idx FROM main.engine_trades WHERE at<? ORDER BY at LIMIT 512)`)
   const saveBatch = writer.prepare(`INSERT OR IGNORE INTO main.engine_trades
     SELECT * FROM trade_buffer.pending_trades ORDER BY market,block,idx`)
   const clearWriter = writer.prepare('DELETE FROM trade_buffer.pending_trades')
@@ -67,6 +69,10 @@ export function evmTrades(store) {
     },
   }
   projections.set(writer, projection)
-  store.onPrune((_db, { now }) => projection.expire(now - 86400_000))
+  store.onPrune(function* (_db, { now }) {
+    const before = now - 86400_000
+    while (purgeBatch.run(before).changes === 512) yield
+    clearExpired(before)
+  })
   return projection
 }

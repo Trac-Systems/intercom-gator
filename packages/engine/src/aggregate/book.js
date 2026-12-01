@@ -1,4 +1,5 @@
 import { MARKET_POLICY } from '../../../store/src/markets.js'
+import { pruneByKey } from '../../../store/src/prune-slices.js'
 import { multiplyPrice } from './decimal.js'
 import { aggregateAssetsSteps, capSupply, marketMedian, totalCapCheck, weightedMedian } from './index.js'
 import { decimal } from '../obs/index.js'
@@ -75,18 +76,17 @@ function retainComparisons(store) {
   retaining.add(store)
   // New receipts can match local evidence within 30s of the raw retention floor. The
   // last displayed check and all of its candidate peer prices retain the old 24h lifetime.
-  store.onPrune((db, { now }) => {
-    db.prepare('DELETE FROM engine_latest WHERE srcTs<?').run(now - DAY)
-    db.prepare('DELETE FROM engine_last_spot WHERE srcTs<?').run(now - DAY)
+  store.onPrune(function* (db, { now }) {
+    yield* pruneByKey(db, 'engine_latest', ['market', 'reporter'], 'srcTs<?', now - DAY)
+    yield* pruneByKey(db, 'engine_last_spot', ['market'], 'srcTs<?', now - DAY)
     const cutoff = now - 2 * 3_600_000 - 30_000
-    db.prepare(`DELETE FROM engine_spot_checks AS c WHERE c.srcTs<? AND NOT EXISTS (
+    yield* pruneByKey(db, 'engine_spot_checks', ['localId', 'reporter'], `c.srcTs<? AND NOT EXISTS (
       SELECT 1 FROM obs o JOIN engine_last_spot h ON h.market=o.market
-      WHERE o.id=c.localId AND h.localId=c.localId AND h.reporter=c.reporter)`).run(cutoff)
-    db.prepare(`DELETE FROM engine_checks WHERE obsId IN (
-      SELECT o.id FROM engine_checks c CROSS JOIN obs o ON o.id=c.obsId
-      LEFT JOIN engine_last_spot h ON h.market=o.market AND h.reporter=o.reporter
+      WHERE o.id=c.localId AND h.localId=c.localId AND h.reporter=c.reporter)`, cutoff)
+    yield* pruneByKey(db, 'engine_checks', ['obsId'], `EXISTS (
+      SELECT 1 FROM obs o LEFT JOIN engine_last_spot h ON h.market=o.market AND h.reporter=o.reporter
         AND h.srcTs BETWEEN o.srcTs-30000 AND coalesce(o.lastTs,o.srcTs)+30000
-      WHERE coalesce(o.lastTs,o.srcTs)<? AND h.localId IS NULL)`).run(cutoff)
+      WHERE o.id=c.obsId AND coalesce(o.lastTs,o.srcTs)<? AND h.localId IS NULL)`, cutoff)
   })
 }
 const deviation = (price, local) => Math.abs(Number(price) / Number(local) - 1)
@@ -547,11 +547,16 @@ export class MarketBook {
       ...(this.evidence && { ordinal: row.ordinal, seq: row.seq }) })
   }
   /** Mirror of the prune hook's `DELETE FROM engine_latest WHERE srcTs<?`. */
-  forgetLatest(cutoff) {
-    if (!this.latest) return
-    for (const [market, rows] of this.latest) {
-      for (const [reporter, row] of rows) if (row.srcTs < cutoff) rows.delete(reporter)
-      if (!rows.size) this.latest.delete(market)
+  *forgetLatest(cutoff) {
+    const latest = this.latest
+    if (!latest) return
+    let visited = 0
+    for (const [market, rows] of latest) {
+      for (const [reporter, row] of rows) {
+        if (row.srcTs < cutoff) rows.delete(reporter)
+        if (++visited % 512 === 0) yield
+      }
+      if (!rows.size && latest.get(market) === rows) latest.delete(market)
     }
   }
   /** Load the latest rows once; afterwards compare checksums every LATEST_CHECK_MS and reload on any drift. */

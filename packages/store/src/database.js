@@ -209,12 +209,12 @@ export function openDatabase({ file, profile, migrations = [], segmented = false
     writer.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA auto_vacuum = INCREMENTAL');
     const { journal_mode } = writer.prepare('PRAGMA journal_mode = WAL').get();
     if (journal_mode !== 'wal') throw new Error('SQLite WAL mode is required');
-    // Let overlapping ingest batches share backfill writes. Checkpoint larger
-    // legacy pages sooner to bound the backfill burst on a populated database.
-    // Keep the file reusable across those checkpoints without truncating it.
+    // Keep a reusable WAL file, but checkpoint small amounts at a time. A
+    // reclamation batch can otherwise trigger a ~192 MiB checkpoint on the
+    // main thread even when the batch itself changes only a few pages.
     const walLimit = (segmented ? 192 : 16) * 1024 ** 2;
     const { page_size: pageSize } = writer.prepare('PRAGMA page_size').get();
-    const checkpointBytes = segmented && pageSize > 1024 ? 96 * 1024 ** 2 : walLimit;
+    const checkpointBytes = 16 * 1024 ** 2;
     const checkpointPages = Math.floor((checkpointBytes - 32) / (pageSize + 24));
     writer.exec(`PRAGMA journal_size_limit = ${walLimit}; PRAGMA wal_autocheckpoint = ${checkpointPages};
       PRAGMA cache_size = -16384`);

@@ -5,6 +5,7 @@ import { candlePacksFor } from './candle-packs.js';
 import { boundedCandleDelete, CANDLE_PRUNE_ROWS, candleRetention } from './candle-retention.js';
 import { MARKET_POLICY } from './markets.js';
 import { limitsFor } from './profile.js';
+import { pruneByKey, pruneSlices } from './prune-slices.js';
 import { integer } from './values.js';
 
 // fitBudget is also called directly by harnesses enforcing a lower local cap.
@@ -30,8 +31,11 @@ export const RAW_AGE = 2 * 60 * MINUTE;
 const BATCH = 2048;
 const PRESSURE_BATCH = 256;
 const LEGACY_ROWS_PER_PASS = 16;
+const RAW_SCAN_ROWS = 128;
 const COMPARISON_PACKS_PER_PASS = 4;
 const VACUUM_PAGES = 1024;
+const POST_ROWS_PER_BATCH = 256;
+const PROJECTION_ROWS_PER_PRUNE = 512;
 const VACUUM_RESERVE_BYTES = 64 * 1024 ** 2;
 // Leave room for the next sampling/maintenance interval below the 3 GB raw evidence target (300 MB until v0.1.3; the
 // v0.1.4 storage raise scaled every bound tenfold). This limit applies exclusively to dispensable raw evidence; the
@@ -55,12 +59,37 @@ function rawQueries(db) {
   const floor = db.prepare('UPDATE store_retention SET obsFrom=:cutoff WHERE obsFrom<:cutoff');
   const tails = db.prepare(`SELECT o.id,o.lastTs AS until FROM obs o WHERE o.lastTs<? AND o.ordinal>0
     ${guards(references.filter(([name]) => name !== 'engine_latest'))} ORDER BY o.srcTs LIMIT ?`);
+  const scan = (until, condition) => db.prepare(`SELECT o.id,o.srcTs,${until} AS until,(${condition}) AS eligible
+    FROM obs o WHERE o.srcTs<:before AND (o.srcTs,o.id)>(:afterTs,:afterId)
+    ORDER BY o.srcTs,o.id LIMIT ${RAW_SCAN_ROWS}`);
+  const until = 'coalesce(o.lastTs,o.srcTs)';
+  const unreferencedPage = scan(until, `${until}<:before ${guards(references)}`);
+  const tailPage = scan('o.lastTs', `o.lastTs<:tailBefore AND o.ordinal>0
+    ${guards(references.filter(([name]) => name !== 'engine_latest'))}`);
   const cut = db.prepare('UPDATE obs SET srcTs=lastTs,lastTs=NULL,ticks=NULL,ordinal=0 WHERE id=?');
   const unlink = db.prepare('DELETE FROM store_obs_slice WHERE obsId=?');
   const dequeue = db.prepare('DELETE FROM store_obs_pending WHERE obsId=?');
-  const queries = { candidates, erase, floor, tails, cut, unlink, dequeue };
+  const queries = { candidates, erase, floor, tails, cut, unlink, dequeue, unreferencedPage, tailPage };
   rawStatements.set(db, queries);
   return queries;
+}
+
+function reclaimRawBatch(db, before, after, { preserveFrom, tailBefore } = {}) {
+  const q = rawQueries(db), trimming = tailBefore !== undefined;
+  const cursor = { before, afterTs: after?.srcTs ?? -1, afterId: after?.id ?? 0 };
+  const page = trimming ? q.tailPage.all({ ...cursor, tailBefore }) : q.unreferencedPage.all(cursor);
+  const selected = page.filter(row => row.eligible).slice(0, LEGACY_ROWS_PER_PASS);
+  if (preserveFrom !== undefined) comparisonHistory(db).preserve(selected, preserveFrom);
+  for (const { id } of selected) {
+    if (trimming) {
+      q.unlink.run(id);
+      q.dequeue.run(id);
+      q.cut.run(id);
+    } else q.erase.run(id);
+  }
+  const next = selected.length === LEGACY_ROWS_PER_PASS ? selected.at(-1)
+    : page.length === RAW_SCAN_ROWS ? page.at(-1) : null;
+  return { removed: trimming ? 0 : selected.length, next };
 }
 
 function removeRaw(db, before, limit, preserveFrom) {
@@ -166,20 +195,19 @@ export function pruneAccessors({ writer, transaction, profile: defaultProfile, c
   // The (asset,tf,ts) primary key can expire each asset's time range directly. A second
   // time index would also store the full asset ID alongside every candle at every resolution.
   const expire = writer.prepare('DELETE FROM candles WHERE asset IN (SELECT id FROM assets) AND tf=? AND ts<?');
-  const highestRanked = 'SELECT id FROM assets ORDER BY views DESC, rank NULLS LAST, id LIMIT ?';
+  const rank = evidence ? 'segment_asset_rank(id,rank)' : 'rank';
+  const highestRanked = `SELECT id FROM assets ORDER BY views DESC, ${rank} NULLS LAST, id LIMIT ?`;
   const kept = `WITH kept(asset) AS (SELECT id FROM (${highestRanked})
     UNION SELECT asset FROM watchlist UNION SELECT asset FROM portfolio UNION ${liveAssets(!!evidence)})`;
   const cap = writer.prepare(kept + ' DELETE FROM candles WHERE asset NOT IN (SELECT asset FROM kept)');
   const pinned = evidence && writer.prepare(`SELECT 1 FROM watchlist WHERE asset=:asset
     UNION ALL SELECT 1 FROM portfolio WHERE asset=:asset LIMIT 1`);
-  const retainedCandles = evidence && candleRetention({ writer, transaction, lifetime, highestRanked,
-    protectedAsset: (asset, at) => !!pinned.get({ asset }) || getAsset(asset, at)?.visibility === 'live',
-  });
-  const evictedPacks = packs && writer.prepare(kept +
-    ' SELECT DISTINCT asset FROM store_candle_packs WHERE asset NOT IN (SELECT asset FROM kept)');
+  const protectedAt = (asset, now) => !!pinned.get({ asset }) || getAsset(asset, now)?.visibility === 'live';
+  const retainedCandles = evidence && candleRetention({ writer, transaction, lifetime, highestRanked, protectedAsset: protectedAt });
   const hasPosts = writer.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='posts'");
+  const maintenance = evidence && pruneSlices();
 
-  let nextRawPass = null, nextLegacySlice = null, continuation, backlog = false;
+  let nextRawPass = null, nextLegacySlice = null, rawExpiryCursor, continuation, backlog = false;
   let ceiling = limitsFor(defaultProfile).storeBudgetMB * 1024 ** 2;
   const space = writer.prepare(`SELECT page_count AS pages,freelist_count AS free,page_size AS size
     FROM pragma_page_count,pragma_freelist_count,pragma_page_size`);
@@ -202,26 +230,23 @@ export function pruneAccessors({ writer, transaction, profile: defaultProfile, c
   }
   const expiredCounts = writer.prepare('DELETE FROM store_report_activity WHERE at<?');
   const expiredReporters = writer.prepare('DELETE FROM store_reporters_seen WHERE at<?');
-  function reclaimablePages() {
+  function reclaimablePages(capBytes = ceiling) {
     const { pages, free, size } = space.get();
-    const live = pages - free, cap = Math.floor(ceiling / size);
+    const live = pages - free, cap = Math.floor(capBytes / size);
     const reserve = Math.min(Math.floor(VACUUM_RESERVE_BYTES / size), Math.floor(live / 32), Math.max(0, cap - live));
     // New observations can reuse free pages without growing the file or moving
     // unrelated live B-trees. Reclaim small amounts only when the file exceeds its cap.
     const excess = free - reserve;
     return pages > cap || excess > Math.min(VACUUM_PAGES, reserve) ? excess : 0;
   }
-  function vacuum() {
+  function vacuum(capBytes = ceiling, limit = VACUUM_PAGES) {
     const stats = evidence && space.get();
-    if (evidence && stats.pages * stats.size + evidence.bytes <= ceiling) return;
-    const pages = Math.min(VACUUM_PAGES, reclaimablePages());
+    if (evidence && stats.pages * stats.size + evidence.bytes <= capBytes) return false;
+    const pages = Math.min(limit, reclaimablePages(capBytes - (evidence?.bytes ?? 0)));
     if (pages > 0) writer.exec(`PRAGMA incremental_vacuum(${pages})`);
+    return pages > 0 && (!stats || space.get().pages < stats.pages);
   }
   function rawPass(now) {
-    if (evidence) {
-      nextRawPass = now + MINUTE;
-      return expireObservations(writer, now, LEGACY_ROWS_PER_PASS, COMPARISON_PACKS_PER_PASS);
-    }
     const started = performance.now(), limit = slice;
     let removed = expireObservations(writer, now, limit), worked = removed;
     // First recover holes left in shared compressed groups. Deleting newer usable
@@ -245,6 +270,17 @@ export function pruneAccessors({ writer, transaction, profile: defaultProfile, c
     }
     nextRawPass = now + (backlog || archive.hasSparse() ? backlogGap() : MINUTE);
     return removed;
+  }
+  function expireLegacy(now) {
+    const batch = transaction(() => {
+      const cutoff = Math.max(0, now - RAW_AGE);
+      const before = Math.max(0, cutoff - COMPARISON_GRACE_MS);
+      rawQueries(writer).floor.run({ cutoff });
+      comparisonHistory(writer).expire(before, COMPARISON_PACKS_PER_PASS);
+      return reclaimRawBatch(writer, before, rawExpiryCursor);
+    });
+    rawExpiryCursor = batch.next;
+    return batch.removed;
   }
   // Reclaim at most ~25% of the main thread: the next backlog pass waits three times as long as the last one took
   // (a 4 GB upgrade on the owner's node otherwise kept the thread 93% busy and dashboard reads timed out).
@@ -273,48 +309,268 @@ export function pruneAccessors({ writer, transaction, profile: defaultProfile, c
     }, backlogGap());
     continuation.unref();
   }
-  function expireSegments(now, targetBytes) {
-    if (!evidence) return 0;
-    const budget = Math.min(RAW_WATERMARK, Math.max(0, targetBytes - liveBytes(writer)));
-    return evidence.expire(Math.max(0, now - RAW_AGE), budget, now);
+  const totalBytes = () => {
+    const { pages, free, size } = space.get();
+    return (pages - free) * size + (evidence?.bytes ?? 0);
+  };
+  const packAsset = packs && writer.prepare('SELECT asset FROM store_candle_packs WHERE asset>? ORDER BY asset LIMIT 1');
+  const ranked = packs && writer.prepare(highestRanked);
+  const scarceHistory = packs && writer.prepare(`SELECT id FROM assets a WHERE
+    EXISTS (SELECT 1 FROM candles WHERE asset=a.id)
+    OR EXISTS (SELECT 1 FROM store_candle_packs WHERE asset=a.id)
+    ORDER BY a.views, ${rank} DESC NULLS FIRST, a.id DESC`);
+  const deleteCandles = packs && boundedCandleDelete(writer);
+
+  function* expirePosts(now, result, target = 0) {
+    if (!hasPosts.get()) return;
+    const before = Math.max(0, now - 30 * DAY);
+    // Use the time index for the social schema. Advance past official rows
+    // as well, so even a fully protected range takes bounded reads.
+    const indexed = !!writer.prepare("SELECT 1 FROM sqlite_schema WHERE name='social_posts_time'").get();
+    const page = writer.prepare(indexed
+      ? 'SELECT rowid,ts,id,key,channel FROM posts WHERE ts<? AND (ts,id,key)>(?,?,?) ORDER BY ts,id,key LIMIT ?'
+      : 'SELECT rowid,ts,channel FROM posts WHERE rowid>? ORDER BY rowid LIMIT ?');
+    const erase = writer.prepare('DELETE FROM posts WHERE rowid IN (SELECT value FROM json_each(?))');
+    let rows, after = { ts: Number.MIN_SAFE_INTEGER, id: '', key: '', rowid: Number.MIN_SAFE_INTEGER };
+    do {
+      if (target && totalBytes() <= target) return;
+      rows = indexed ? page.all(before, after.ts, after.id, after.key, POST_ROWS_PER_BATCH)
+        : page.all(after.rowid, POST_ROWS_PER_BATCH);
+      if (!rows.length) return;
+      const expired = rows.filter(row => row.ts !== null && row.ts < before && row.channel !== null && row.channel !== 'soc/official');
+      if (expired.length) {
+        result.posts += transaction(() => erase.run(JSON.stringify(expired.map(row => row.rowid))).changes);
+      }
+      after = rows.at(-1);
+      yield;
+    } while (rows.length === POST_ROWS_PER_BATCH);
   }
-  function fitSegmentedBudget(targetBytes, now) {
-    const sqliteBytes = liveBytes(writer);
-    const available = Math.max(0, targetBytes - sqliteBytes);
-    // A pass may have hit its unlink limit. Give the remaining raw files a
-    // chance to expire before reaching the protected SQLite eviction tiers.
-    if (evidence.bytes > available && sqliteBytes <= targetBytes) {
-      return { obs: 0, candles: 0, liveBytes: sqliteBytes, overBudgetBytes: 0, moreRaw: true };
+
+  function* relieveSegments(now, target, result) {
+    const cutoff = Math.max(0, now - RAW_AGE);
+    for (;;) {
+      const available = Math.max(0, target - totalBytes() + evidence.bytes);
+      const batch = evidence.expireBatch(cutoff, Math.min(RAW_WATERMARK, available), now);
+      if (!batch) return;
+      result.obs += batch.count;
+      yield;
     }
-    return fitBudget(writer, Math.max(0, targetBytes - evidence.bytes), now, 16);
   }
+
+  function* relievePressure(now, target, result) {
+    yield* relieveSegments(now, target, result);
+    const preserveFrom = Math.max(0, now - RAW_AGE - COMPARISON_GRACE_MS);
+    for (const options of [{ preserveFrom }, { preserveFrom, tailBefore: now - 30_000 }]) {
+      let cursor;
+      do {
+        if (totalBytes() <= target) return;
+        const batch = transaction(() => reclaimRawBatch(writer, now + 1, cursor, options));
+        result.obs += batch.removed;
+        cursor = batch.next;
+        yield;
+      } while (cursor);
+    }
+    while (totalBytes() > target && archive.hasSparse()) {
+      transaction(() => archive.pack(true));
+      yield;
+    }
+    // Each registered package evictor owns a bounded batch. Drain it before
+    // advancing to the next tier, retaining the existing priority order.
+    for (const evict of evictors.get(writer) ?? []) {
+      let removed;
+      do {
+        const bytes = totalBytes();
+        if (bytes <= target) return;
+        removed = transaction(() => {
+          const n = evict(writer, { now, targetBytes: target - evidence.bytes, liveBytes: bytes - evidence.bytes });
+          if (!Number.isSafeInteger(n) || n < 0) throw new TypeError('Expected number of evicted rows');
+          return n;
+        });
+        yield;
+      } while (removed);
+    }
+    if (totalBytes() <= target) return;
+    const candidates = scarceHistory.all();
+    yield;
+    for (const { id } of candidates) {
+      let more;
+      do {
+        if (totalBytes() <= target) return;
+        if (protectedAt(id, now)) break;
+        const batch = transaction(() => packs.removeBatch(id));
+        result.candles += batch.removed;
+        more = batch.more;
+        yield;
+      } while (more);
+      // Recheck the protection on each batch, including after a user action
+      // while the sweep is suspended between two parts of the same history.
+      while (totalBytes() > target && !protectedAt(id, now)) {
+        const removed = transaction(() => deleteCandles.run(id, CANDLE_PRUNE_ROWS).changes);
+        result.candles += removed;
+        yield;
+        if (removed < CANDLE_PRUNE_ROWS) break;
+      }
+      yield;
+    }
+  }
+
+  function finish(result, target) {
+    result.liveBytes = totalBytes();
+    result.overBudgetBytes = Math.max(0, result.liveBytes - target);
+  }
+
+  function* expirePacks(now, result, target = 0) {
+    const hour = 60 * MINUTE, cutoff = Math.max(0, now - 90 * DAY);
+    let cursor = 0;
+    do {
+      if (target && totalBytes() <= target) return;
+      const batch = transaction(() => packs.expireBatch(cutoff - cutoff % hour, cursor));
+      result.candles += batch.removed;
+      cursor = batch.next;
+      yield;
+    } while (cursor !== null);
+  }
+
+  function* budgetSteps(now, target, capBytes, result, withPosts) {
+    if (withPosts) {
+      yield* expirePosts(now, result, target);
+      yield* expirePacks(now, result, target);
+    }
+    if (totalBytes() > target) yield* relievePressure(now, target, result);
+    while (vacuum(capBytes, 128)) yield;
+    finish(result, target);
+  }
+
+  function callHook(hook, context) {
+    const steps = hook(writer, context);
+    if (typeof steps?.then === 'function') throw new TypeError('Pruning hook returned a promise');
+    return steps;
+  }
+
+  function* postHistorySteps(now, result, steps) {
+    yield* expirePosts(now, result);
+    if (steps) {
+      while (!transaction(() => steps.next()).done) yield;
+    }
+  }
+
+  function* hourlySteps(now, profile, limits, target, capBytes, result) {
+    // Let the normal journal cadence compact larger projections. Forcing a
+    // materialization here would make the first prune slice a bulk write.
+    flushAssetRanks(PROJECTION_ROWS_PER_PRUNE); yield;
+    flushCandleProjection(PROJECTION_ROWS_PER_PRUNE); yield;
+    flushMarketProjection(PROJECTION_ROWS_PER_PRUNE); yield;
+    evidence.comparisons?.flushProjection(PROJECTION_ROWS_PER_PRUNE); yield;
+    yield* relieveSegments(now, target, result);
+    nextRawPass = now + MINUTE;
+    result.obs += expireLegacy(now);
+    yield;
+    const countsBefore = Math.floor((now - 60 * MINUTE) / 1000) * 1000;
+    const trimCounts = writer.prepare(`DELETE FROM store_report_activity WHERE (at,reporter) IN
+      (SELECT at,reporter FROM store_report_activity WHERE at<? ORDER BY at,reporter LIMIT 512)`);
+    while (transaction(() => trimCounts.run(countsBefore).changes) === 512) yield;
+    yield;
+    const trimReporters = pruneByKey(writer, 'store_reporters_seen', ['reporter'], 'at<?', now - DAY);
+    while (!transaction(() => trimReporters.next()).done) yield;
+    yield;
+
+    yield* expirePacks(now, result);
+    const top = new Set(ranked.all(limits.keptAssets).map(row => row.id));
+    yield;
+    let asset = '';
+    while ((asset = packAsset.get(asset)?.asset) !== undefined) {
+      let more;
+      do {
+        if (top.has(asset) || protectedAt(asset, now)) break;
+        const batch = transaction(() => packs.removeBatch(asset));
+        result.candles += batch.removed;
+        more = batch.more;
+        yield;
+      } while (more);
+      yield;
+    }
+    result.candles += transaction(() => retainedCandles.prune(now, profile));
+    yield;
+    yield* expirePosts(now, result);
+    const context = { now, profile, limits, postsBefore: Math.max(0, now - 30 * DAY) };
+    for (const hook of hooks) {
+      const steps = transaction(() => callHook(hook, context));
+      yield;
+      if (typeof steps?.next === 'function') {
+        while (!transaction(() => steps.next()).done) yield;
+        yield;
+      }
+    }
+    if (totalBytes() > target) yield* relievePressure(now, target, result);
+    while (vacuum(capBytes, 128)) yield;
+    finish(result, target);
+  }
+
+  function resultAt(target) {
+    const result = { obs: 0, candles: 0, posts: 0 };
+    finish(result, target);
+    return result;
+  }
+
+  function* whileCurrent(steps, current, result) {
+    while (current()) {
+      if (steps.next().done) return;
+      yield;
+    }
+    result.cancelled = true;
+  }
+
+  function queueBudget(now, target, capBytes, current, withPosts) {
+    const result = resultAt(target);
+    const steps = budgetSteps(now, target, capBytes, result, withPosts);
+    const queued = maintenance.enqueue('budget', whileCurrent(steps, current, result), result, !withPosts);
+    if (queued === result) finish(result, target);
+    return queued;
+  }
+
+  function* observeSteps(now) {
+    yield* relieveSegments(now, ceiling, { obs: 0 });
+    yield* evidence.expireMetadata(now);
+    expireLegacy(now);
+    yield;
+    vacuum(ceiling, 128);
+  }
+
   return {
-    close() { clearTimeout(continuation); retainedCandles?.stop(); close(); },
+    close() { clearTimeout(continuation); maintenance?.close(); retainedCandles?.stop(); close(); },
     flushObservations() { deferred?.flush(); },
     observationFileBytes() { return evidence?.bytes ?? 0; },
+    ...(maintenance && {
+      reclaimStorage(target, now, capBytes, current) {
+        return queueBudget(now, target, capBytes, current, true);
+      },
+      expirePostHistory(now, steps) {
+        const result = { posts: 0 };
+        return maintenance.enqueue(steps ? 'social' : 'posts', postHistorySteps(now, result, steps), result);
+      },
+      stopPruning: maintenance.close,
+    }),
     fitStorageBudget(targetBytes, now) {
-      deferred?.flush({ seal: false });
-      flushAssetRanks();
-      flushCandleProjection();
-      flushMarketProjection();
-      const obs = expireSegments(now, targetBytes);
-      const result = transaction(() => evidence ? fitSegmentedBudget(targetBytes, now) : fitBudget(writer, targetBytes, now));
-      const bytes = result.liveBytes + (evidence?.bytes ?? 0);
-      return { ...result, obs: result.obs + obs, liveBytes: bytes, overBudgetBytes: Math.max(0, bytes - targetBytes) };
+      return maintenance ? queueBudget(now, targetBytes, ceiling, () => true, false)
+        : transaction(() => fitBudget(writer, targetBytes, now));
     },
     maintainObservations(now) {
       if (nextRawPass === null) { nextRawPass = now + MINUTE; nextLegacySlice = now + 5000; return; }
       if (evidence && now >= nextLegacySlice) {
         // A legacy database can hold many expired comparison packs and their
         // key rows. Reclaim them alongside raw spans without a startup burst.
-        transaction(() => expireObservations(writer, now, LEGACY_ROWS_PER_PASS, COMPARISON_PACKS_PER_PASS));
+        expireLegacy(now);
         nextLegacySlice = now + 5000;
       }
       if (now < nextRawPass) return;
-      expireSegments(now, ceiling);
+      if (maintenance) {
+        nextRawPass = now + MINUTE;
+        maintenance.enqueue('observations', observeSteps(now), {}, true);
+        return;
+      }
       timed(() => transaction(() => {
         rawPass(now);
-        if (!evidence && !backlog && !archive.hasSparse() && liveBytes(writer) > STEADY_BYTES) {
+        if (!backlog && !archive.hasSparse() && liveBytes(writer) > STEADY_BYTES) {
           fitBudget(writer, STEADY_BYTES, now, Math.min(slice, PRESSURE_BATCH), ceiling);
         }
         vacuum();
@@ -324,7 +580,7 @@ export function pruneAccessors({ writer, transaction, profile: defaultProfile, c
     },
     /** Remove a bounded batch under byte pressure. Return the number removed or zero at the protected floor. */
     onEvict(fn) { return registerEvictor(writer, fn); },
-    /** Register a package-owned synchronous pruning hook. Returns an unregister function. */
+    /** Register a pruning hook or a generator that yields between committed batches. */
     onPrune(fn) {
       if (typeof fn !== 'function' || fn.constructor?.name === 'AsyncFunction') {
         throw new TypeError('Expected a synchronous pruning hook');
@@ -332,17 +588,18 @@ export function pruneAccessors({ writer, transaction, profile: defaultProfile, c
       hooks.add(fn);
       return () => hooks.delete(fn);
     },
-    prune({ now = Date.now(), profile = defaultProfile } = {}) {
+    prune({ now = Date.now(), profile = defaultProfile, capBytes } = {}) {
       integer(now, 'now');
-      deferred?.flush({ seal: false });
-      flushAssetRanks();
-      flushCandleProjection();
-      flushMarketProjection();
-      evidence?.comparisons?.flushProjection();
       const limits = limitsFor(profile);
       const targetBytes = ceiling = limits.storeBudgetMB * 1024 ** 2;
+      if (maintenance) {
+        const result = resultAt(targetBytes);
+        const queued = maintenance.enqueue('hourly',
+          hourlySteps(now, profile, limits, targetBytes, capBytes ?? targetBytes, result), result, true);
+        if (queued === result) finish(result, targetBytes);
+        return queued;
+      }
       const steadyTarget = Math.min(targetBytes, STEADY_BYTES);
-      const segmentedObs = expireSegments(now, targetBytes);
       const result = transaction(() => {
         const obs = rawPass(now);
         expiredCounts.run(Math.floor((now - 60 * MINUTE) / 1000) * 1000);
@@ -351,32 +608,27 @@ export function pruneAccessors({ writer, transaction, profile: defaultProfile, c
         for (const [tf, age, width] of lifetime) {
           const cutoff = Math.max(0, now - age);
           const before = cutoff - cutoff % width;
-          if (tf === '1h') candles += packs?.expire(before) ?? 0;
-          if (!retainedCandles) candles += expire.run(tf, before).changes;
+          candles += expire.run(tf, before).changes;
         }
         const floor = now - MARKET_POLICY.maxPriceAge;
-        if (evictedPacks) {
-          for (const { asset } of evictedPacks.all(limits.keptAssets, floor)) candles += packs.remove(asset);
-        }
-        candles += retainedCandles ? retainedCandles.prune(now, profile) : cap.run(limits.keptAssets, floor).changes;
+        candles += cap.run(limits.keptAssets, floor).changes;
         const postsBefore = Math.max(0, now - 30 * DAY);
         const posts = hasPosts.get() ? writer.prepare(
           "DELETE FROM posts WHERE ts < ? AND channel <> 'soc/official'").run(postsBefore).changes : 0;
         for (const hook of hooks) {
-          if (typeof hook(writer, { now, profile, limits, postsBefore })?.then === 'function') {
-            throw new TypeError('Pruning hook returned a promise');
-          }
+          const steps = callHook(hook, { now, profile, limits, postsBefore });
+          if (typeof steps?.next === 'function') for (const _ of steps) {}
         }
 
-        const pressure = evidence ? fitSegmentedBudget(targetBytes, now) :
-          (backlog ? { obs: 0, candles: 0 } : fitBudget(writer, steadyTarget, now, Math.min(slice, PRESSURE_BATCH), targetBytes));
-        if (!evidence) backlog ||= !!pressure.moreRaw;
+        const pressure = backlog ? { obs: 0, candles: 0 }
+          : fitBudget(writer, steadyTarget, now, Math.min(slice, PRESSURE_BATCH), targetBytes);
+        backlog ||= !!pressure.moreRaw;
         vacuum();
-        const bytes = liveBytes(writer) + (evidence?.bytes ?? 0);
-        return { obs: segmentedObs + obs + pressure.obs, candles: candles + pressure.candles, posts,
+        const bytes = liveBytes(writer);
+        return { obs: obs + pressure.obs, candles: candles + pressure.candles, posts,
           liveBytes: bytes, overBudgetBytes: Math.max(0, bytes - targetBytes) };
       });
-      if (!evidence && (backlog || archive.hasSparse() || reclaimablePages() > 0)) reclaimLater(now, steadyTarget);
+      if (backlog || archive.hasSparse() || reclaimablePages() > 0) reclaimLater(now, steadyTarget);
       return result;
     },
   };

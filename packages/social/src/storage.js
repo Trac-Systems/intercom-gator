@@ -45,6 +45,7 @@ export class FeedStore {
     this.reader = db.reader ?? db;
     this.writer = db.writer ?? db;
     this.now = now;
+    this.expirePostHistory = db.expirePostHistory?.bind(db);
     for (const conn of new Set([this.reader, this.writer])) conn.function('social_now_ms', now);
     this.key = key;
     this.rootKey = rootKey;
@@ -451,14 +452,32 @@ export class FeedStore {
       .all(ref.key, ref.id).map(row => this.present(row));
   }
   prune(now) {
+    for (const _ of this.pruneSteps(now)) {}
+  }
+  *pruneSteps(now) {
     this.trimDirectory();
-    this.sql('DELETE FROM social_inbound WHERE at<=?').run(now - this.limits.windowMs);
-    this.sql("DELETE FROM social_outbox WHERE slot IN (SELECT 'post/' || id FROM posts WHERE key=? AND notice_expires<=?)")
-      .run(this.key, now);
-    this.sql('DELETE FROM posts WHERE notice_expires<=?').run(now);
-    this.sql('DELETE FROM social_seen WHERE first_at<=?').run(now - DAY);
-    this.sql("DELETE FROM posts WHERE channel<>'soc/official' AND ts<?").run(now - 30 * DAY);
-    this.sql('DELETE FROM likes WHERE ts<?').run(now - 30 * DAY);
+    yield;
+    const trimInbound = this.sql('DELETE FROM social_inbound WHERE rowid IN (SELECT rowid FROM social_inbound WHERE at<=? LIMIT 512)');
+    while (trimInbound.run(now - this.limits.windowMs).changes === 512) yield;
+    yield;
+    const notices = this.sql('SELECT rowid,key,id FROM posts WHERE notice_expires<=? LIMIT 256');
+    const trimSlots = this.sql('DELETE FROM social_outbox WHERE slot IN (SELECT value FROM json_each(?))');
+    const trimNotices = this.sql('DELETE FROM posts WHERE rowid IN (SELECT value FROM json_each(?))');
+    let rows;
+    do {
+      rows = notices.all(now);
+      const slots = rows.filter(row => row.key === this.key).map(row => 'post/' + row.id);
+      if (slots.length) trimSlots.run(JSON.stringify(slots));
+      if (rows.length) trimNotices.run(JSON.stringify(rows.map(row => row.rowid)));
+      yield;
+    } while (rows.length === 256);
+    const trimSeen = this.sql('DELETE FROM social_seen WHERE rowid IN (SELECT rowid FROM social_seen WHERE first_at<=? ORDER BY first_at LIMIT 512)');
+    while (trimSeen.run(now - DAY).changes === 512) yield;
+    yield;
+    if (!this.expirePostHistory) this.sql("DELETE FROM posts WHERE channel<>'soc/official' AND ts<?").run(now - 30 * DAY);
+    const trimLikes = this.sql('DELETE FROM likes WHERE rowid IN (SELECT rowid FROM likes WHERE ts<? ORDER BY ts LIMIT 512)');
+    while (trimLikes.run(now - 30 * DAY).changes === 512) yield;
+    yield;
     this.sql("DELETE FROM social_outbox WHERE slot LIKE 'post/%' AND (ts<? OR slot NOT IN (SELECT slot FROM social_outbox WHERE slot LIKE 'post/%' ORDER BY ts DESC,slot DESC LIMIT 100))").run(now - 7 * DAY);
     this.sql(`DELETE FROM social_outbox AS share WHERE slot LIKE 'share/%' AND NOT EXISTS
       (SELECT 1 FROM social_outbox WHERE slot='post/' || substr(share.slot,7))`).run();

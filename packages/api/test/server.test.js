@@ -418,16 +418,68 @@ test('extras resolve one verified purchase and expire without moving the ranking
   assert.deepEqual(await api('GET','/extras'),{ items:[], slots:[] });
 });
 
-test('a store over its cap is pruned within a minute, not at the next hourly run', async t => {
-  t.mock.timers.enable({ apis:['setInterval'] });
-  const app = await fixture(t).start('budget');
-  let pruned = 0;
+test('minute budget checks back off at the protected floor without running hourly pruning', async t => {
+  let now = Date.now();
+  const app = await fixture(t).start('budget', { clock: () => now });
+  const api = httpClient(app.dataDir);
+  let pruned = 0, evictionChecks = 0;
   app.store.onPrune(() => { pruned++; });
-  t.mock.timers.tick(60_000);
-  assert.equal(pruned, 0, 'under the cap nothing is pruned');
+  app.store.onEvict(() => { evictionChecks++; return 0; });
+
+  await app.checkBudget();
+  assert.equal(evictionChecks, 0, 'under the cap nothing is evicted');
   app.config.storageCapMB = 0.01;
-  t.mock.timers.tick(60_000);
-  assert.equal(pruned, 1);
+  const reclamation = app.checkBudget();
+  assert.equal(pruned, 0, 'minute checks leave hourly pruning alone');
+  assert.equal(evictionChecks, 0, 'the minute callback yields before reclaiming');
+  await reclamation;
+  assert.ok(evictionChecks > 0);
+  const first = await api('GET', '/network');
+  assert.equal(first.storageOverCap, true);
+  assert.ok(first.pruneBackoffUntil > now + 60_000);
+
+  const checksAtFloor = evictionChecks;
+  now += 60_000;
+  await app.checkBudget();
+  assert.equal(evictionChecks, checksAtFloor, 'the next minute skips the same protected bytes');
+  assert.equal((await api('GET', '/network')).pruneBackoffUntil, first.pruneBackoffUntil);
+
+  now = first.pruneBackoffUntil;
+  await app.checkBudget();
+  assert.ok(evictionChecks > checksAtFloor, 'retry when the backoff expires');
+  app.config.storageCapMB = 1500;
+  await app.checkBudget();
+  const recovered = await api('GET', '/network');
+  assert.equal(recovered.storageOverCap, false);
+  assert.equal(recovered.pruneBackoffUntil, null);
+});
+
+test('budget slices reclaim expired posts and unprotected candles while the API answers', async t => {
+  const now = 1_800_000_000_000, day = 86_400_000;
+  const app = await fixture(t).start('reclamation', { clock: () => now });
+  const { store } = app, db = store.writer;
+  const own = app.transport.publicKey;
+  store.transaction(() => {
+    const seed = db.prepare(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<3000)
+      INSERT INTO posts(key,id,channel,t,ts,text,envelope,arrival)
+      SELECT ?,printf('%08d',i),CASE i WHEN 1 THEN 'soc/official' ELSE 'soc/general' END,'post',
+        CASE i WHEN 2 THEN ? ELSE ? END,printf('%.*c',1000,'x'),'{}',i FROM n`);
+    seed.run(own, now, now - 31 * day);
+    for (const asset of ['test:live', 'test:watched', 'test:unprotected']) {
+      store.upsertAsset({ id: asset, symbol: asset, name: asset });
+      db.prepare("INSERT INTO candles VALUES (?,'1d',?,'1','1','1','1',1,?,1,?,1)").run(asset, now, now, now);
+    }
+    store.upsertPrice({ asset: 'test:live', price: '1', at: now, visibility: 'live' });
+    store.watch('test:watched');
+  });
+  app.config.storageCapMB = 0.01;
+  const reclaimed = app.checkBudget();
+  const api = httpClient(app.dataDir);
+  assert.equal((await api('GET', '/network')).storageOverCap, true);
+  await reclaimed;
+  assert.deepEqual(store.reader.prepare('SELECT id FROM posts ORDER BY id').all().map(row => row.id), ['00000001', '00000002']);
+  assert.deepEqual(store.reader.prepare("SELECT asset FROM candles WHERE asset LIKE 'test:%' ORDER BY asset").all()
+    .map(row => row.asset), ['test:live', 'test:watched']);
 });
 
 test('hourly maintenance prunes the store and replaces the social and market files', async t => {
@@ -439,6 +491,7 @@ test('hourly maintenance prunes the store and replaces the social and market fil
   app.store.onPrune(() => { pruned++; });
   now += 3_600_000;
   t.mock.timers.tick(3_600_000);
+  await app.prune();
   assert.equal(pruned,1);
   // Both service timers serialize file writes. Wait for the timer output itself.
   const deadline = Date.now() + 3000;

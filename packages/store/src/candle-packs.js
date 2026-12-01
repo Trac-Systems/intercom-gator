@@ -2,6 +2,7 @@ import { gzipSync, gunzipSync } from 'node:zlib';
 
 const HOUR = 3_600_000;
 const PACK_SIZE = 48;
+const PRUNE_PACKS = 32;
 const CACHE_BYTES = 4 * 1024 ** 2;
 const byWriter = new WeakMap();
 
@@ -22,10 +23,6 @@ export function candlePacks({ writer, reader, onRollback }) {
     WHERE p.asset=?1 AND p.firstTs<=?2 AND p.lastTs>=?2 AND ?2>=coalesce(f.cutoff,0)`);
   const read = matcher(reader), write = matcher(writer);
   const clear = writer.prepare('DELETE FROM store_candle_packs WHERE asset=?');
-  const floor = writer.prepare(`INSERT INTO store_candle_pack_floor
-    SELECT id,?1 FROM store_candle_packs WHERE firstTs<?1 AND lastTs>=?1
-    ON CONFLICT(id) DO UPDATE SET cutoff=excluded.cutoff WHERE cutoff<excluded.cutoff`);
-  const expire = writer.prepare('DELETE FROM store_candle_packs WHERE lastTs<?');
   const cache = new Map();
   let used = 0;
 
@@ -72,8 +69,13 @@ export function candlePacks({ writer, reader, onRollback }) {
   for (const db of [writer, reader]) db.exec(`CREATE TEMP VIEW candle_pack_rows AS ${rows}`);
   const unshadowed = "NOT EXISTS (SELECT 1 FROM main.candles h WHERE h.asset=c.asset AND h.tf='1h' AND h.ts=c.ts)";
   const count = writer.prepare(`SELECT count(*) AS n FROM candle_pack_rows c WHERE c.asset=? AND ${valid} AND ${unshadowed}`);
-  const expired = writer.prepare(`SELECT count(*) AS n FROM candle_pack_rows c
-    WHERE c.packFirst<?1 AND c.ts<?1 AND ${valid} AND ${unshadowed}`);
+  const page = writer.prepare('SELECT id,firstTs,lastTs FROM store_candle_packs WHERE id>? ORDER BY id LIMIT ?');
+  const assetPage = writer.prepare('SELECT id FROM store_candle_packs WHERE asset=? LIMIT ?');
+  const countPack = writer.prepare(`SELECT count(*) AS n FROM candle_pack_rows c
+    WHERE c.packId=? AND c.ts<? AND ${valid} AND ${unshadowed}`);
+  const deletePack = writer.prepare('DELETE FROM store_candle_packs WHERE id=?');
+  const floorPack = writer.prepare(`INSERT INTO store_candle_pack_floor VALUES (?,?)
+    ON CONFLICT(id) DO UPDATE SET cutoff=excluded.cutoff WHERE cutoff<excluded.cutoff`);
 
   const packs = {
     valid,
@@ -97,13 +99,25 @@ export function candlePacks({ writer, reader, onRollback }) {
       if (clear.run(asset).changes) resetCache();
       return removed;
     },
-    expire(before) {
-      const removed = expired.get({ '1': before }).n;
-      floor.run({ '1': before });
-      expire.run(before);
-      resetCache();
-      onRollback(resetCache);
-      return removed;
+    expireBatch(before, after) {
+      const rows = page.all(after, PRUNE_PACKS);
+      let removed = 0;
+      for (const { id, firstTs, lastTs } of rows) {
+        if (firstTs >= before) continue;
+        removed += countPack.get(id, before).n;
+        if (lastTs < before) deletePack.run(id);
+        else floorPack.run(id, before);
+      }
+      return { removed, next: rows.length === PRUNE_PACKS ? rows.at(-1).id : null };
+    },
+    removeBatch(asset) {
+      const rows = assetPage.all(asset, PRUNE_PACKS);
+      let removed = 0;
+      for (const { id } of rows) {
+        removed += countPack.get(id, Infinity).n;
+        deletePack.run(id);
+      }
+      return { removed, more: rows.length === PRUNE_PACKS };
     },
   };
   byWriter.set(writer, packs);

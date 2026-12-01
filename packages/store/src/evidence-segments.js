@@ -17,6 +17,7 @@ const FILE = /^(\d+)-(\d+)\.gq$/u;
 const TEMP = /^\d+\.gq\.tmp$/u;
 export const MAX_PENDING_RECEIPTS = 8192;
 export const EVIDENCE_FRAME_MS = 5000;
+const EXPIRE_RECEIPTS = 512;
 
 const fields = ['market', 'reporter', 'srcTs', 'at', 'seq', 'price', 'bid', 'ask',
   'priceUsd', 'baseVol24h', 'quoteVol24hUsd', 'span', 'firstTs', 'bytes'];
@@ -261,21 +262,34 @@ export function openEvidenceSegments(path) {
         }
       }
     },
-    expire(cutoff, budget, preserve, limit = 32) {
-      let count = 0, removed = 0;
-      for (let i = 0; i < sealed.length && removed < limit;) {
-        const bucket = sealed[i];
-        if (bucket.to >= cutoff && storedBytes <= budget) { i++; continue; }
-        preserve((function* () {
+    expireBatch(cutoff, budget, preserve) {
+      const index = sealed.findIndex(bucket => bucket.to < cutoff || storedBytes > budget);
+      if (index === -1) return null;
+      const bucket = sealed[index];
+      // Keep the file readable until every chunk has been committed. Resume
+      // the same chunk if a preservation transaction fails.
+      const job = bucket.expiry ??= {
+        pressure: bucket.to >= cutoff,
+        rows: (function* () {
           for (const frame of bucket.frames) yield* frameRows(bucket, frame, undefined, 0, Number.MAX_SAFE_INTEGER, 0);
-        })(), bucket.to >= cutoff);
-        unlinkSync(bucket.path);
-        sealed.splice(i, 1);
-        storedBytes -= bucket.size;
-        count += bucket.count;
-        removed++;
+        })(),
+        pending: [],
+        done: false,
+      };
+      while (job.pending.length < EXPIRE_RECEIPTS && !job.done) {
+        const row = job.rows.next();
+        if (row.done) job.done = true;
+        else job.pending.push(row.value);
       }
-      return count;
+      if (job.pending.length) {
+        preserve(job.pending, job.pressure);
+        job.pending = [];
+      }
+      if (!job.done) return { count: 0 };
+      unlinkSync(bucket.path);
+      sealed.splice(index, 1);
+      storedBytes -= bucket.size;
+      return { count: bucket.count };
     },
   };
 }
