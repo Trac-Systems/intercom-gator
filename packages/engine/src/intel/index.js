@@ -1,3 +1,4 @@
+import { runSliced } from '../../../store/src/work-slices.js';
 import { moveChain, objectId } from '../sources/move/identity.js';
 import { LOCAL_POOL_CHAINS } from '../sources/family-tokens.js';
 import { createRiskService } from './risk.js';
@@ -32,7 +33,11 @@ const STOP_GRACE_MS = 2_000;
  * isFollowed(key), isProven(key), isReputable(key), resolveSymbol(symbol).
  * Standalone adapters can supply publicRpc for remote checks. All times use epoch ms. */
 export function createIntel(options) {
-  if (options.engine) options = { ...engineData(options.engine), ...options };
+  if (options.engine) {
+    const defaults = engineData(options.engine);
+    if (options.metricsFor && !options.metricsSteps) delete defaults.metricsSteps;
+    options = { ...defaults, ...options };
+  }
   const { rpc, bundle = {}, store, transport, now = Date.now, dailyMarket, postsSince, dataDir,
     isFollowed, isReputable, resolveSymbol, onError = () => process.emitWarning('Market intel refresh failed') } = options;
   const risk = createRiskService({ ...options, bundle });
@@ -42,12 +47,16 @@ export function createIntel(options) {
   const placements = options.engine && createPlacements({ engine: options.engine, verifier: extras, publicRpc, now });
   const fearGreed = createFearGreed({ dailyMarket: dailyMarket ?? (() => []), postsSince, store, now,
     isFollowed, isProven: options.isProven });
+  function withRiskMetrics(asset, metrics = {}) {
+    const local = risk.get(asset), evidence = local?.evidence;
+    return { ...metrics, liquidityUsd: metrics.liquidityUsd ?? evidence?.liquidity?.usd,
+      createdAt: metrics.createdAt ?? (isTime(evidence?.ageMs) ? local.at - evidence.ageMs : undefined) };
+  }
   const newTokens = createNewTokens({ ...options,
-    metricsFor(asset) {
-      const metrics = options.metricsFor?.(asset) ?? {};
-      const local = risk.get(asset), evidence = local?.evidence;
-      return { ...metrics, liquidityUsd: metrics.liquidityUsd ?? evidence?.liquidity?.usd,
-        createdAt: metrics.createdAt ?? (isTime(evidence?.ageMs) ? local.at - evidence.ageMs : undefined) };
+    metricsFor: asset => withRiskMetrics(asset, options.metricsFor?.(asset) ?? {}),
+    *metricsSteps(asset, time) {
+      const metrics = options.metricsSteps ? yield* options.metricsSteps(asset, time) : options.metricsFor?.(asset);
+      return withRiskMetrics(asset, metrics ?? {});
     },
     getRisk(asset) {
       const cached = risk.get(asset);
@@ -127,7 +136,7 @@ export function createIntel(options) {
   async function briefing({ at = now(), since = store?.getSetting('intel:briefing:lastRead') } = {}) {
     const assets = store ? [...store.movers({ direction: 'gainers', limit: 10 }), ...store.movers({ direction: 'losers', limit: 10 })] : [];
     const [index, posts] = await Promise.all([fearGreed.snapshot(at), postsSince?.({ from: at - DAY + 1, to: at + 1 })]);
-    return buildBriefing({ at, since, assets, newTokens: newTokens.list(), fearGreed: index,
+    return buildBriefing({ at, since, assets, newTokens: await runSliced(newTokens.listSteps()), fearGreed: index,
       alerts: store?.listAlerts() ?? [], posts: posts ?? [], isFollowed, isReputable });
   }
 

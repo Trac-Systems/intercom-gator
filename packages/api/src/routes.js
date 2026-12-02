@@ -209,7 +209,7 @@ export function createRouter(app) {
         const chain = engine.bundle.chains.find(c => c.name === q.chain)?.id ?? q.chain;
         const options = { tab, category, chain, sort: q.sort, order: q.order, ...paging };
         // One row per coin: the counters cover the collapsed list.
-        const { items: rows, total, hidden } = engine.queries.marketList(options);
+        const { items: rows, total, hidden } = await engine.queries.marketListAsync(options);
         return { items: rows, total, hidden };
       }
       case 'categories': case 'chains': {
@@ -229,7 +229,7 @@ export function createRouter(app) {
       case 'exchanges': return engine.queries.exchangeList({ ...paging, kind: q.kind });
       case 'trending': return items(people.trending().slice(offset, offset + limit));
       case 'movers': {
-        const up = engine.queries.marketList({ tab: 'gainers', ...paging }), down = engine.queries.marketList({ tab: 'losers', ...paging });
+        const [up, down] = await Promise.all(['gainers', 'losers'].map(tab => engine.queries.marketListAsync({ tab, ...paging })));
         const hidden = { ...up.hidden };
         for (const reason of Object.keys(hidden)) hidden[reason] += down.hidden[reason];
         return { gainers: up.items, losers: down.items, hidden };

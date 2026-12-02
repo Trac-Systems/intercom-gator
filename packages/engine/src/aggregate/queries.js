@@ -1,3 +1,4 @@
+import { finishSteps, runSliced, sortSlices } from '../../../store/src/work-slices.js'
 import { MARKET_POLICY } from '../../../store/src/markets.js'
 import { coverageTarget } from '../scheduler/index.js'
 import { exchangeRows, trackVenueVolumes } from './venue-trust.js'
@@ -159,19 +160,25 @@ export class Queries {
    * Per book refresh: live markets per asset, the representative order and the display ranks. The registry ranks
    * deployments by their own cap; a group takes one rank by its group cap and the ranks behind it close up.
    */
-  derived() {
+  derived() { return finishSteps(this.derivedSteps()) }
+  *derivedSteps() {
     const { book, registry, clock } = this.engine
     const snapshots = book.snapshots
     if (this.cache?.snapshots === snapshots) return this.cache
     const cutoff = clock() - MARKET_POLICY.maxPriceAge
     const live = new Map()
-    for (const p of book.marketPrices.values()) if (p.at >= cutoff) live.set(p.base, (live.get(p.base) ?? 0) + 1)
+    let n = 0
+    for (const p of book.marketPrices.values()) {
+      if (p.at >= cutoff) live.set(p.base, (live.get(p.base) ?? 0) + 1)
+      if (++n % 256 === 0) yield
+    }
     const order = representativeOrder(id => live.get(id) ?? 0, id => this.records.get(id),
       id => registry.assets.get(id)?.supply)
     // Signed fixed ranks stay where they are; the others are numbered around them, as the registry does.
     const fixed = registry.fixedRanks ?? new Map(), reserved = new Set(fixed.values())
     const units = new Map()
     for (const a of registry.assets.values()) {
+      if (++n % 256 === 0) yield
       if (!(a.rank > 0)) continue
       const group = this.listGroup(a.id), key = group?.key ?? a.id
       let unit = units.get(key)
@@ -185,7 +192,9 @@ export class Queries {
     // token's supply x a thin pool price) keeps its registry rank for scheduling but shows none.
     const ranks = new Map()
     let rank = 0
-    for (const unit of [...units.values()].sort((a, b) => (b.cap ?? 0) - (a.cap ?? 0) || a.rank - b.rank)) {
+    const ordered = yield* sortSlices([...units.values()], (a, b) => (b.cap ?? 0) - (a.cap ?? 0) || a.rank - b.rank)
+    for (const unit of ordered) {
+      if (++n % 256 === 0) yield
       if (unit.fixed != null) { ranks.set(unit.key, unit.fixed); continue }
       if (!unit.listed) { ranks.set(unit.key, null); continue }
       do rank++
@@ -252,43 +261,92 @@ export class Queries {
    * Ranked asset lists with one row per coin. Counters cover the collapsed list. By default only live rows are read;
    * the hidden counters start from the store's per-asset counts and are corrected for the members of collapsed groups.
    */
-  marketList(options = {}) {
+  marketList(options = {}) { return finishSteps(this.marketListSteps(options, false)) }
+
+  marketListAsync(options = {}) {
+    this.pendingLists ??= new Map()
+    const { now, ...params } = options
+    const key = JSON.stringify(params)
+    const pending = this.pendingLists.get(key)
+    if (pending) return pending
+    const result = this.readMarketList(options).finally(() => this.pendingLists.delete(key))
+    this.pendingLists.set(key, result)
+    return result
+  }
+
+  async readMarketList(options) {
     const { book } = this.engine
-    const snapshots = book.refresh()
+    for (;;) {
+      const snapshots = book.refresh()
+      const result = await runSliced(this.marketListSteps(options, true, snapshots))
+      if (result) return result
+    }
+  }
+
+  *marketListSteps(options = {}, sliced = true, snapshots = this.engine.book.refresh()) {
+    const { book } = this.engine
     const tab = options.tab ?? 'all'
     const { sort, order } = listOrder(options)
     const { offset = 0, limit = 100, now, ...filters } = options
     const key = JSON.stringify({ ...filters, sort, order })
-    let list = tab === 'watch' ? null : this.lists?.snapshots === snapshots ? this.lists.entries.get(key) : null
+    if (this.lists?.snapshots !== snapshots) this.lists = { snapshots, entries: new Map() }
+    const cache = this.lists.entries
+    let list = tab !== 'watch' && cache.get(key)
     if (!list) {
-      list = this.collapsedList({ ...filters, now, tab, sort, order })
+      const steps = this.collapsedListSteps({ ...filters, now, tab, sort, order }, sliced)
+      for (;;) {
+        const step = steps.next()
+        if (step.done) { list = step.value; break }
+        if (sliced) yield
+        // The paged scan must use one complete book generation.
+        if (book.snapshots !== snapshots) return
+      }
       if (tab !== 'watch') {
-        if (this.lists?.snapshots !== snapshots) this.lists = { snapshots, entries: new Map() }
-        if (this.lists.entries.size >= 16) this.lists.entries.clear()
-        this.lists.entries.set(key, list)
+        if (cache.size >= 16) cache.delete(cache.keys().next().value)
+        cache.set(key, list)
       }
     }
-    const items = list.rows.slice(offset, offset + limit).map(({ row, spark }) =>
-      ({ ...(typeof row === 'function' ? row() : row), spark7d: this.spark(spark) }))
+    const items = []
+    for (const { row, spark } of list.rows.slice(offset, offset + limit)) {
+      items.push({ ...(typeof row === 'function' ? row() : row), spark7d: this.spark(spark) })
+      if (sliced) yield
+      if (book.snapshots !== snapshots) return
+    }
     return { items, total: list.rows.length, hidden: { ...list.hidden } }
   }
-  collapsedList(options) {
+
+  *collapsedListSteps(options, sliced) {
     const { store } = this.engine
     const { tab, sort, order } = options
     const hiding = !['watch', 'nfts'].includes(tab)
     const showAll = !hiding || options.include === 'hidden'
-    const rows = store.listMarkets({ ...options, offset: 0, limit: ALL_ROWS })
-    const units = new Map()
+    // Validate ordering before taking any slices, as store.listMarkets does.
+    if (!['rank', 'symbol', 'name', 'views', 'price', 'change1h', 'change24h', 'change7d', 'volume24h', 'marketCap',
+      'fdv', 'trending'].includes(tab === 'nfts' && sort === 'floor' ? 'price' : sort) || !['asc', 'desc'].includes(order)) {
+      throw new RangeError('Unknown markets sort')
+    }
+    const rows = sliced ? store.scanMarketRows(options) : store.listMarkets({ ...options, offset: 0, limit: ALL_ROWS })
+    const units = new Map(), matching = new Set()
+    const hidden = showAll || sliced ? { stale: 0, unconfirmed: 0, dust: 0 } : { ...store.marketCounts(options).hidden }
+    let n = 0
     for (const row of rows) {
+      if (!row) { yield; continue }
+      if (++n % 128 === 0) yield
       const group = this.listGroup(row.id), key = group?.key ?? row.id
+      if (group && sliced && !showAll) matching.add(row.id)
+      if (!showAll && row.visibility !== 'live') {
+        if (sliced) hidden[row.visibility]++
+        continue
+      }
       if (!units.has(key)) units.set(key, { group, rows: [] })
       units.get(key).rows.push(row)
     }
-    const hidden = showAll ? { stale: 0, unconfirmed: 0, dust: 0 } : { ...store.marketCounts(options).hidden }
-    if (hiding && !showAll) this.correctHidden(options, units, hidden)
+    yield* this.derivedSteps()
+    if (hiding && !showAll) yield* this.correctHidden(options, units, hidden, sliced ? matching : undefined)
     const listed = []
     const field = sort === 'price' ? 'priceReal' : sort
     for (const { group, rows: matched } of units.values()) {
+      if (++n % 128 === 0) yield
       const state = bestState(matched.map(r => r.visibility)) ?? 'unconfirmed'
       if (group) {
         const row = this.coinRow(group, matched, showAll)
@@ -303,22 +361,23 @@ export class Queries {
       listed.push({ sortBy: { id: row.id, [field]: value }, row: () => this.token(row), spark: row.id })
     }
     const compare = rowOrder(field, order)
-    listed.sort((a, b) => compare(a.sortBy, b.sortBy))
-    return { rows: listed, hidden }
+    const ordered = sliced ? yield* sortSlices(listed, (a, b) => compare(a.sortBy, b.sortBy))
+      : listed.sort((a, b) => compare(a.sortBy, b.sortBy))
+    return { rows: ordered, hidden }
   }
-  /**
-   * The store counts hidden rows per asset. A hidden member of a coin that lists through another member is no hidden
-   * row; the hidden members of a coin without a live member count as one hidden row.
-   */
-  correctHidden(options, units, hidden) {
+  /** Correct the per-asset hidden counts for members of collapsed groups. */
+  *correctHidden(options, units, hidden, matching) {
     const { store } = this.engine
     const groups = new Set()
     for (const group of new Set([...this.coinByAsset.values(), ...this.linkByAsset.values()])) if (group.collapse) groups.add(group)
     if (!groups.size) return
-    const candidates = new Set()
-    for (const group of groups) for (const member of group.members) candidates.add(member.id)
-    const matching = store.rankedAssetIds({ ...options, include: 'hidden' }, candidates)
+    if (!matching) {
+      const candidates = new Set()
+      for (const group of groups) for (const member of group.members) candidates.add(member.id)
+      matching = store.rankedAssetIds({ ...options, include: 'hidden' }, candidates)
+    }
     for (const group of groups) {
+      yield
       const members = group.members.filter(t => matching.has(t.id))
       if (!members.length) continue
       const listed = units.get(group.key)

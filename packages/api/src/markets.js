@@ -1,3 +1,4 @@
+import { runSliced } from '../../store/src/work-slices.js';
 import { MARKET_POLICY } from '../../store/src/markets.js';
 import { pageByAge } from '../../engine/src/aggregate/queries.js';
 import { check } from './local.js';
@@ -26,7 +27,7 @@ export function marketViews(app, people) {
   function resolve(query, allowDiscovery = true) {
     check(typeof query === 'string' && query.length > 0 && query.length <= 256, 'unknown asset', 404);
     if (store.getAsset(query)) return query;
-    if (allowDiscovery && query.includes(':') && intel.newTokens.list().some(t => t.asset === query)) return query;
+    if (allowDiscovery && query.includes(':') && intel.newTokens.get(query)) return query;
     const ids = engine.registry.symbols.get(query.replace(/^\$/, '').toUpperCase());
     check(ids?.size, 'unknown asset', 404);
     check(ids.size === 1, 'ambiguous symbol; use chain:address', 409);
@@ -124,7 +125,7 @@ export function marketViews(app, people) {
       suspect: { count: suspects, volume24h: suspectTotal }, counts };
   }
   function detail(id) {
-    const t = engine.asset(id) ?? discoveryToken(intel.newTokens.list().find(row => row.asset === id));
+    const t = engine.asset(id) ?? discoveryToken(intel.newTokens.get(id));
     check(t, 'unknown asset', 404);
     const rows = markets(id);
     const r = intel.risk.get(id) ?? store.getRisk(id);
@@ -148,11 +149,30 @@ export function marketViews(app, people) {
       age: ageMin < 60 ? ageMin + 'm' : Math.floor(ageMin / 60) + 'h', liquidity: row.liquidityUsd,
       holders: null, flags: flags(row.flags), riskFlags: row.flags };
   }
-  function newTokens(options) {
+  let discoverySnapshot, discoveryRefresh;
+  async function newTokens(options) {
     const now = app.clock();
-    const result = pageByAge(store.retainedDiscoveries(intel.newTokens.list()), options, now, MARKET_POLICY.maxNewAge,
-      row => Math.min(row.firstSeen, now - row.ageMs));
-    result.items = result.items.map(row => ({ ...discoveryToken(row), visibility: row.visibility, staleSince: row.staleSince }));
+    const revision = intel.newTokens.revision;
+    if (!discoverySnapshot || discoverySnapshot.revision !== revision || now - discoverySnapshot.at >= 1000) {
+      discoveryRefresh ??= runSliced(discoverySteps(now)).then(rows => {
+        return discoverySnapshot = { at: now, rows, revision };
+      }).finally(() => { discoveryRefresh = null; });
+      await discoveryRefresh;
+    }
+    return runSliced(discoveryPage(options, now, discoverySnapshot));
+  }
+  function* discoverySteps(now) {
+    const rows = yield* intel.newTokens.listSteps(now);
+    return yield* store.retainedDiscoverySteps(rows);
+  }
+  function* discoveryPage(options, now, { at, rows }) {
+    const result = pageByAge(rows, options, now, MARKET_POLICY.maxNewAge,
+      row => Math.min(row.firstSeen, at - row.ageMs));
+    for (const [i, row] of result.items.entries()) {
+      result.items[i] = { ...discoveryToken({ ...row, ageMs: Math.max(0, row.ageMs + now - at) }),
+        visibility: row.visibility, staleSince: row.staleSince };
+      yield;
+    }
     return result;
   }
   async function candles(id, q) {

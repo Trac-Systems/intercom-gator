@@ -154,6 +154,83 @@ export function engineData(engine) {
     // then it only dates a clearly old pool (two days and more stays more than a day even at half the pace).
     return measured == null && head.ts * 1000 - at < 2 * DAY ? undefined : at;
   }
+  function metricsFor(asset, time = engine.clock()) {
+    const row = poolFor(asset), window = { asset, from: time - DAY, to: time + 1 };
+    const n = moveTrades && moveChain(row?.chain) ? moveTrades.get({ ...window, chain: row.chain }).n : trades.get(window).n;
+    return { liquidityUsd: row?.liquidity, trades: n, createdEstimate: blockTime(row), poolSeen: row?.poolSeen };
+  }
+  let metricsPages;
+  function prepareMetricsPages() {
+    const pageSize = 128, tradeSize = 512;
+    const marketPage = page => store.reader.prepare(`WITH page AS MATERIALIZED (${page})
+      SELECT x.id,x.cursor,m.chain AS marketChain,p.* FROM page x LEFT JOIN markets m ON m.id=x.id
+      LEFT JOIN pools p ON m.kind='dex' AND p.chain=m.chain AND p.pool=substr(m.id,length(m.chain)+6)
+      ORDER BY x.cursor`);
+    const byBase = marketPage(`SELECT market AS id,market AS cursor FROM asset_markets WHERE asset=? AND market>?
+      ORDER BY market LIMIT ${pageSize}`);
+    const byQuote = marketPage(`SELECT id,rowid AS cursor FROM markets WHERE quote=? AND rowid>?
+      ORDER BY rowid LIMIT ${pageSize}`);
+    const tradesPage = table => `SELECT at,block,idx FROM ${table} WHERE market=:market AND
+      (at,block,idx)>(:at,:block,:idx) AND at<:to`;
+    const pendingTrades = store.reader.prepare("SELECT 1 FROM pragma_database_list WHERE name='trade_buffer'").get();
+    const tradeRows = store.reader.prepare(tradesPage('main.engine_trades') + (pendingTrades
+      ? ' UNION ALL ' + tradesPage('trade_buffer.pending_trades') : '') + ` ORDER BY at,block,idx LIMIT ${tradeSize}`);
+    const swapRows = moveTrades && store.reader.prepare(`SELECT event,at FROM engine_move_swaps
+      WHERE chain=? AND pool=? AND event>? ORDER BY event LIMIT ${tradeSize}`);
+    return { byBase, byQuote, tradeRows, swapRows, pageSize, tradeSize };
+  }
+  const hasTradeCursor = store.reader.prepare("SELECT 1 FROM pragma_table_info('engine_trades') WHERE name='idx'").get();
+  function* metricsSteps(asset, time) {
+    if (!hasTradeCursor) return metricsFor(asset, time);
+    const { byBase, byQuote, tradeRows, swapRows, pageSize, tradeSize } = metricsPages ??= prepareMetricsPages();
+    const markets = new Map();
+    let best, firstSeen = Infinity;
+    for (const [page, start] of [[byBase, ''], [byQuote, -Infinity]]) {
+      let after = start;
+      for (;;) {
+        const rows = page.all(asset, after);
+        for (const row of rows) {
+          if (markets.has(row.id)) continue;
+          markets.set(row.id, row.marketChain);
+          if (!row.pool) continue;
+          firstSeen = Math.min(firstSeen, row.firstSeen);
+          const depth = row.liquidity ?? -Infinity, bestDepth = best?.liquidity ?? -Infinity;
+          if (!best || depth > bestDepth || (depth === bestDepth && (row.firstSeen > best.firstSeen ||
+            (row.firstSeen === best.firstSeen && row.id < best.id)))) best = row;
+        }
+        if (rows.length < pageSize) break;
+        after = rows.at(-1).cursor;
+        yield;
+      }
+    }
+    const from = time - DAY, to = time + 1;
+    let count = 0;
+    for (const [market, chain] of markets) {
+      if (swapRows && moveChain(best?.chain)) {
+        if (chain !== best.chain) continue;
+        let event = '';
+        for (;;) {
+          const rows = swapRows.all(chain, market.slice(chain.length + 5), event);
+          for (const row of rows) if (row.at >= from && row.at < to) count++;
+          if (rows.length < tradeSize) break;
+          event = rows.at(-1).event;
+          yield;
+        }
+      } else {
+        let after = { at: from, block: -Infinity, idx: -Infinity };
+        for (;;) {
+          const rows = tradeRows.all({ market, ...after, to });
+          count += rows.length;
+          if (rows.length < tradeSize) break;
+          after = rows.at(-1);
+          yield;
+        }
+      }
+      yield;
+    }
+    return { liquidityUsd: best?.liquidity, trades: count, createdEstimate: blockTime(best),
+      poolSeen: firstSeen === Infinity ? undefined : firstSeen };
+  }
   return {
     rpc: engine.rpc, bundle, store, transport: engine.transport, now: engine.clock,
     isMuted: key => engine.book.muted(key),
@@ -188,12 +265,8 @@ export function engineData(engine) {
       const prices = Object.fromEntries([p.token0, p.token1].map(t => [t, price(t)]));
       return { pool, prices, lockers: dex?.lockers, liquidityUsd: Number.isFinite(p.liquidity) ? p.liquidity : undefined };
     },
-    metricsFor(asset) {
-      const time = engine.clock(), row = poolFor(asset);
-      const window = { asset, from: time - DAY, to: time + 1 };
-      const n = moveTrades && moveChain(row?.chain) ? moveTrades.get({ ...window, chain: row.chain }).n : trades.get(window).n;
-      return { liquidityUsd: row?.liquidity, trades: n, createdEstimate: blockTime(row), poolSeen: row?.poolSeen };
-    },
+    metricsSteps,
+    metricsFor,
     /** When this node first saw a DEX market's pool (`dex:<chain>:<pool>`), if it knows the pool. */
     poolSeen(market) {
       const chain = market.split(':', 2)[1];

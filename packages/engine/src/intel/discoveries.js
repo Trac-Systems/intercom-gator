@@ -1,4 +1,5 @@
 import { moveChain, validPool as validMovePool, validToken as validMoveToken } from '../sources/move/identity.js';
+import { finishSteps, sortSlices } from '../../../store/src/work-slices.js';
 import { MARKET_POLICY } from '../../../store/src/markets.js';
 import { hintFactory } from '../sources/tron/events.js';
 import { tronHex } from '../sources/tron/address.js';
@@ -54,14 +55,16 @@ function identity(message) {
  * symbol alone cannot identify a token. metricsFor returns local liquidityUsd, cumulative trades
  * and optionally confirmed createdAt. getRisk supplies locally checked flags. */
 export function createNewTokens({ thresholds = {}, resolveAssets, isKnownAsset = () => false,
-  metricsFor = () => ({}), poolSeen = () => undefined, getRisk = () => null, store, now = Date.now } = {}) {
+  metricsFor = () => ({}), metricsSteps, poolSeen = () => undefined, getRisk = () => null, store, now = Date.now } = {}) {
   const limits = { ...NEW_THRESHOLDS, ...thresholds };
   for (const key of Object.keys(NEW_THRESHOLDS)) {
     if (!Number.isFinite(limits[key]) || limits[key] < 0) throw new TypeError('Invalid discovery threshold');
   }
   const state = store && discoveryState(store);
   const discoveries = new Map(), assets = new Map();
+  let revision = 0;
   function attach(discovery) {
+    let changed = false;
     const m = discovery.message;
     const fallback = m.t === 'pool' ? [m.token0, m.token1].map(a => m.chain + ':' + (isAddress(a) ? a.toLowerCase() : a)) : [];
     const identities = resolveAssets?.(m) ?? fallback;
@@ -70,18 +73,54 @@ export function createNewTokens({ thresholds = {}, resolveAssets, isKnownAsset =
       if ((!isAsset(asset) && !moveAsset && !localAsset(asset)) || isKnownAsset(asset)) continue;
       if (!assets.has(asset)) {
         if (assets.size >= 8192) assets.delete(assets.keys().next().value);
+        changed = true;
         assets.set(asset, { asset, firstSeen: discovery.firstSeen, reporters: new Set(), markets: new Set(), graduated: state?.graduated(asset) ?? false });
       }
       const row = assets.get(asset);
-      row.firstSeen = Math.min(row.firstSeen, discovery.firstSeen);
-      if (row.markets.size < 64) row.markets.add(discovery.market);
-      for (const key of discovery.reporters) if (row.reporters.size < 128) row.reporters.add(key);
+      if (discovery.firstSeen < row.firstSeen) { row.firstSeen = discovery.firstSeen; changed = true; }
+      if (row.markets.size < 64 && !row.markets.has(discovery.market)) { row.markets.add(discovery.market); changed = true; }
+      for (const key of discovery.reporters) {
+        if (row.reporters.size < 128 && !row.reporters.has(key)) { row.reporters.add(key); changed = true; }
+      }
     }
+    return changed;
   }
   for (const saved of state?.load() ?? []) {
     const row = { ...saved, reporters: new Set(saved.reporters.filter(isKey)) };
     discoveries.set(row.market, row);
     attach(row);
+  }
+  function* measure(row, time, sliced) {
+    if (!row || row.graduated || isKnownAsset(row.asset)) return;
+    const metrics = (sliced && metricsSteps ? yield* metricsSteps(row.asset, time) : metricsFor(row.asset)) ?? {};
+    const liquidityUsd = Number.isFinite(metrics.liquidityUsd) && metrics.liquidityUsd >= 0 ? metrics.liquidityUsd : null;
+    const trades = Number.isSafeInteger(metrics.trades) && metrics.trades >= 0 ? metrics.trades : null;
+    // Without a checked creation time, the pool's creation block estimates it (never later than first seen): a pool
+    // a young node learns about late (history scans, other peers) showed its token as "0m" old.
+    // Nor later than this node first saw any of its pools (rows stored before repeats were dated by the pool).
+    const seen = isTime(metrics.poolSeen) ? Math.min(metrics.poolSeen, row.firstSeen) : row.firstSeen;
+    const estimate = isTime(metrics.createdEstimate) ? Math.min(metrics.createdEstimate, seen) : seen;
+    const createdAt = isTime(metrics.createdAt) && metrics.createdAt <= time ? metrics.createdAt : estimate;
+    const ageMs = Math.max(0, time - createdAt), reporters = row.reporters.size;
+    if (liquidityUsd !== null && trades !== null && liquidityUsd >= limits.liquidityUsd &&
+        ageMs >= limits.ageMs && trades >= limits.trades && reporters >= limits.reporters) {
+      state?.graduate(row.asset, time);
+      row.graduated = true;
+      revision++;
+      return;
+    }
+    return { asset: row.asset, firstSeen: row.firstSeen, ageMs, liquidityUsd, trades, reporters,
+      markets: [...row.markets], flags: { ...getRisk(row.asset)?.flags } };
+  }
+  function* listSteps(time = now(), sliced = true) {
+    const rows = [];
+    for (const asset of [...assets.keys()]) {
+      const row = yield* measure(assets.get(asset), time, sliced);
+      if (row) rows.push(row);
+      if (sliced) yield;
+    }
+    const order = (a, b) => b.firstSeen - a.firstSeen || a.asset.localeCompare(b.asset);
+    return sliced ? yield* sortSlices(rows, order) : rows.sort(order);
   }
   return {
     consume(channel, envelope, localFirstSeen) {
@@ -124,36 +163,16 @@ export function createNewTokens({ thresholds = {}, resolveAssets, isKnownAsset =
         if (evicted) discoveries.delete(evicted);
         discoveries.set(market, row);
       }
-      attach(row);
+      if (attach(row)) revision++;
       return true;
     },
     /** Retry unresolved listing identities after the local registry changes. */
-    reconcile() { for (const row of discoveries.values()) attach(row); },
-    list() {
-      const rows = [], time = now();
-      for (const row of assets.values()) {
-        if (row.graduated || isKnownAsset(row.asset)) continue;
-        const metrics = metricsFor(row.asset) ?? {};
-        const liquidityUsd = Number.isFinite(metrics.liquidityUsd) && metrics.liquidityUsd >= 0 ? metrics.liquidityUsd : null;
-        const trades = Number.isSafeInteger(metrics.trades) && metrics.trades >= 0 ? metrics.trades : null;
-        // Without a checked creation time, the pool's creation block estimates it (never later than first seen): a pool
-        // a young node learns about late (history scans, other peers) showed its token as "0m" old.
-        // Nor later than this node first saw any of its pools (rows stored before repeats were dated by the pool).
-        const seen = isTime(metrics.poolSeen) ? Math.min(metrics.poolSeen, row.firstSeen) : row.firstSeen;
-        const estimate = isTime(metrics.createdEstimate) ? Math.min(metrics.createdEstimate, seen) : seen;
-        const createdAt = isTime(metrics.createdAt) && metrics.createdAt <= time ? metrics.createdAt : estimate;
-        const ageMs = Math.max(0, time - createdAt), reporters = row.reporters.size;
-        if (liquidityUsd !== null && trades !== null && liquidityUsd >= limits.liquidityUsd &&
-            ageMs >= limits.ageMs && trades >= limits.trades && reporters >= limits.reporters) {
-          state?.graduate(row.asset, time);
-          row.graduated = true;
-          continue;
-        }
-        rows.push({ asset: row.asset, firstSeen: row.firstSeen, ageMs, liquidityUsd, trades, reporters,
-          markets: [...row.markets], flags: { ...getRisk(row.asset)?.flags } });
-      }
-      return rows.sort((a, b) => b.firstSeen - a.firstSeen || a.asset.localeCompare(b.asset));
-    },
+    reconcile() { for (const row of discoveries.values()) attach(row); revision++; },
+    get revision() { return revision; },
+    get(asset) { return finishSteps(measure(assets.get(asset), now(), false)); },
+    list() { return finishSteps(listSteps(now(), false)); },
+    listSteps,
+
   };
 }
 
