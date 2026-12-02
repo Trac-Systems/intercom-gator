@@ -12,7 +12,7 @@ export function supplyValidity(engine, local) {
   let deadline = Infinity, timer, signal
 
   function invalidate(id, matches) {
-    const row = local.get(id)?.circulating
+    const records = local.get(id), row = records?.circulating
     if (!row || !matches(row)) return
     const asset = registry.assets.get(id), value = Number(row.value)
     store.transaction(() => {
@@ -23,7 +23,8 @@ export function supplyValidity(engine, local) {
       }
     })
     if (asset?.supply === value) asset.supply = null
-    delete local.get(id).circulating
+    if (records.total) delete records.circulating
+    else local.delete(id)
     book.dirty = true
   }
 

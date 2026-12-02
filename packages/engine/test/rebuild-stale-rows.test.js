@@ -151,6 +151,27 @@ test('a concurrent cap clear reaches the published fallback alongside its refres
   assert.deepEqual([store.getPrice(asset).marketCap, store.getPrice(asset).change24h], [null, 200])
 })
 
+test('external commits reuse unchanged fallback snapshots and retire deleted rows', t => {
+  const { book, store, clock, advance, stale } = fixture(t, false)
+  stale()
+  const otherAsset = 'test:unrelated'
+  store.upsertAsset({ id: otherAsset, chain: 'test', address: 'unrelated', symbol: 'OTHER', name: 'Other' })
+  store.upsertPrice({ asset: otherAsset, price: '1', at: start - day, trust: 'red', visibility: 'stale',
+    agents: 0, exchanges: 0, trending: 0, staleSince: start - day + hour })
+  const first = book.rebuildNow(clock())
+  const { DatabaseSync } = process.getBuiltinModule('node:sqlite')
+  const other = new DatabaseSync(store.file)
+  try {
+    other.prepare('UPDATE assets SET views=views+1 WHERE id=?').run(asset)
+    other.prepare('DELETE FROM prices WHERE asset=?').run(otherAsset)
+  } finally { other.close() }
+  advance(1000)
+  const second = book.rebuildNow(clock())
+  assert.equal(second.get(asset), first.get(asset))
+  assert.equal(second.has(otherAsset), false)
+  assert.equal(first.has(otherAsset), true)
+})
+
 test('pool depth pages match the full join on both sides, across page boundaries', t => {
   const { book, store } = fixture(t, false)
   store.writer.exec(`

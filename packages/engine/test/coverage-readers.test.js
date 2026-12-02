@@ -5,7 +5,7 @@ import { loadBundle } from '@gator/bundle'
 import { openStore } from '@gator/store'
 import { Engine, migrations } from '../src/index.js'
 import { discoveryState, migrations as intelMigrations } from '../src/intel/schema.js'
-import { ReporterSlice } from '../src/coverage/split.js'
+import { ReporterSlice, nextPoolPage, poolRelevance } from '../src/coverage/split.js'
 import { PLAN_ROWS_TTL, PLAN_CHUNK } from '../src/coverage/dex.js'
 import { verifySeedIdentity } from '../src/coverage/seed-identity.js'
 import { seedPlan } from '../src/sources/evm.js'
@@ -96,9 +96,9 @@ test('scheduled EVM state reads cover assigned verified hints via public RPC and
   assert.deepEqual(idsRead[0], idsRead[1])
   advance(source.limits.period)
   await job.run()
-  const plan = engine.dexCoverage.plan('bsc', 'state', () => true)
+  const plan = await engine.dexCoverage.plan('bsc', 'state', () => true)
   assert.ok(idsRead.flat().every(id => ids.includes(id)))
-  assert.ok(idsRead.flat().some(id => plan.tail.some(p => p.id === id)))
+  assert.ok(idsRead.flat().some(id => plan.takeTail(null, ids.length).some(p => p.id === id)))
   assert.ok(idsRead[2].some(id => !idsRead[1].includes(id)))
 })
 
@@ -431,61 +431,76 @@ test('a stored creation from a provisional signer can request public verificatio
   assert.equal(engine.registry.markets.has('dex:bsc:' + pool), false)
 })
 
-test('a pool plan re-splits on a roster change without rereading the chain, and one DEX lane reads only its pools', async t => {
+test('a pool plan re-splits on a roster change without rereading the chain and keys the same lane by DEX', async t => {
   const { engine, peer, advance } = node(t), coverage = engine.dexCoverage
   const ids = pools(engine, 40), dex = engine.evm.get('bsc').chain.deployments.find(d => d.kind === 'v2').name
-  const scans = { all: 0, dex: [] }
-  const all = coverage.pools, byDex = coverage.dexPools, page = coverage.poolPage
-  coverage.pools = { iterate: (...args) => { scans.all++; return all.iterate(...args) } }
-  scans.pages = 0
-  coverage.poolPage = { all: (...args) => { scans.pages++; return page.all(...args) } }
-  coverage.dexPools = { iterate: (...args) => { scans.dex.push(args[1]); return byDex.iterate(...args) } }
-  const rows = plan => [...plan.core, ...plan.tail, ...plan.rest].map(p => p.id ?? p.row?.id)
+  const scans = [], page = coverage.poolPage
+  coverage.poolPage = { all: args => { scans.push(args.dex); return page.all(args) } }
+  const rows = plan => [...plan.core, ...plan.takeTail(null, ids.length), ...plan.rest.slice(0, ids.length)].map(p => p.id)
 
-  const first = coverage.plan('bsc', 'state', () => true)
-  assert.equal(scans.all, 1)
+  const first = await coverage.plan('bsc', 'state', () => true)
+  assert.deepEqual(scans, [null])
   assert.equal(coverage.plan('bsc', 'state', () => true), first)
-  // A new signer changes the split at the next membership check. The sorted rows are reused.
   peer(9)
   advance(60_000)
-  const resplit = coverage.plan('bsc', 'state', () => true)
+  const resplit = await coverage.plan('bsc', 'state', () => true)
   assert.notEqual(resplit, first)
-  assert.equal(scans.all, 1)
+  assert.deepEqual(scans, [null])
   assert.deepEqual(new Set(rows(resplit)), new Set(ids))
-  // The rows themselves refresh after PLAN_ROWS_TTL, in the background: the old plan serves meanwhile.
   advance(PLAN_ROWS_TTL)
   const stale = coverage.plan('bsc', 'state', () => true)
+  assert.equal(stale, resplit)
   assert.deepEqual(new Set(rows(stale)), new Set(ids))
-  await coverage.plans.get('bsc/state').loading
-  assert.equal(scans.all, 1)
-  assert.equal(scans.pages, 1)
+  await coverage.plans.get('bsc/state/').loading
   const refreshed = coverage.plan('bsc', 'state', () => true)
   assert.notEqual(refreshed, stale)
   assert.deepEqual(new Set(rows(refreshed)), new Set(ids))
-  assert.equal(coverage.plans.get('bsc/state').loading, null)
+  assert.equal(coverage.plans.get('bsc/state/').loading, null)
 
-  const lane = coverage.plan('bsc', dex, p => p.dex === dex, dex)
-  assert.deepEqual(scans.dex, [dex])
+  const lane = await coverage.plan('bsc', 'same', () => true, dex)
   assert.deepEqual(new Set(rows(lane)), new Set(ids))
-  const empty = coverage.plan('bsc', 'other-dex', p => p.dex === 'other-dex', 'other-dex')
+  const empty = await coverage.plan('bsc', 'same', () => true, 'other-dex')
   assert.deepEqual(rows(empty), [])
-  assert.equal(scans.all, 1)
+  assert.deepEqual(scans, [null, null, dex, 'other-dex'])
+  assert.equal(coverage.plan('bsc', 'same', () => true, dex), lane)
 })
 
-test('a background plan refresh reads pools in pages and yields between them', async t => {
+test('cold and background plans yield between pool pages and preserve the original selection order', async t => {
   const { engine, advance } = node(t), coverage = engine.dexCoverage
   const ids = pools(engine, PLAN_CHUNK * 2 + 5)
-  coverage.plan('bsc', 'state', () => true)
+  const focused = new Set(ids.slice(PLAN_CHUNK - 2, PLAN_CHUNK + 4))
+  engine.scheduler.focus = { market: id => focused.has(id) }
   let pages = 0
   const seen = [], page = coverage.poolPage
   coverage.poolPage = { all: (...args) => { pages++; return page.all(...args) } }
-  const tick = () => { seen.push(pages); if (coverage.plans.get('bsc/state').loading) setImmediate(tick) }
-  advance(PLAN_ROWS_TTL)
-  coverage.plan('bsc', 'state', () => true)
+  const tick = () => { seen.push(pages); if (coverage.plans.get('bsc/state/')?.loading) setImmediate(tick) }
+  const cold = coverage.plan('bsc', 'state', () => true)
   setImmediate(tick)
-  await coverage.plans.get('bsc/state').loading
+  const first = await cold
   assert.equal(pages, 3)
-  assert.ok(seen.includes(1) || seen.includes(2), 'other work runs between pages: ' + seen)
-  const refreshed = coverage.plan('bsc', 'state', () => true)
-  assert.deepEqual(new Set([...refreshed.core, ...refreshed.tail, ...refreshed.rest].map(p => p.id ?? p.row?.id)), new Set(ids))
+  assert.ok(seen.some(n => n < 3), 'other work runs during the cold scan')
+
+  const rows = ids.map(id => coverage.poolDetails.get('bsc', id.split(':')[2])).sort(poolRelevance)
+  const pins = new Set(rows.filter(p => p.pinned || focused.has(p.id)).slice(0, 4))
+  const legacy = coverage.members().partition(rows, row => row.id, 4, row => pins.has(row))
+  for (const limit of [1, 25, 100]) {
+    let cursor = { last: 'dex:bsc:' + address(99), other: legacy.rest.length - 2 }
+    for (let turn = 0; turn < 35; turn++) {
+      const covered = row => row.pool.endsWith('0')
+      const expected = nextPoolPage(legacy, limit, cursor, covered)
+      const actual = nextPoolPage(first, limit, cursor, covered)
+      assert.deepEqual(actual.rows.map(p => p.id), expected.rows.map(p => p.id))
+      assert.deepEqual(actual.next, expected.next)
+      cursor = actual.next
+    }
+  }
+
+  seen.length = 0
+  advance(PLAN_ROWS_TTL)
+  assert.equal(coverage.plan('bsc', 'state', () => true), first)
+  setImmediate(tick)
+  await coverage.plans.get('bsc/state/').loading
+  assert.equal(pages, 6)
+  assert.ok(seen.some(n => n < 6), 'other work runs during the refresh')
+  assert.notEqual(coverage.plan('bsc', 'state', () => true), first)
 })

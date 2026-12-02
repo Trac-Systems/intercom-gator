@@ -1,17 +1,16 @@
+import { setImmediate } from 'node:timers/promises'
 import { seedPair } from './seed-identity.js'
-import { POOL_PIN_LIMIT, ReporterSlice, nextPoolPage, poolRelevance } from './split.js'
+import { POOL_PIN_LIMIT, ReporterSlice, nextPoolPage } from './split.js'
+import { PLAN_CHUNK, PagedPoolPlan, PoolPlanRows } from './pool-plan.js'
 import { STATE_KINDS } from '../sources/evm-abi.js'
 import { PROVEN } from '../aggregate/book.js'
 import { RateLimited } from '../scheduler/index.js'
 
 const MINUTE = 60_000
 const HOUR = 60 * MINUTE
-// Reading and sorting a chain's pools is the expensive part of a plan (Solana holds hundreds of thousands).
-// Keep the sorted rows this long; a roster change or the 2-minute plan refresh only re-splits them.
+// Reuse the relevance inputs across the more frequent roster and focus updates.
 export const PLAN_ROWS_TTL = 5 * MINUTE
-// A refresh reads the rows in primary-key pages with a yield between them, while the previous rows stay in use
-// (11-30: one synchronous read of a Solana DEX's pools held the main thread ~5 s every 5 minutes).
-export const PLAN_CHUNK = 1000
+export { PLAN_CHUNK }
 
 /** Scheduling inputs are registered markets and local reporter standing. No network messages or RPCs for membership. */
 export class DexCoverage {
@@ -26,18 +25,20 @@ export class DexCoverage {
       AND coalesce(p.weight,1)>0 AND coalesce(p.mutedUntil,0)<=? ORDER BY s.reporter`)
     this.known = db.prepare(`SELECT 1 FROM pools p JOIN engine_market_data d
       ON d.market='dex:'||p.chain||':'||p.pool WHERE p.chain=? LIMIT 1`)
-    const pools = `WITH pinned AS MATERIALIZED (SELECT asset FROM watchlist UNION SELECT asset FROM portfolio)
-      SELECT p.*,m.id,m.base,m.quote,d.fromHint,k.spacing,k.stable,
-      (m.base IN pinned OR m.quote IN pinned) AS pinned,
-      (coalesce(${evidence ? 'segment_asset_rank(a.id,a.rank)' : 'a.rank'},999999)<=50) AS topRanked
+    const pinned = `(EXISTS (SELECT 1 FROM watchlist WHERE asset IN (m.base,m.quote))
+      OR EXISTS (SELECT 1 FROM portfolio WHERE asset IN (m.base,m.quote))) AS pinned`
+    const ranked = `(coalesce(${evidence ? 'segment_asset_rank(a.id,a.rank)' : 'a.rank'},999999)<=50) AS topRanked`
+    // Limit the raw primary-key scan before filtering or joining. A sparse lane
+    // or a chain with few registered pools still advances in bounded batches.
+    this.poolPage = db.prepare(`WITH page AS MATERIALIZED (
+      SELECT chain,pool,dex,kind,liquidity FROM pools WHERE chain=$chain AND pool>$after ORDER BY pool LIMIT ${PLAN_CHUNK})
+      SELECT p.pool,p.dex,p.kind,p.liquidity,d.market AS id,${pinned},${ranked}
+      FROM page p LEFT JOIN markets m ON ($dex IS NULL OR p.dex=$dex) AND m.id='dex:'||p.chain||':'||p.pool
+      LEFT JOIN engine_market_data d ON d.market=m.id LEFT JOIN assets a ON a.id=m.base ORDER BY p.pool`)
+    this.poolDetails = db.prepare(`SELECT p.*,m.id,m.base,m.quote,d.fromHint,k.spacing,k.stable,${pinned},${ranked}
       FROM pools p JOIN markets m ON m.id='dex:'||p.chain||':'||p.pool JOIN engine_market_data d ON d.market=m.id
       LEFT JOIN assets a ON a.id=m.base LEFT JOIN engine_pool_parameters k USING(chain,pool)
-      WHERE p.chain=?`
-    this.pools = db.prepare(pools)
-    // One DEX's lane skips the joins for every other DEX's pools on the chain.
-    this.dexPools = db.prepare(pools + ' AND p.dex=?')
-    this.poolPage = db.prepare(pools + ` AND p.pool>? ORDER BY p.pool LIMIT ${PLAN_CHUNK}`)
-    this.dexPoolPage = db.prepare(pools + ` AND p.dex=? AND p.pool>? ORDER BY p.pool LIMIT ${PLAN_CHUNK}`)
+      WHERE p.chain=? AND p.pool=?`)
     this.nextHint = db.prepare(`SELECT m.id,m.chain,m.exchange FROM engine_market_data d JOIN markets m ON m.id=d.market
       WHERE d.market>? AND d.market<'dex;' AND d.fromHint=1 ORDER BY d.market LIMIT 1`)
     this.historical = db.prepare('SELECT 1 FROM engine_history_pools WHERE chain=? AND pool=?')
@@ -103,55 +104,65 @@ export class DexCoverage {
     })
   }
 
-  /** Keep one plan per chain/reader. A membership change invalidates it at the next read. */
+  /** A cold read or roster change waits for the current layout. A row refresh can serve the previous layout meanwhile. */
   plan(chain, lane, accepts, dex = null) {
-    const roster = this.members(), key = chain + '/' + lane, now = this.engine.clock()
+    const roster = this.members(), key = [chain, lane, dex].join('/'), now = this.engine.clock()
     let cached = this.plans.get(key)
-    if (cached && cached.rowsUntil <= now && !cached.loading) this.refreshRows(key, chain, accepts, dex)
-    if (!cached || cached.version !== roster.version || cached.until <= now) {
-      let pools = cached?.rows, rowsUntil = cached?.rowsUntil ?? 0
-      if (!pools) {
-        // First plan of this lane only; later refreshes run in the background (refreshRows).
-        pools = []
-        for (const pool of dex ? this.dexPools.iterate(chain, dex) : this.pools.iterate(chain)) if (accepts(pool)) pools.push(pool)
-        // The plan already holds these rows. Sort references after rejecting
-        // other pool kinds, avoiding a SQLite sort of every full row on disk.
-        pools.sort(poolRelevance)
-        rowsUntil = now + PLAN_ROWS_TTL
-      }
-      // Watching a chain's main quote can pin almost every pool. Keep the deepest local interests
-      // ahead of the slice while leaving capacity for other owners' markets and the shared core.
-      const pinLimit = POOL_PIN_LIMIT[this.engine.profile]
-      const pins = new Set(pools.filter(p => p.pinned || this.engine.scheduler.focus?.market(p.id, now)).slice(0, pinLimit))
-      const plan = roster.partition(pools, row => row.id, 4, row => pins.has(row))
-      this.plans.set(key, cached = { plan, rows: pools, rowsUntil, until: now + 2 * MINUTE, version: roster.version,
-        loading: cached?.loading ?? null })
+    if (!cached) this.plans.set(key, cached = { rowsUntil: 0, until: 0, retryAt: 0 })
+    const refresh = !cached.rows || cached.rowsUntil <= now
+    const current = cached.plan?.roster.version === roster.version
+    if (!cached.loading && (!current || (now >= cached.retryAt && (refresh || now >= cached.until)))) {
+      cached.loading = this.refreshPlan(cached, chain, dex, accepts, roster, now, refresh).finally(() => {
+        cached.loading = null
+      })
+      cached.loading.catch(() => { cached.retryAt = this.engine.clock() + MINUTE })
     }
-    return cached.plan
+    if (current && (refresh || now < cached.until || now < cached.retryAt)) return cached.plan
+    return cached.loading.then(() => cached.closed ? null : this.plan(chain, lane, accepts, dex))
   }
 
-  /** Reread a lane's rows in pages, yielding between them; the old rows serve until the new ones are sorted. */
-  refreshRows(key, chain, accepts, dex) {
-    const settle = (rows, ttl) => {
-      const current = this.plans.get(key)
-      if (!current) return
-      if (rows) Object.assign(current, { rows, until: 0 })
-      Object.assign(current, { rowsUntil: this.engine.clock() + ttl, loading: null })
-    }
-    const loading = (async () => {
-      const rows = []
-      let after = ''
-      for (;;) {
-        const page = dex ? this.dexPoolPage.all(chain, dex, after) : this.poolPage.all(chain, after)
-        for (const pool of page) if (accepts(pool)) rows.push(pool)
-        if (page.length < PLAN_CHUNK) break
-        after = page[page.length - 1].pool
-        await new Promise(resolve => setImmediate(resolve))
+  async refreshPlan(cached, chain, dex, accepts, roster, now, refresh) {
+    const rows = refresh ? new PoolPlanRows() : cached.rows
+    let plan
+    try {
+      if (refresh) {
+        let after = ''
+        while (!cached.closed) {
+          const page = this.poolPage.all({ chain, dex, after })
+          rows.add(page, accepts)
+          if (page.length < PLAN_CHUNK) break
+          after = page.at(-1).pool
+          await setImmediate()
+        }
       }
-      return rows.sort(poolRelevance)
-    })().then(rows => settle(rows, PLAN_ROWS_TTL), () => settle(null, MINUTE))
-    this.plans.get(key).loading = loading
-    return loading
+      if (cached.closed) return
+      plan = new PagedPoolPlan(chain, roster)
+      await plan.build(rows, POOL_PIN_LIMIT[this.engine.profile], id => this.engine.scheduler.focus?.market(id, now),
+        () => cached.closed)
+      if (cached.closed) return
+      const completed = this.engine.clock()
+      if (refresh) {
+        cached.rows?.close()
+        Object.assign(cached, { rows, rowsUntil: completed + PLAN_ROWS_TTL })
+      }
+      cached.plan?.close()
+      Object.assign(cached, { plan, until: completed + 2 * MINUTE, retryAt: 0 })
+    } finally {
+      if (refresh && cached.rows !== rows) rows.close()
+      if (plan && cached.plan !== plan) plan.close()
+    }
+  }
+
+  stop() {
+    const pending = []
+    for (const cached of this.plans.values()) {
+      cached.closed = true
+      cached.plan?.close()
+      cached.rows?.close()
+      if (cached.loading) pending.push(cached.loading)
+    }
+    this.plans.clear()
+    return Promise.allSettled(pending)
   }
 
   trades(source) {
@@ -160,16 +171,28 @@ export class DexCoverage {
 
   /** Advance only after completion. Retry the same selection on a budget deferral and rotate past broken pools. */
   async readPage(chain, lane, accepts, limit, read, dex = null) {
-    const plan = this.plan(chain, lane, accepts, dex), { store, book } = this.engine
+    if (this.engine.abort?.signal.aborted) return 0
+    const pending = this.plan(chain, lane, accepts, dex)
+    const plan = pending instanceof Promise ? await pending : pending
+    if (!plan || this.engine.abort?.signal.aborted) return 0
+    const { store, book } = this.engine
     const key = 'dex-coverage/' + chain + '/' + lane
-    const { rows, next } = nextPoolPage(plan, limit, store.getSetting(key) ?? {}, p => book.coverage(p.id, HOUR) > 0)
+    const dexKey = dex == null ? key : key + '/' + dex
+    // Existing venue lanes used the venue itself as the lane name.
+    const saved = store.getSetting(dexKey) ?? (lane === dex ? store.getSetting(key) : null)
+    const { rows: selected, next } = nextPoolPage(plan, limit, saved ?? {}, p => book.coverage(p.id, HOUR) > 0)
+    const rows = []
+    for (const { pool } of selected) {
+      const row = this.poolDetails.get(chain, pool)
+      if (row && (dex == null || row.dex === dex) && accepts(row)) rows.push(row)
+    }
     try {
       if (rows.length) await read(rows)
     } catch (error) {
-      if (!(error instanceof RateLimited)) store.setSetting(key, next)
+      if (!(error instanceof RateLimited)) store.setSetting(dexKey, next)
       throw error
     }
-    store.setSetting(key, next)
+    store.setSetting(dexKey, next)
     return rows.length
   }
 

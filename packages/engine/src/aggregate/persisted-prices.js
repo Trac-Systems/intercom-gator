@@ -23,6 +23,7 @@ export class PersistedBookPrices {
     this.dirty = new Set()
     this.watch = () => store.watchPriceChanges(asset => this.dirty.add(asset))
     this.slot = 0
+    this.scan = 0
     this.publication = { at: 0 }
   }
 
@@ -31,17 +32,24 @@ export class PersistedBookPrices {
       this.rows.delete(asset)
       return
     }
+    const entry = this.rows.get(asset)
+    if (entry) {
+      let same = true
+      for (const field in entry.source) {
+        if (entry.source[field] !== row[field]) { same = false; break }
+      }
+      if (same) return entry
+    }
     // Keep a compact JS object. Rows returned by SQLite use dictionary storage.
     const { price, at, volume24h, marketCap, fdv, change1h, change24h, change7d, trust, agents, exchanges,
       trending, floor, floorCurrency, visibility, staleSince } = row
     const source = { price, at, volume24h, marketCap, fdv, change1h, change24h, change7d, trust, agents, exchanges,
       trending, floor, floorCurrency, visibility, staleSince }
-    const entry = this.rows.get(asset)
     if (entry) {
       entry.source = source
       return entry
     }
-    const added = { source, snapshot: null, basedOn: null, refreshAt: null, needsWrite: false }
+    const added = { source, snapshot: null, basedOn: null, refreshAt: null, needsWrite: false, scan: 0 }
     this.rows.set(asset, added)
     return added
   }
@@ -63,13 +71,20 @@ export class PersistedBookPrices {
     this.dirty = new Set()
     try {
       if (this.loadedVersion !== version) {
-        this.rows = new Map()
+        // An external writer can change data_version without touching any price.
+        // Retain matching entries and their snapshots, then discard missing keys.
+        const scan = ++this.scan
         let rows = this.first.all()
         for (;;) {
-          for (const row of rows) this.save(row.asset, row)
+          for (const row of rows) this.save(row.asset, row).scan = scan
           if (rows.length < PAGE) break
           yield
           rows = this.page.all(rows.at(-1).asset)
+        }
+        let n = 0
+        for (const [asset, entry] of this.rows) {
+          if (entry.scan !== scan) this.rows.delete(asset)
+          if (++n % PAGE === 0) yield
         }
         this.loadedVersion = version
       }

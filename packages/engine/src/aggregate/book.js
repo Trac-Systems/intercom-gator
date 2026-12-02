@@ -971,14 +971,11 @@ export class MarketBook {
     }
 
     const aggregated = new Map(next)
-    const retired = new Set(), staleRanks = new Set(), staleWrites = new Map()
+    const retired = new Set(), staleRanks = new Set()
     let inputs = this.visibilityInputs(aggregated, now, prices)
     const staleHistory = asset => history(asset, false)
     const addFallback = (asset, entry) => {
-      const result = this.persistedPrices.fallback(asset, entry, now, inputs.lastMarketExpiry.get(asset), staleHistory)
-      next.set(asset, result)
-      if (entry.needsWrite) staleWrites.set(asset, result)
-      else staleWrites.delete(asset)
+      next.set(asset, this.persistedPrices.fallback(asset, entry, now, inputs.lastMarketExpiry.get(asset), staleHistory))
     }
     let n = 0
     const shouldRetire = asset => observed.has(asset) && !haltedBases.has(asset)
@@ -1005,7 +1002,10 @@ export class MarketBook {
     const depths = next.size <= 8192 ? this.poolDepthMap(next)
       : yield* finish(this.poolAdmissionDepths(dexAssets))
     const splitting = this.registry.splitsPending(collisions, review)
-    const changed = [], writes = []
+    const changed = []
+    function* priceWrites(results) {
+      for (const result of results) yield { ...result, price: result.priceText ?? decimal(result.price) }
+    }
     const collectChanges = () => {
       for (const result of aggregated.values()) {
         const previous = this.snapshots.get(result.asset)
@@ -1026,10 +1026,7 @@ export class MarketBook {
           result.change1h !== previous.change1h ||
           result.change7d !== previous.change7d
         ) {
-          const price = result.priceText ?? decimal(result.price)
-          if (price == null) continue
-          writes.push({ ...result, price })
-          changed.push(result)
+          if ((result.priceText ?? decimal(result.price)) != null) changed.push(result)
         }
       }
     }
@@ -1046,7 +1043,6 @@ export class MarketBook {
       const entry = this.persistedPrices.reload(asset)
       if (!entry || shouldRetire(asset)) {
         next.delete(asset)
-        staleWrites.delete(asset)
         staleRanks.delete(asset)
         if (entry) retired.add(asset)
         else retired.delete(asset)
@@ -1067,13 +1063,14 @@ export class MarketBook {
           if (next.has(asset) && !aggregated.has(asset)) addFallback(asset, this.persistedPrices.rows.get(asset))
         }
       }
-      for (const [asset, result] of staleWrites) {
-        writes.push({ ...result, price: result.priceText })
-        changed.push(result)
+      for (const [asset, result] of next) {
+        if (!aggregated.has(asset) && this.persistedPrices.rows.get(asset)?.needsWrite) changed.push(result)
       }
-      // A mute or source expiry can make the newest eligible source timestamp move backwards.
-      if (this.evidence) writes.sort((a, b) => a.asset < b.asset ? -1 : Number(a.asset !== b.asset))
-      if (writes.length) this.store.upsertPrices(writes, { replace: true })
+      if (changed.length) {
+        const ordered = this.evidence ? changed.slice().sort((a, b) => a.asset < b.asset ? -1 : Number(a.asset !== b.asset)) : changed
+        // A mute or source expiry can make the newest eligible source timestamp move backwards.
+        this.store.upsertPrices(priceWrites(ordered), { replace: true })
+      }
       for (const id of retired) this.store.removePrice(id)
       this.registry.rankMarkets(aggregated, prices, now, suspects, staleRanks)
     })

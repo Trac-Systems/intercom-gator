@@ -106,7 +106,8 @@ export function nextPoolPage(plan, limit, cursor = {}, covered = () => false) {
     if (!covered(row)) spare.push(row)
     if (spare.length === space) break
   }
-  const slice = take(tail, plan.after(cursor.last), space - spare.length)
+  const tailSlots = space - spare.length
+  const slice = plan.takeTail ? plan.takeTail(cursor.last, tailSlots) : take(tail, plan.after(cursor.last), tailSlots)
   const rows = head.concat(spare, slice)
   if (rows.length < limit && head.length < core.length)
     rows.push(...take(core, common + head.length, Math.min(core.length - head.length, limit - rows.length)))

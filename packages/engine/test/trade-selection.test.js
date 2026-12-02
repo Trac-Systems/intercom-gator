@@ -4,7 +4,7 @@ import { setImmediate } from 'node:timers/promises'
 import test from 'node:test'
 import { MARKET_POLICY } from '../../store/src/markets.js'
 import { DexCoverage } from '../src/coverage/dex.js'
-import { ReporterSlice, trackedPools } from '../src/coverage/split.js'
+import { POOL_PIN_LIMIT, ReporterSlice, poolRelevance, trackedPools } from '../src/coverage/split.js'
 import { migrations } from '../src/schema.js'
 import { EvmSource } from '../src/sources/evm.js'
 import { openStore } from './store-fixture.js'
@@ -98,6 +98,24 @@ function legacySolo({ source, store, clock }) {
     .all(clock() - DAY, clock() - MARKET_POLICY.maxPriceAge, source.chain.id, source.limits.tracked)
 }
 
+// The v0.1.46 state selector provided the in-memory reference for the trade plan.
+function legacySplit({ source, store, coverage, clock }) {
+  const rows = []
+  const pools = store.reader.prepare(`WITH pinned AS MATERIALIZED (SELECT asset FROM watchlist UNION SELECT asset FROM portfolio)
+    SELECT p.*,m.id,m.base,m.quote,d.fromHint,k.spacing,k.stable,
+      (m.base IN pinned OR m.quote IN pinned) AS pinned,
+      (coalesce(segment_asset_rank(a.id,a.rank),999999)<=50) AS topRanked
+    FROM pools p JOIN markets m ON m.id='dex:'||p.chain||':'||p.pool JOIN engine_market_data d ON d.market=m.id
+    LEFT JOIN assets a ON a.id=m.base LEFT JOIN engine_pool_parameters k USING(chain,pool)
+    WHERE p.chain=?`)
+  for (const row of pools.iterate(source.chain.id)) if (row.dex === 'factory' && row.kind === 'v2') rows.push(row)
+  rows.sort(poolRelevance)
+  const now = clock(), roster = coverage.members(), { focus } = coverage.engine.scheduler
+  const pins = new Set(rows.filter(p => p.pinned || focus.market(p.id, now)).slice(0, POOL_PIN_LIMIT[store.profile]))
+  const plan = roster.partition(rows, p => p.id, 4, p => pins.has(p))
+  return trackedPools(plan, source.limits.tracked, Math.floor(now / HOUR), roster.own)
+}
+
 test('solo trades yield between bounded reads and retain the legacy ordering, limit and backlog', async t => {
   const f = fixture(t), { source, coverage, clock, store } = f
   const expected = legacySolo(f)
@@ -145,15 +163,12 @@ test('solo trades yield between bounded reads and retain the legacy ordering, li
 })
 
 test('trade sets match legacy split assignment across pages, hours and the split threshold', async t => {
-  const f = fixture(t), { coverage, source, setRoster, advance, clock } = f
-  const accepts = row => row.dex === 'factory' && row.kind === 'v2'
+  const f = fixture(t), { coverage, source, setRoster, advance } = f
   const split = n => new ReporterSlice(key(1), Array.from({ length: n - 1 }, (_, i) => key(i + 2)))
-  const legacy = () => trackedPools(coverage.plan(source.chain.id, 'legacy-trades', accepts),
-    source.limits.tracked, Math.floor(clock() / HOUR), key(1)).map(p => p.id)
   for (const size of [4, 7, 3, 4]) {
     setRoster(split(size))
     for (let hour = 0; hour < 2; hour++) {
-      const expected = size > 3 ? legacy() : legacySolo(f).map(p => 'dex:test:' + p.pool)
+      const expected = size > 3 ? legacySplit(f).map(p => p.id) : legacySolo(f).map(p => 'dex:test:' + p.pool)
       assert.deepEqual((await coverage.trades(source)).map(p => 'dex:test:' + p.pool), expected)
       advance(HOUR)
     }
@@ -196,9 +211,8 @@ test('trade selection timing on 120,000 pools', { skip: process.env.GATOR_TRADES
   assert.deepEqual(solo.rows.map(p => p.pool), expected.map(p => p.pool))
   t.diagnostic('legacy solo synchronous selection ' + legacyMs.toFixed(1) + ' ms')
   const splitBefore = performance.now()
-  const legacyPlan = f.coverage.plan(f.source.chain.id, 'legacy-trades', p => p.dex === 'factory' && p.kind === 'v2')
-  const legacySplit = trackedPools(legacyPlan, f.source.limits.tracked, Math.floor(f.clock() / HOUR), roster.own)
+  const legacyTracked = legacySplit(f)
   const legacySplitMs = performance.now() - splitBefore
-  assert.deepEqual(split.rows.map(p => p.pool), legacySplit.map(p => p.pool))
+  assert.deepEqual(split.rows.map(p => p.pool), legacyTracked.map(p => p.pool))
   t.diagnostic('legacy split synchronous selection ' + legacySplitMs.toFixed(1) + ' ms')
 })

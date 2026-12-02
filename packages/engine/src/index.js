@@ -681,7 +681,7 @@ export class Engine extends EventEmitter {
     this.nfts?.stop()
     this.abort?.abort()
     // Jobs see the abort signal through rpc/http; a read that ignores it gets a short grace, not the whole shutdown.
-    await settleWithin([this.catchup.leave(), this.patches.feed.stop(), this.pending, ...this.inflight])
+    await settleWithin([this.catchup.leave(), this.patches.feed.stop(), this.dexCoverage.stop(), this.pending, ...this.inflight])
     this.unregister?.()
     this.transport.off('message', this.onMessage)
     await this.obs?.stop()

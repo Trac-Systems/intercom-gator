@@ -32,7 +32,7 @@ export function registerSupplyJobs(engine) {
   const batches = new Map(), tokenRetry = new Map()
   const enabled = id => !scheduler.backgroundJobs || scheduler.backgroundJobs.has(id)
   const read = store.reader.prepare('SELECT asset,kind,value,proof,at FROM claims WHERE reporter=?')
-  for (const row of read.all(localReporter)) {
+  for (const row of read.iterate(localReporter)) {
     const records = local.get(row.asset) ?? {}
     records[row.kind === 'supply' ? 'circulating' : 'total'] = { ...JSON.parse(row.proof), value: row.value, checkedAt: row.at }
     local.set(row.asset, records)
