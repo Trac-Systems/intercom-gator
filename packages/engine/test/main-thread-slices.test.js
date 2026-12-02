@@ -3,7 +3,8 @@ import { setImmediate } from 'node:timers/promises'
 import test from 'node:test'
 import { BOOK_TIME, wideBook } from './fixtures/wide-book.js'
 
-const MAX_SLICE_MS = 100
+// Shared CI runners are slower and noisier than a node's machine; 0.1.47 needed about 300 ms here.
+const MAX_SLICE_MS = process.env.CI ? 250 : 100
 
 async function measure(t, label, iterator, between = () => {}) {
   const cpu = process.threadCpuUsage ?? process.cpuUsage
