@@ -1,4 +1,5 @@
 import { gzipSync, gunzipSync } from 'node:zlib';
+import { writeSlices } from './work-slices.js';
 import { PROJECTION_COMPACT_BATCHES, PROJECTION_COMPACT_MS } from './deferred-writes.js';
 
 const MAX_ASSETS = 32_768;
@@ -12,6 +13,9 @@ export function marketProjection({ writer, reader, transaction, inTransaction, o
   ) STRICT;`);
   const append = writer.prepare('INSERT INTO store_market_batches(data) VALUES (?)');
   const erase = writer.prepare('DELETE FROM store_market_batches');
+  const tail = writer.prepare('SELECT max(id) AS id FROM store_market_batches');
+  const retire = writer.prepare(`DELETE FROM store_market_batches WHERE id IN
+    (SELECT id FROM store_market_batches WHERE id<=? ORDER BY id LIMIT 128)`);
   const current = new Map(), dirty = new Map();
   let batches = 0, started = performance.now(), compacted = false;
 
@@ -45,7 +49,38 @@ export function marketProjection({ writer, reader, transaction, inTransaction, o
   }, () => {
     if (compacted) { clear(); compacted = false; }
     else if (dirty.size) { dirty.clear(); batches++; }
-  });
+  }, { steps: flushSteps });
+
+  function* flushSteps() {
+    const due = batches >= PROJECTION_COMPACT_BATCHES || performance.now() - started >= PROJECTION_COMPACT_MS ||
+      current.size >= MAX_ASSETS / 2;
+    let remaining = dirty.size;
+    while (remaining > 0 && dirty.size) {
+      const rows = [];
+      for (const row of dirty.values()) {
+        rows.push(row);
+        if (rows.length >= Math.min(512, remaining)) break;
+      }
+      transaction(() => append.run(gzipSync(JSON.stringify(rows), { level: 1 })));
+      for (const row of rows) dirty.delete(row.asset);
+      remaining -= rows.length;
+      yield;
+    }
+    if (!dirty.size) pending.delete(1);
+    if (!due) { batches++; return; }
+    const through = tail.get().id;
+    if (through === null) return;
+    const applied = [];
+    const commit = fn => {
+      transaction(fn);
+      for (const row of applied) if (!dirty.has(row.asset)) current.delete(row.asset);
+      applied.length = 0;
+    };
+    yield* writeSlices(current.values(), commit, row => { apply(row); applied.push(row); });
+    while (transaction(() => retire.run(through).changes)) yield;
+    batches = 0;
+    started = performance.now();
+  }
 
   function set(asset, updates) {
     const old = current.get(asset);
@@ -70,7 +105,7 @@ export function marketProjection({ writer, reader, transaction, inTransaction, o
     get: asset => current.get(asset),
     set,
     materialize(maxRows = Infinity) {
-      if (inTransaction() || current.size > maxRows || (!current.size && !batches)) return;
+      if (inTransaction() || deferred.flushing || current.size > maxRows || (!current.size && !batches)) return;
       transaction(compact);
       clear();
     },

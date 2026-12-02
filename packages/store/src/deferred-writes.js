@@ -1,3 +1,4 @@
+import { finishSteps } from './work-slices.js';
 import { EVIDENCE_FRAME_MS } from './evidence-segments.js';
 
 const MAX_WRITES = 65_536;
@@ -9,11 +10,11 @@ export const PROJECTION_COMPACT_BATCHES = PROJECTION_COMPACT_MS / EVIDENCE_FRAME
 // outer transaction restores them alongside SQLite's savepoint or rollback.
 export function deferredWrites({ transaction, inTransaction, onRollback }) {
   const groups = new Map();
-  let count = 0, beforeFlush;
-  function group(name, write, committed) {
+  let count = 0, beforeFlush, active, stopped = false;
+  function group(name, write, committed, { steps, beforeSync } = {}) {
     if (groups.has(name)) throw new Error('Duplicate deferred write group ' + name);
     const rows = new Map();
-    groups.set(name, { rows, write, committed });
+    groups.set(name, { rows, write, committed, steps, beforeSync });
     return {
       get: key => rows.get(key),
       values: () => rows.values(),
@@ -38,32 +39,79 @@ export function deferredWrites({ transaction, inTransaction, onRollback }) {
 
   function flush({ seal = true } = {}) {
     if (inTransaction()) return;
+    if (active) {
+      const task = active;
+      active = undefined;
+      try { finishSteps(task.steps); task.resolve(); }
+      catch (error) { task.reject(error); throw error; }
+    }
     if (seal) beforeFlush?.();
-    if (!count) return;
+    for (const { beforeSync } of groups.values()) beforeSync?.();
+    writeGroups(groups.values());
+  }
+  function writeGroups(selected) {
+    const pending = [...selected].filter(group => group.rows.size);
+    if (!pending.length) return false;
     transaction(() => {
-      for (const { rows, write } of groups.values()) {
-        for (const row of rows.values()) write(row);
-      }
+      for (const { rows, write } of pending) for (const row of rows.values()) write(row);
     });
-    const callbacks = [];
-    for (const { rows, committed } of groups.values()) {
-      if (rows.size && committed) callbacks.push(committed);
+    for (const { rows } of pending) {
+      count -= rows.size;
       rows.clear();
     }
-    count = 0;
-    for (const fn of callbacks) fn();
+    for (const { committed } of pending) committed?.();
+    return true;
   }
-
-  const timer = setInterval(() => {
-    try { flush(); }
-    catch (error) { process.emitWarning(error, { code: 'GATOR_STORE_WRITE' }); }
-  }, EVIDENCE_FRAME_MS);
+  function* flushSteps({ seal = true } = {}) {
+    if (inTransaction()) return;
+    if (seal) beforeFlush?.();
+    // Keep source progress and its data together, including the receipt
+    // sequence and the activity used by crash recovery. Projection journals
+    // can checkpoint independently because their live rows are already visible.
+    if (writeGroups([...groups.values()].filter(group => !group.steps))) yield;
+    for (const { rows, steps } of groups.values()) if (steps && rows.size) yield* steps();
+  }
+  function startFlush(seal, weak) {
+    if (active || stopped) return active?.promise;
+    const task = { steps: flushSteps({ seal }) };
+    task.promise = new Promise((resolve, reject) => Object.assign(task, { resolve, reject }));
+    active = task;
+    const schedule = () => {
+      const handle = setImmediate(advance);
+      if (weak) handle.unref();
+    };
+    const advance = () => {
+      if (active !== task) return;
+      try {
+        if (task.steps.next().done) { active = undefined; task.resolve(); }
+        else schedule();
+      } catch (error) {
+        active = undefined;
+        task.reject(error);
+      }
+    };
+    schedule();
+    return task.promise;
+  }
+  function flushLater(seal = true) {
+    if (active || stopped) return;
+    startFlush(seal, true).catch(error => process.emitWarning(error, { code: 'GATOR_STORE_WRITE' }));
+  }
+  const timer = setInterval(flushLater, EVIDENCE_FRAME_MS);
   timer.unref();
   return {
-    group, flush,
-    relieve() { if (count >= MAX_WRITES * 0.75) flush({ seal: false }); },
+    group, flush, flushSteps,
+    async flushAsync({ seal = true } = {}) {
+      // A caller can enqueue work after an active cursor passed its group.
+      // Run another pass before acknowledging that caller's work.
+      if (active) await active.promise;
+      return startFlush(seal, false);
+    },
+    get flushing() { return !!active; },
+    requestFlush: () => flushLater(false),
+    relieve() { if (count >= MAX_WRITES * 0.75) flushLater(false); },
     beforeFlush(fn) { beforeFlush = fn; },
-    stop: () => clearInterval(timer),
+    stop() { stopped = true; clearInterval(timer); },
   };
 }
 

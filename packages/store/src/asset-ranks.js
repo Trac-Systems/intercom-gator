@@ -14,6 +14,9 @@ export function assetRanks({ writer, reader, transaction, inTransaction, onRollb
   ) STRICT;`);
   const append = writer.prepare('INSERT INTO store_rank_batches(data) VALUES (?)');
   const erase = writer.prepare('DELETE FROM store_rank_batches');
+  const tail = writer.prepare('SELECT max(id) AS id FROM store_rank_batches');
+  const retire = writer.prepare(`DELETE FROM store_rank_batches WHERE id IN
+    (SELECT id FROM store_rank_batches WHERE id<=? ORDER BY id LIMIT 128)`);
   const rankOf = writer.prepare('SELECT rank FROM assets WHERE id=?');
   const current = new Map(), staged = new Map();
   let batches = 0, started = performance.now(), compacted = false;
@@ -23,7 +26,10 @@ export function assetRanks({ writer, reader, transaction, inTransaction, onRollb
     batches++;
   }
 
-  const rank = (asset, saved) => current.has(asset) ? current.get(asset) : saved;
+  const rank = (asset, saved) => {
+    const book = accessor.bookRank?.(asset);
+    return book !== undefined ? book : current.has(asset) ? current.get(asset) : saved;
+  };
   reader.function('segment_asset_rank', rank);
   writer.function('segment_asset_rank', rank);
 
@@ -56,7 +62,36 @@ export function assetRanks({ writer, reader, transaction, inTransaction, onRollb
       started = performance.now();
       compacted = false;
     } else batches++;
-  });
+  }, { steps: flushSteps });
+
+  function* flushSteps() {
+    const rewrite = batches >= 35 || performance.now() - started >= COMPACT_MS;
+    const through = rewrite ? tail.get().id : null;
+    // Keep the earlier frames until the new checkpoint contains all of the
+    // keys they cover. Replaying a partly appended checkpoint is idempotent.
+    const rows = rewrite ? current : staged;
+    const iterator = rows.entries();
+    let remaining = rows.size;
+    while (remaining > 0) {
+      const frame = [];
+      while (frame.length < Math.min(512, remaining)) {
+        const step = iterator.next();
+        if (step.done) break;
+        frame.push(step.value);
+      }
+      if (!frame.length) break;
+      transaction(() => persist(frame));
+      for (const [asset] of frame) staged.delete(asset);
+      remaining -= frame.length;
+      yield;
+    }
+    if (!staged.size) queued.delete(1);
+    if (rewrite) {
+      while (through !== null && transaction(() => retire.run(through).changes)) yield;
+      batches = 1;
+      started = performance.now();
+    } else batches++;
+  }
 
   function set(asset, next) {
     const old = current.has(asset) ? { rank: current.get(asset) } : rankOf.get(asset);
@@ -78,13 +113,14 @@ export function assetRanks({ writer, reader, transaction, inTransaction, onRollb
     if (!queued.get(1)) queued.set(1, true);
   }
 
-  return {
+  const accessor = {
     get: rank,
     set,
     materialize(maxRows = Infinity) {
-      if (inTransaction() || current.size > maxRows || (!current.size && !batches)) return;
+      if (inTransaction() || deferred.flushing || current.size > maxRows || (!current.size && !batches)) return;
       transaction(compact);
       clear();
     },
   };
+  return accessor;
 }

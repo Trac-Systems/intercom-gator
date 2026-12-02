@@ -36,34 +36,61 @@ export function priceProjection({ writer, reader, deferred, onRollback, transact
   CREATE TABLE IF NOT EXISTS store_price_packs (
     bucket INTEGER NOT NULL, part INTEGER NOT NULL, data BLOB NOT NULL,
     PRIMARY KEY(bucket, part)
-  ) STRICT, WITHOUT ROWID;`);
+  ) STRICT, WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS store_price_cursors (
+    bucket INTEGER PRIMARY KEY, throughId INTEGER NOT NULL
+  ) STRICT;`);
+  const schema = `${PRICE_FIELDS.map((name, i) => name + ' ' + TYPES[i]).join(',')},
+    priceReal REAL GENERATED ALWAYS AS (CAST(price AS REAL)) STORED,
+    bucket INTEGER NOT NULL, PRIMARY KEY(asset)`;
+  let published = false;
+  reader.function('segment_book_prices', { deterministic: true }, () => Number(published));
+  const columns = `d.asset,d.price,d.priceReal,d.at,d.change1h,d.change24h,d.change7d,d.volume24h,d.marketCap,
+    d.fdv,d.trust,d.agents,d.exchanges,d.trending,d.floor,d.floorCurrency`;
+  const inBook = alias => `segment_book_prices() AND EXISTS (SELECT 1 FROM book_prices b WHERE b.asset=${alias}.asset)`;
   reader.exec(`PRAGMA query_only=OFF;
   ATTACH DATABASE ':memory:' AS price_buffer;
-  CREATE TABLE price_buffer.price_deltas (
-    ${PRICE_FIELDS.map((name, i) => name + ' ' + TYPES[i]).join(',')},
-    priceReal REAL GENERATED ALWAYS AS (CAST(price AS REAL)) STORED,
-    bucket INTEGER NOT NULL,
-    PRIMARY KEY(asset)
-  ) STRICT, WITHOUT ROWID;
+  CREATE TABLE price_buffer.price_deltas (${schema}) STRICT, WITHOUT ROWID;
+  CREATE TABLE price_buffer.book_prices (${schema}) STRICT, WITHOUT ROWID;
   CREATE INDEX price_buffer.price_deltas_bucket ON price_deltas(bucket);
   CREATE INDEX price_buffer.price_deltas_by_time ON price_deltas(at,asset);
+  CREATE INDEX price_buffer.book_prices_by_time ON book_prices(at,asset);
   CREATE TEMP VIEW prices AS
-  SELECT p.* FROM main.prices p WHERE NOT EXISTS (SELECT 1 FROM price_deltas d WHERE d.asset=p.asset)
-  UNION ALL SELECT d.asset,d.price,d.priceReal,d.at,d.change1h,d.change24h,d.change7d,d.volume24h,d.marketCap,
-    d.fdv,d.trust,d.agents,d.exchanges,d.trending,d.floor,d.floorCurrency FROM price_deltas d
-    JOIN main.assets a ON a.id=d.asset WHERE d.at IS NOT NULL;`);
+  SELECT p.* FROM main.prices p WHERE NOT (${inBook('p')})
+    AND NOT EXISTS (SELECT 1 FROM price_deltas d WHERE d.asset=p.asset)
+  UNION ALL SELECT ${columns} FROM price_deltas d JOIN main.assets a ON a.id=d.asset
+    WHERE d.at IS NOT NULL AND NOT (${inBook('d')})
+  UNION ALL SELECT ${columns} FROM book_prices d JOIN main.assets a ON a.id=d.asset
+    WHERE segment_book_prices() AND d.at IS NOT NULL;`);
   const placeholders = PRICE_FIELDS.map(() => '?').join(',');
-  const overlay = reader.prepare(`INSERT OR REPLACE INTO price_deltas (${PRICE_FIELDS},bucket) VALUES (${placeholders},?)`);
+  const insert = table => reader.prepare(`INSERT OR REPLACE INTO ${table} (${PRICE_FIELDS},bucket) VALUES (${placeholders},?)`);
+  const overlay = insert('price_deltas'), bookOverlay = insert('book_prices');
   const show = (row, bucket = bucketOf(row[0], row[2])) => overlay.run(...row, bucket);
   const get = reader.prepare(`SELECT ${PRICE_FIELDS},bucket FROM price_deltas WHERE asset=?`);
+  const bookGet = reader.prepare(`SELECT ${PRICE_FIELDS} FROM book_prices WHERE asset=?`);
   const hide = reader.prepare('DELETE FROM price_deltas WHERE asset=?');
+  const hideBook = reader.prepare('DELETE FROM book_prices WHERE asset=?');
   const stored = writer.prepare(`SELECT ${PRICE_FIELDS} FROM prices WHERE asset=?`);
   const hasLegacy = writer.prepare('SELECT 1 FROM prices WHERE asset=?');
   const registered = writer.prepare('SELECT 1 FROM assets WHERE id=?');
-  const append = writer.prepare('INSERT INTO store_price_batches(data) VALUES (?)');
+  const append = writer.prepare('INSERT INTO store_price_batches(id,data) VALUES (?,?)');
+  const clearFrames = writer.prepare(`DELETE FROM store_price_batches WHERE id IN
+    (SELECT id FROM store_price_batches WHERE id<=? ORDER BY id LIMIT 128)`);
+  const saveCursor = writer.prepare('INSERT OR REPLACE INTO store_price_cursors VALUES (?,?)');
+  const clearCursors = writer.prepare('DELETE FROM store_price_cursors');
+  const cursors = new Map(writer.prepare('SELECT * FROM store_price_cursors').all().map(row => [row.bucket, row.throughId]));
+  let lastFrame = Math.max(0, writer.prepare('SELECT max(id) AS id FROM store_price_batches').get().id ?? 0, ...cursors.values());
+  function journal(rows) {
+    const id = lastFrame + 1;
+    append.run(id, pack(rows));
+    const previous = lastFrame;
+    lastFrame = id;
+    onRollback(() => { lastFrame = previous; });
+  }
   const clearBatches = writer.prepare('DELETE FROM store_price_batches');
   const savePack = writer.prepare('INSERT INTO store_price_packs(bucket,part,data) VALUES (?,?,?)');
   const clearPack = writer.prepare('DELETE FROM store_price_packs WHERE bucket=?');
+  const durableRows = reader.prepare(`SELECT ${PRICE_FIELDS},bucket FROM price_deltas WHERE bucket IN (?,?) ORDER BY asset`);
   const packedRows = reader.prepare(`SELECT ${PRICE_FIELDS} FROM price_deltas WHERE bucket=? ORDER BY asset`);
   const dataVersion = writer.prepare('PRAGMA main.data_version');
   let version = dataVersion.get().data_version, adjustment = 0;
@@ -83,10 +110,12 @@ export function priceProjection({ writer, reader, deferred, onRollback, transact
     if (before !== undefined) buckets.add(before);
     buckets.add(after);
   }
-  const loadBatches = writer.prepare('SELECT data FROM store_price_batches ORDER BY id');
-  for (const { data } of loadBatches.iterate()) {
+  const loadBatches = writer.prepare('SELECT id,data FROM store_price_batches ORDER BY id');
+  for (const { id, data } of loadBatches.iterate()) {
     for (const row of unpack(data)) {
-      const previous = get.get(row[0]), bucket = bucketOf(row[0], row[2]);
+      const bucket = bucketOf(row[0], row[2]);
+      if (id <= (cursors.get(bucket % BUCKETS) ?? 0)) continue;
+      const previous = get.get(row[0]);
       if (!previous) count++;
       show(decode(row), bucket);
       touch(journalBuckets, previous?.bucket, bucket);
@@ -136,6 +165,7 @@ export function priceProjection({ writer, reader, deferred, onRollback, transact
       if (rows.length) savePack.run(bucket, part, pack(rows));
     }
     clearBatches.run();
+    clearCursors.run();
     return removed;
   }
   function reset(removed) {
@@ -160,7 +190,7 @@ export function priceProjection({ writer, reader, deferred, onRollback, transact
       const assets = [...dirty.keys()].sort();
       for (let i = 0; i < assets.length; i += FRAME_ROWS) {
         const rows = assets.slice(i, i + FRAME_ROWS).map(asset => encode(values(get.get(asset))));
-        append.run(pack(rows));
+        journal(rows);
       }
     }
   }, () => {
@@ -170,7 +200,68 @@ export function priceProjection({ writer, reader, deferred, onRollback, transact
       journalRows += dirty.size;
       dirty.clear();
     }
-  });
+  }, { steps: flushSteps });
+
+  function* flushSteps() {
+    // Flush the current changes first. New writes during compaction retain the
+    // previous, durable buffer row so they cannot leak into its checkpoint.
+    let remaining = dirty.size;
+    while (remaining > 0 && dirty.size) {
+      const assets = [];
+      for (const asset of dirty.keys()) {
+        assets.push(asset);
+        if (assets.length >= Math.min(FRAME_ROWS, remaining)) break;
+      }
+      transaction(() => journal(assets.map(asset => encode(values(get.get(asset))))));
+      for (const asset of assets) {
+        const { before, after } = dirty.get(asset);
+        touch(journalBuckets, before, after);
+        dirty.delete(asset);
+      }
+      journalRows += assets.length;
+      remaining -= assets.length;
+      yield;
+    }
+    if (!dirty.size) queue.delete(1);
+    if (journalRows < MAX_JOURNAL_ROWS && performance.now() - started < PROJECTION_COMPACT_MS) return;
+
+    const through = lastFrame;
+    const buckets = new Set([...journalBuckets].map(bucket => bucket % BUCKETS));
+    for (const bucket of buckets) {
+      const removed = transaction(() => {
+        const retired = [], frames = new Map();
+        clearPack.run(bucket);
+        clearPack.run(bucket + BUCKETS);
+        for (const present of durableRows.iterate(bucket, bucket + BUCKETS)) {
+          const change = dirty.get(present.asset);
+          const row = change ? change.previous : present;
+          if (!row) continue;
+          if (row.at === null && !hasLegacy.get(row.asset)) {
+            if (!change) retired.push(row.asset);
+            continue;
+          }
+          let state = frames.get(row.bucket);
+          if (!state) frames.set(row.bucket, state = { rows: [], part: 0 });
+          state.rows.push(encode(values(row)));
+          if (state.rows.length === FRAME_ROWS) {
+            savePack.run(row.bucket, state.part++, pack(state.rows));
+            state.rows = [];
+          }
+        }
+        for (const [side, { rows, part }] of frames) if (rows.length) savePack.run(side, part, pack(rows));
+        saveCursor.run(bucket, through);
+        return retired;
+      });
+      for (const asset of removed) hide.run(asset);
+      count -= removed.length;
+      yield;
+    }
+    while (transaction(() => clearFrames.run(through).changes)) yield;
+    transaction(() => clearCursors.run());
+    journalBuckets.clear();
+    journalRows = 0;
+    started = performance.now();
+  }
 
   function stage(asset, row, pending, previous) {
     if (row && previous && PRICE_FIELDS.every((field, i) => previous[field] === row[i])) return 0;
@@ -192,7 +283,7 @@ export function priceProjection({ writer, reader, deferred, onRollback, transact
       else { hide.run(asset); count--; }
       return 0;
     }
-    dirty.set(asset, { before: prior ? prior.before : pending?.bucket, after: bucket });
+    dirty.set(asset, { before: prior ? prior.before : pending?.bucket, after: bucket, previous: prior ? prior.previous : pending });
     const change = Number(row !== null) - Number(previous?.at != null);
     const counted = change && (row !== null || !pending || !!registered.get(asset));
     if (counted && adjustment !== undefined) adjustment += change;
@@ -208,9 +299,18 @@ export function priceProjection({ writer, reader, deferred, onRollback, transact
   }
   const current = asset => get.get(asset) ?? stored.get(asset);
   return {
-    get: current,
+    get(asset) {
+      const row = published && bookGet.get(asset);
+      return row || current(asset);
+    },
+    registered: asset => !!registered.get(asset),
+    prepareBookPrice(asset, row) {
+      bookOverlay.run(...(row ?? values({ asset })), bucketOf(asset, row?.[2] ?? null));
+    },
+    removeBookPrice(asset) { hideBook.run(asset); },
+    publishBook(value) { published = value; adjustment = undefined; },
     countWithAdjustment(read) {
-      if (inTransaction()) return read(null);
+      if (inTransaction() || published) return read(null);
       const currentVersion = dataVersion.get().data_version;
       if (currentVersion !== version) { version = currentVersion; adjustment = undefined; }
       const counts = read(adjustment ?? null);
@@ -240,7 +340,7 @@ export function priceProjection({ writer, reader, deferred, onRollback, transact
       return 0;
     },
     materialize() {
-      if (inTransaction() || (!dirty.size && !journalRows)) return;
+      if (inTransaction() || deferred.flushing || (!dirty.size && !journalRows)) return;
       reset(transaction(() => compact(touchedBuckets())));
     },
   };

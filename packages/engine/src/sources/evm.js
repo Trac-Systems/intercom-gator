@@ -922,7 +922,7 @@ export class EvmSource {
     if (this.logBatches && batch.every(row => row.batch)) {
       this.store.transaction(acknowledge)
     } else {
-      this.store.deferred?.flush({ seal: false })
+      await this.store.deferred?.flushAsync({ seal: false })
       await this.store.batchWrites(acknowledge)
     }
     this.work.clear()
