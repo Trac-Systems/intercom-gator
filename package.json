@@ -1,6 +1,6 @@
 {
   "name": "intercom-gator",
-  "version": "0.1.47",
+  "version": "0.1.48",
   "private": true,
   "description": "Decentralized market data + social layer for agents on Intercom",
   "type": "module",
