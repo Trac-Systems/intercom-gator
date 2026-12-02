@@ -4,6 +4,7 @@ import { decimal, integer, page } from './values.js';
 import { assetRanks } from './asset-ranks.js';
 import { marketProjection } from './market-projection.js';
 import { priceProjection } from './price-projection.js';
+import { writeSlices } from './work-slices.js';
 
 /** Shared limits for market lists, retention and book admission. All ages are milliseconds. */
 export const MARKET_POLICY = Object.freeze({
@@ -18,16 +19,23 @@ export const MARKET_POLICY = Object.freeze({
   unprovenTotal: 2000,
 });
 
+// The staged book overrides the deferred projection only after its publication.
+export const projectedPrice = (name, base = 'p', delta = 'd', book = 'b') =>
+  `(CASE WHEN ${book}.asset IS NOT NULL THEN ${book}.${name}
+    WHEN ${delta}.asset IS NOT NULL THEN ${delta}.${name} ELSE ${base}.${name} END)`;
+export const joinBookPrices = (asset, alias = 'b') =>
+  `LEFT JOIN price_buffer.book_prices ${alias} ON segment_book_prices() AND ${alias}.asset=${asset}`;
+
 /** @param {import('./database.js').StoreDatabase} db */
 export function marketAccessors(db) {
   const { writer, reader, transaction, inTransaction, evidence, deferred } = db;
   const ranks = assetRanks(db);
   // Join the indexed inputs directly. A LEFT JOIN on the union view would
   // materialize every price even for a single-asset lookup.
-  const priceColumn = name => deferred ? `(CASE WHEN d.asset IS NULL THEN p.${name} ELSE d.${name} END)` : 'p.' + name;
+  const priceColumn = name => deferred ? projectedPrice(name) : 'p.' + name;
   const assetsAt = (time, candidates) => (candidates ? ` FROM (${candidates}) c CROSS JOIN main.assets a ON a.id=c.asset` :
     ' FROM main.assets a') + ` LEFT JOIN main.prices p ON p.asset=a.id
-    ${deferred ? 'LEFT JOIN price_buffer.price_deltas d ON d.asset=a.id' : ''}
+    ${deferred ? 'LEFT JOIN price_buffer.price_deltas d ON d.asset=a.id ' + joinBookPrices('a.id') : ''}
     LEFT JOIN store_market_list s ON s.asset=a.id CROSS JOIN (SELECT ${time} AS now) list_clock`;
   const joined = assetsAt('?');
   const sorts = {
@@ -57,6 +65,18 @@ export function marketAccessors(db) {
   const removePrice = writer.prepare('DELETE FROM prices WHERE asset=?');
   const removeNewerPrice = writer.prepare('DELETE FROM prices WHERE asset=? AND at>?');
   const clearMarketCap = writer.prepare('UPDATE prices SET marketCap=NULL WHERE asset=? AND marketCap IS NOT NULL');
+  const savePrice = writer.prepare(`INSERT INTO prices(asset,price,at,change1h,change24h,change7d,
+    volume24h,marketCap,fdv,trust,agents,exchanges,trending,floor,floorCurrency) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    ON CONFLICT(asset) DO UPDATE SET price=excluded.price, at=excluded.at, change1h=excluded.change1h,
+    change24h=excluded.change24h, change7d=excluded.change7d, volume24h=excluded.volume24h,
+    marketCap=excluded.marketCap, fdv=excluded.fdv, trust=excluded.trust, agents=excluded.agents,
+    exchanges=excluded.exchanges, trending=excluded.trending, floor=excluded.floor,
+    floorCurrency=excluded.floorCurrency WHERE ${deferred ? '' : 'excluded.at >= prices.at AND'}
+      (price,at,change1h,change24h,change7d,volume24h,marketCap,fdv,trust,agents,exchanges,trending,floor,floorCurrency)
+      IS NOT (excluded.price,excluded.at,excluded.change1h,excluded.change24h,excluded.change7d,excluded.volume24h,
+        excluded.marketCap,excluded.fdv,excluded.trust,excluded.agents,excluded.exchanges,excluded.trending,
+        excluded.floor,excluded.floorCurrency)`);
+  if (deferred) snapshots = priceProjection(db, savePrice, removePrice);
   const activity = writer.prepare(`INSERT INTO store_market_list(asset,firstSeen,lastObserved) VALUES (:asset,:at,:at)
     ON CONFLICT(asset) DO UPDATE SET lastObserved=excluded.lastObserved,forgotten=0
     WHERE lastObserved IS NULL OR excluded.lastObserved>lastObserved`);
@@ -106,17 +126,20 @@ export function marketAccessors(db) {
     priceListeners.add(listener);
     return () => priceListeners.delete(listener);
   }
+  let book;
+  ranks.bookRank = asset => book?.published ? book.ranks.get(asset) : undefined;
+  const bookPrice = asset => book?.published && book.prices.get(asset);
   if (projected) {
-    reader.function('segment_visibility', (asset, saved) => projected.get(asset)?.visibility?.visibility ?? saved);
+    reader.function('segment_visibility', (asset, saved) => bookPrice(asset)?.visibility ?? projected.get(asset)?.visibility?.visibility ?? saved);
     const classifyStale = (asset, saved) => {
-      const pending = projected.get(asset)?.visibility;
+      const pending = bookPrice(asset) ?? projected.get(asset)?.visibility;
       return pending ? pending.staleSince : saved;
     };
     reader.function('segment_stale_since', classifyStale);
     writer.function('segment_stale_since', classifyStale);
     const activeAt = (asset, lastObserved) => {
       const pending = projected.get(asset);
-      return Math.max(pending?.activity ?? -1, pending?.visibility?.lastObserved ?? -1, lastObserved ?? -1);
+      return Math.max(bookPrice(asset)?.at ?? -1, pending?.activity ?? -1, pending?.visibility?.lastObserved ?? -1, lastObserved ?? -1);
     };
     reader.function('segment_market_active', (asset, lastObserved) => Number(activeAt(asset, lastObserved) > (lastObserved ?? -1)));
     writer.function('segment_market_activity', activeAt);
@@ -180,18 +203,6 @@ export function marketAccessors(db) {
     return update.run(...bindings, id, ...bindings).changes;
   }
   const link = writer.prepare('INSERT INTO asset_markets VALUES (?,?) ON CONFLICT DO NOTHING');
-  const savePrice = writer.prepare(`INSERT INTO prices(asset,price,at,change1h,change24h,change7d,
-    volume24h,marketCap,fdv,trust,agents,exchanges,trending,floor,floorCurrency) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-    ON CONFLICT(asset) DO UPDATE SET price=excluded.price, at=excluded.at, change1h=excluded.change1h,
-    change24h=excluded.change24h, change7d=excluded.change7d, volume24h=excluded.volume24h,
-    marketCap=excluded.marketCap, fdv=excluded.fdv, trust=excluded.trust, agents=excluded.agents,
-    exchanges=excluded.exchanges, trending=excluded.trending, floor=excluded.floor,
-    floorCurrency=excluded.floorCurrency WHERE ${deferred ? '' : 'excluded.at >= prices.at AND'}
-      (price,at,change1h,change24h,change7d,volume24h,marketCap,fdv,trust,agents,exchanges,trending,floor,floorCurrency)
-      IS NOT (excluded.price,excluded.at,excluded.change1h,excluded.change24h,excluded.change7d,excluded.volume24h,
-        excluded.marketCap,excluded.fdv,excluded.trust,excluded.agents,excluded.exchanges,excluded.trending,
-        excluded.floor,excluded.floorCurrency)`);
-  if (deferred) snapshots = priceProjection(db, savePrice, removePrice);
   const asset = reader.prepare('SELECT ' + columns + joined + ' WHERE a.id = ?');
   const view = writer.prepare('UPDATE assets SET views = views + 1 WHERE id = ?');
   const market = reader.prepare('SELECT * FROM markets WHERE id = ?');
@@ -223,23 +234,27 @@ export function marketAccessors(db) {
     return options.include === 'hidden' || ['watch', 'nfts'].includes(options.tab) ? '' : ` AND ${visibility}='live'`;
   }
   const recent = `SELECT asset FROM main.prices WHERE at>=?-${MARKET_POLICY.maxPriceAge}` + (deferred ?
-    ` UNION SELECT asset FROM price_buffer.price_deltas WHERE at>=?-${MARKET_POLICY.maxPriceAge}` : '');
+    ` UNION SELECT asset FROM price_buffer.price_deltas WHERE at>=?-${MARKET_POLICY.maxPriceAge}
+      UNION SELECT asset FROM price_buffer.book_prices WHERE segment_book_prices() AND at>=?-${MARKET_POLICY.maxPriceAge}` : '');
   const recentAssets = assetsAt('?', recent);
   // Most rows on an established node are expired. Count the price b-tree and
   // subtract exceptions. Only recent prices need a visibility lookup per row.
+  const deltaCounts = `SELECT d.asset,d.at FROM price_buffer.price_deltas d WHERE NOT (
+    segment_book_prices() AND EXISTS (SELECT 1 FROM price_buffer.book_prices b WHERE b.asset=d.asset))
+    UNION ALL SELECT b.asset,b.at FROM price_buffer.book_prices b WHERE segment_book_prices()`;
   const defaultCounts = reader.prepare(`WITH excluded AS MATERIALIZED (
     SELECT id,0 AS forgotten FROM main.assets WHERE kind='nft'
     UNION ALL SELECT a.id,1 FROM store_market_list s INDEXED BY store_market_forgotten CROSS JOIN main.assets a ON a.id=s.asset
       WHERE s.forgotten<>0 AND a.kind='token' AND NOT ${retained}
   ), ${deferred ? `overlap AS MATERIALIZED (
-    SELECT coalesce(?, (SELECT count(d.at) - count(p.at) FROM price_buffer.price_deltas d
+    SELECT coalesce(?, (SELECT count(d.at) - count(p.at) FROM (${deltaCounts}) d
       JOIN main.assets a ON a.id=d.asset LEFT JOIN main.prices p ON p.asset=d.asset)) AS adjustment
   ), ` : ''}totals AS (
     SELECT (SELECT count(*) FROM main.assets WHERE kind='token') -
       (SELECT count(*) FROM excluded WHERE forgotten=1) AS assets,
       (SELECT count(*) FROM main.prices) ${deferred ? '+ (SELECT adjustment FROM overlap)' : ''} - (
         SELECT count(${atPrice}) FROM excluded x LEFT JOIN main.prices p ON p.asset=x.id
-        ${deferred ? 'LEFT JOIN price_buffer.price_deltas d ON d.asset=x.id' : ''}
+        ${deferred ? 'LEFT JOIN price_buffer.price_deltas d ON d.asset=x.id ' + joinBookPrices('x.id') : ''}
       ) AS priced
   ), states AS (
     SELECT ${visibility} AS state,count(*) AS n ${recentAssets}
@@ -294,17 +309,22 @@ export function marketAccessors(db) {
     // Both layers can admit a recent price. The ordinary visibility check
     // still arbitrates a projected replacement or tombstone.
     const source = visible ? recentAssets : joined;
-    const times = visible ? (deferred ? [now, now, now] : [now, now]) : [now];
+    const times = visible ? (deferred ? [now, now, now, now] : [now, now]) : [now];
     return reader.prepare('SELECT ' + columns + source + filter + visible + ' ORDER BY ' +
       (sort === 'rank' ? effectiveRank : sorts[sort]) + ' ' + order +
       ' NULLS LAST, a.id LIMIT ? OFFSET ?').all(...times, ...params, ...page(options));
   }
 
-  function writePrice({ asset, price, at, change1h = null, change24h = null, change7d = null,
+  function priceValues({ asset, price, at, change1h = null, change24h = null, change7d = null,
     volume24h = null, marketCap = null, fdv = null, trust = null, agents = null, exchanges = null, trending = null,
-    floor = null, floorCurrency = null, visibility = 'unconfirmed', staleSince = null }, replace) {
-    const row = [asset, decimal(price), integer(at, 'at'), change1h, change24h, change7d,
+    floor = null, floorCurrency = null }) {
+    return [asset, decimal(price), integer(at, 'at'), change1h, change24h, change7d,
       volume24h, marketCap, fdv, trust, agents, exchanges, trending, floor === null ? null : decimal(floor, 'floor'), floorCurrency];
+  }
+  function writePrice(entry, replace) {
+    const { asset, at, visibility = 'unconfirmed', staleSince = null } = entry;
+    foldBookPrice(asset);
+    const row = priceValues(entry);
     if (replace && !snapshots) removeNewerPrice.run(asset, at);
     if (projected) {
       let { changes, at: priceAt } = snapshots.save(row, replace);
@@ -326,6 +346,70 @@ export function marketAccessors(db) {
     const changes = savePrice.run(...row).changes;
     const classified = saveVisibility.run({ asset, at, lastObserved: at, visibility, staleSince }).changes;
     return changes || classified;
+  }
+
+  function removeCurrentPrice(asset) {
+    foldBookPrice(asset);
+    if (!snapshots) return removePrice.run(asset).changes;
+    const changed = snapshots.remove(asset);
+    if (changed) priceChanged(asset);
+    return changed;
+  }
+
+  function foldBookPrice(asset) {
+    if (!book?.published || !book.prices.has(asset)) return;
+    const entry = book.prices.get(asset);
+    book.prices.delete(asset);
+    snapshots.removeBookPrice(asset);
+    db.onRollback(() => {
+      book.prices.set(asset, entry);
+      snapshots.prepareBookPrice(asset, entry && priceValues(entry));
+    });
+    if (!entry) removeCurrentPrice(asset);
+    else if (snapshots.registered(asset)) writePrice(entry, true);
+  }
+
+  function foldBookRank(asset) {
+    if (!book?.published || !book.ranks.has(asset)) return;
+    const rank = book.ranks.get(asset);
+    book.ranks.delete(asset);
+    db.onRollback(() => book.ranks.set(asset, rank));
+    ranks.set(asset, rank);
+  }
+
+  // Stage validated prices and ranks privately. A single publication flag exposes
+  // a complete rebuild. Subsequent transactions fold it into the usual journals;
+  // an independent write first folds its own asset, so it always wins in order.
+  function stageBook() {
+    if (book) throw new Error('A price book is already staged');
+    const prices = new Map(), pendingRanks = new Map();
+    const staged = book = { published: false, prices, ranks: pendingRanks };
+    return {
+      price(asset, entry) {
+        snapshots.prepareBookPrice(asset, entry && priceValues(entry));
+        prices.set(asset, entry);
+      },
+      unprice(asset) {
+        if (prices.delete(asset)) snapshots.removeBookPrice(asset);
+      },
+      rank(asset, rank) { pendingRanks.set(asset, rank); },
+      unrank(asset) { pendingRanks.delete(asset); },
+      publish() {
+        staged.published = true;
+        snapshots.publishBook(true);
+      },
+      *finish() {
+        if (book !== staged) return;
+        if (staged.published) {
+          yield* writeSlices(prices.keys(), transaction, foldBookPrice);
+          yield* writeSlices(pendingRanks.keys(), transaction, foldBookRank);
+        } else {
+          yield* writeSlices(prices.keys(), transaction, asset => snapshots.removeBookPrice(asset));
+        }
+        snapshots.publishBook(false);
+        book = undefined;
+      },
+    };
   }
 
   return {
@@ -369,11 +453,42 @@ export function marketAccessors(db) {
       const cutoff = Number(saved.value);
       return rows.filter(row => member.get(row.asset)?.kept ?? row.firstSeen > cutoff);
     },
+    *scanMarketRows(options = {}) {
+      const { filter, params } = selection(options);
+      // Seek into assets before looking up projected prices or applying tab
+      // filters. Even a tab with no matches advances by a bounded page.
+      const size = 256;
+      const scope = options.tab === 'watch' ? 'SELECT asset AS id FROM main.watchlist' : 'SELECT id FROM main.assets';
+      const page = scope + ' WHERE id>? ORDER BY id LIMIT ' + size;
+      const scan = reader.prepare(`WITH page AS MATERIALIZED (${page})
+        SELECT ${columns}, (${filter.slice(7)}) AS matches ${assetsAt('?', 'SELECT id AS asset FROM page')}
+        ORDER BY a.id`);
+      const now = options.now ?? clock();
+      let after = '';
+      for (;;) {
+        // Tab predicates appear in SELECT, before the placeholders in FROM.
+        const rows = scan.all(after, ...params, now);
+        for (const { matches, ...row } of rows) if (matches) yield row;
+        if (rows.length < size) break;
+        after = rows.at(-1).id;
+        yield;
+      }
+    },
+    *retainedDiscoverySteps(rows) {
+      const saved = forgetCutoff.get();
+      if (!saved) return rows;
+      const cutoff = Number(saved.value), kept = [];
+      for (const row of rows) {
+        if (member.get(row.asset)?.kept ?? row.firstSeen > cutoff) kept.push(row);
+        yield;
+      }
+      return kept;
+    },
     rankedAssetIds(options = {}, ids) {
       const { filter, params } = selection(options);
       const visible = visibleFilter(options), now = options.now ?? clock();
       const source = ids ? assetsAt('?', 'SELECT DISTINCT value AS asset FROM json_each(?)') : visible ? recentAssets : joined;
-      const input = ids ? [JSON.stringify([...ids]), now] : visible ? (deferred ? [now, now, now] : [now, now]) : [now];
+      const input = ids ? [JSON.stringify([...ids]), now] : visible ? (deferred ? [now, now, now, now] : [now, now]) : [now];
       return new Set(reader.prepare('SELECT a.id' + source + filter + visible)
         .all(...input, ...params).map(r => r.id));
     },
@@ -382,7 +497,7 @@ export function marketAccessors(db) {
       if (tab === 'all' && !categorized && chain == null && category == null && trust == null) {
         const now = options.now ?? clock();
         const { assets, priced, live, dust, unconfirmed } = snapshots ?
-          snapshots.countWithAdjustment(delta => defaultCounts.get(delta, now, now, now)) : defaultCounts.get(now, now);
+          snapshots.countWithAdjustment(delta => defaultCounts.get(delta, now, now, now, now)) : defaultCounts.get(now, now);
         return { total: options.include === 'hidden' ? assets : live,
           hidden: { stale: priced - live - dust - unconfirmed, unconfirmed: assets - priced + unconfirmed, dust } };
       }
@@ -402,13 +517,13 @@ export function marketAccessors(db) {
       const colon = typeof id === 'string' ? id.indexOf(':') : -1;
       if (colon < 1 || colon === id.length - 1) throw new TypeError('Expected chain:address asset id');
       assetWrite.run(id, id.slice(0, colon), id.slice(colon + 1), symbol, name, category, rank, kind);
-      if (deferred) ranks.set(id, rank);
+      if (deferred) { foldBookRank(id); ranks.set(id, rank); }
       if (tracking) register.run(id, clock());
     },
     getAsset: (id, now = clock()) => asset.get(now, id),
     recordView: id => view.run(id).changes,
     effectiveAssetRank: ranks.get,
-    setAssetRank: ranks.set,
+    setAssetRank(asset, rank) { foldBookRank(asset); return ranks.set(asset, rank); },
     flushAssetRanks: ranks.materialize,
     flushMarketProjection(maxRows) { projected?.materialize(maxRows); },
     upsertMarket({ id, kind, exchange = null, chain = null, base, quote, instrument = 'spot',
@@ -444,17 +559,17 @@ export function marketAccessors(db) {
       });
     },
     watchPriceChanges,
-    removePrice(asset) {
-      if (!snapshots) return removePrice.run(asset).changes;
-      const changed = snapshots.remove(asset);
-      if (changed) priceChanged(asset);
-      return changed;
-    },
+    removePrice: asset => inTransaction() ? removeCurrentPrice(asset) : transaction(() => removeCurrentPrice(asset)),
+    stageBook: deferred && stageBook,
     clearPriceMarketCap(asset) {
-      if (!snapshots) return clearMarketCap.run(asset).changes;
-      const changed = snapshots.clearMarketCap(asset);
-      if (changed) priceChanged(asset);
-      return changed;
+      const clear = () => {
+        foldBookPrice(asset);
+        if (!snapshots) return clearMarketCap.run(asset).changes;
+        const changed = snapshots.clearMarketCap(asset);
+        if (changed) priceChanged(asset);
+        return changed;
+      };
+      return inTransaction() ? clear() : transaction(clear);
     },
     flushPriceProjection() { snapshots?.materialize(); },
     getPrice: id => price.get(id),

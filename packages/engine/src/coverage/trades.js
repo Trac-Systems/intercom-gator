@@ -1,5 +1,5 @@
 import { setImmediate } from 'node:timers/promises'
-import { MARKET_POLICY } from '../../../store/src/markets.js'
+import { joinBookPrices, MARKET_POLICY, projectedPrice } from '../../../store/src/markets.js'
 import { POOL_PIN_LIMIT, poolRelevance, trackedPools } from './split.js'
 
 const MINUTE = 60_000
@@ -25,7 +25,7 @@ export class TradePoolPlan {
     Object.assign(this, { chain, limit, clock, pinLimit: POOL_PIN_LIMIT[profile] ?? POOL_PIN_LIMIT.normal })
     const db = store.reader
     // Read the effective price through the point indexes, without materializing the price projection.
-    const price = field => store.evidence ? `(CASE WHEN pd.asset IS NULL THEN px.${field} ELSE pd.${field} END)` : 'px.' + field
+    const price = field => store.evidence ? projectedPrice(field, 'px', 'pd', 'pb') : 'px.' + field
     // Apply the market and time bounds inside both branches of the segmented trade view.
     // An outer filter can make SQLite build an automatic index over the whole view on every page.
     const trades = table => `SELECT baseVolume FROM ${table} WHERE market=m.id AND at >= $tradeFrom`
@@ -42,7 +42,7 @@ export class TradePoolPlan {
         END AS turnoverUsd
       FROM page p LEFT JOIN engine_market_data d ON d.market='dex:'||p.chain||':'||p.pool AND d.fromHint=0
       LEFT JOIN markets m ON m.id=d.market LEFT JOIN main.prices px ON px.asset=m.base
-      ${store.evidence ? 'LEFT JOIN price_buffer.price_deltas pd ON pd.asset=m.base' : ''})
+      ${store.evidence ? 'LEFT JOIN price_buffer.price_deltas pd ON pd.asset=m.base ' + joinBookPrices('m.base', 'pb') : ''})
       SELECT *,max(coalesce(liquidity,0),coalesce(turnoverUsd,0)) * (1 + listed) AS score
       FROM candidates ORDER BY pool`)
     this.splitPage = db.prepare(`${page}

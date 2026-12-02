@@ -493,7 +493,9 @@ const AGGREGATE_STEP = 100
 export function* aggregateAssetsSteps(assets, markets, now, references = new Map(),
   { pinned, collisions, referencePrices, dayRatio, lenders, suspects } = {}) {
   const byBase = new Map(), byQuote = new Map()
+  let counted = 0
   for (const m of markets) {
+    if (++counted % AGGREGATE_STEP === 0) yield
     if (!byBase.has(m.base)) byBase.set(m.base, [])
     byBase.get(m.base).push(m)
     if (lenders?.has(m.quote)) {
@@ -547,7 +549,6 @@ export function* aggregateAssetsSteps(assets, markets, now, references = new Map
     if (result) paths.set(result, dependencies)
     return result
   }
-  let counted = 0
   const rounds = function* (first) {
     for (let depth = 0; depth < 4 && frontier.size; depth++) {
       frontier = new Map()
@@ -558,7 +559,10 @@ export function* aggregateAssetsSteps(assets, markets, now, references = new Map
         const result = asset && evaluate(asset, rates)
         if (result) frontier.set(id, result)
       }
-      for (const pair of frontier) rates.set(...pair)
+      for (const [id, value] of frontier) {
+        rates.set(id, value)
+        if (++counted % AGGREGATE_STEP === 0) yield
+      }
     }
   }
   yield* rounds(true)
