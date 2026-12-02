@@ -1,5 +1,6 @@
 import { decimal } from '../obs/index.js'
 import { formatUrl } from './http.js'
+import { MARKET_POLICY } from '../../../store/src/markets.js'
 
 /** Look up a specific Solana pool in the signed public directory, matching both mints. */
 export async function solanaPair(api, http, { chain, pool, dex, token0, token1 }) {
@@ -104,6 +105,11 @@ export function recordSolanaPools({ source, registry, publish, discover, clock, 
         liquidity: Number(p.liquidity) || null,
       }
       const exists = registry.markets.has('dex:' + chain + ':' + p.address)
+      // Passive directory walks list every pool down to dust (issue #2: ~120k pools, an ever-growing registry). A new
+      // pool whose directory depth is below the market floor is not registered; known pools, pools without a reported
+      // depth and pools looked up for a specific token (fromHint) are unaffected.
+      const depth = p.liquidity === null || p.liquidity === undefined || p.liquidity === '' ? NaN : Number(p.liquidity)
+      if (!exists && !fromHint && Number.isFinite(depth) && depth < MARKET_POLICY.minPoolLiquidityUsd) continue
       const market = registry.pool(discovery, { token0: p.a, token1: p.b }, fromHint)
       if (!market) continue
       if (!exists) discoveries.push(discovery)
