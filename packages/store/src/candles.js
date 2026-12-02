@@ -1,6 +1,7 @@
 import { gzipSync, gunzipSync } from 'node:zlib';
 import { compareDecimal, decimal, integer, page, timeRange } from './values.js';
 import { candlePacks } from './candle-packs.js';
+import { finishSteps, WRITE_SLICE_MS } from './work-slices.js';
 import { PROJECTION_COMPACT_BATCHES, PROJECTION_COMPACT_MS } from './deferred-writes.js';
 
 export const MINUTE = 60_000;
@@ -108,9 +109,13 @@ function candleOverlay(reader, packs) {
     ORDER BY c.ts DESC LIMIT 1`);
   const upsert = reader.prepare(`INSERT OR REPLACE INTO candle_buffer.deltas
     VALUES (:asset,:tf,:ts,:open,:high,:low,:close,:samples,:firstTs,:firstId,:lastTs,:lastId)`);
+  const pageKeys = reader.prepare(`SELECT asset,tf,ts FROM candle_buffer.deltas
+    WHERE (asset,tf,ts)>(?,?,?) ORDER BY asset,tf,ts LIMIT 1024`);
+  const assetKeys = reader.prepare('SELECT asset,tf,ts FROM candle_buffer.deltas WHERE asset=?');
   const drop = reader.prepare('DELETE FROM candle_buffer.deltas WHERE asset=? AND tf=? AND ts=?');
   return {
     show: row => upsert.run(row),
+    pageKeys, assetKeys,
     hide: row => drop.run(row.asset, row.tf, row.ts),
     list: args => (args.tf === '1h' ? hourly : list).all(args),
     closeBefore(args) {
@@ -136,21 +141,68 @@ function stagedCandles({ transaction, inTransaction, writer, reader, deferred, o
       ALTER TABLE store_candle_batches ADD COLUMN firstBucket INTEGER;
       ALTER TABLE store_candle_batches ADD COLUMN lastBucket INTEGER;`));
   }
+  if (!writer.prepare("SELECT 1 FROM pragma_table_info('store_candle_batches') WHERE name='generation'").get()) {
+    writer.exec('ALTER TABLE store_candle_batches ADD COLUMN generation INTEGER NOT NULL DEFAULT 0');
+  }
+  writer.exec(`CREATE TABLE IF NOT EXISTS store_candle_checkpoint (
+    id INTEGER PRIMARY KEY CHECK(id=1), generation INTEGER NOT NULL, throughId INTEGER NOT NULL
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS store_candle_folded (
+    asset TEXT NOT NULL, tf TEXT NOT NULL, ts INTEGER NOT NULL, throughId INTEGER NOT NULL,
+    PRIMARY KEY(asset,tf,ts)
+  ) STRICT, WITHOUT ROWID;`);
   const append = writer.prepare(`INSERT INTO store_candle_batches(clearAsset,data,tf,firstBucket,lastBucket)
     VALUES (?,?,?,?,?)`);
   const clearBatches = writer.prepare('DELETE FROM store_candle_batches');
   const countBatches = writer.prepare('SELECT count(*) AS n FROM store_candle_batches');
+  const appendCheckpoint = writer.prepare(`INSERT INTO store_candle_batches(id,clearAsset,data,tf,firstBucket,lastBucket,generation)
+    VALUES (?,?,?,?,?,?,?)`);
+  const publishCheckpoint = writer.prepare('INSERT OR REPLACE INTO store_candle_checkpoint VALUES (1,?,?)');
+  const eraseCheckpoint = writer.prepare('DELETE FROM store_candle_checkpoint');
+  const saveFolded = writer.prepare('INSERT OR REPLACE INTO store_candle_folded VALUES (?,?,?,?)');
+  const eraseFolded = writer.prepare('DELETE FROM store_candle_folded');
+  const retireFolded = writer.prepare(`DELETE FROM store_candle_folded WHERE (asset,tf,ts) IN
+    (SELECT asset,tf,ts FROM store_candle_folded ORDER BY asset,tf,ts LIMIT 512)`);
+  const retireBatches = writer.prepare(`DELETE FROM store_candle_batches WHERE id IN (SELECT id FROM store_candle_batches
+    WHERE (generation=0 AND id<=?) OR (generation<>0 AND generation<>?) ORDER BY id LIMIT 32)`);
+  const journalTail = writer.prepare('SELECT max(id) AS id FROM store_candle_batches');
+  const countJournal = writer.prepare('SELECT count(*) AS n FROM store_candle_batches WHERE generation=0 AND id>?');
   const ranges = writer.prepare(`SELECT tf,firstBucket,lastBucket FROM store_candle_batches
     WHERE data IS NOT NULL`);
   const clearClosed = writer.prepare('DELETE FROM store_candle_batches WHERE tf=? AND lastBucket<=?');
   const clearResets = writer.prepare(`DELETE FROM store_candle_batches WHERE clearAsset IS NOT NULL
     AND id < coalesce((SELECT min(id) FROM store_candle_batches WHERE data IS NOT NULL),9223372036854775807)`);
   const overlay = candleOverlay(reader, packs);
-  const views = new Map(), deltas = new Map();
+  const views = new Map();
+  let deltas = new Map(), deltaBase = new Map(), draining, frozen, work;
+  const folded = new Map(writer.prepare('SELECT asset,tf,ts,throughId FROM store_candle_folded').all()
+    .map(row => [barKey(row), row.throughId]));
+  const initial = writer.prepare('SELECT generation,throughId FROM store_candle_checkpoint').get();
+  let checkpoint = initial, checkpointing = !!initial || folded.size > 0;
+  let lastFrame = Math.max(initial?.throughId ?? 0, journalTail.get().id ?? 0);
   let batches = 0, started = performance.now(), newest = 0, compacted, nextSlice = null;
+
+  function journal(clearAsset, data, tf, first, last, generation = 0) {
+    const prior = lastFrame;
+    if (checkpointing) appendCheckpoint.run(++lastFrame, clearAsset, data, tf, first, last, generation);
+    else lastFrame = Number(append.run(clearAsset, data, tf, first, last).lastInsertRowid);
+    onRollback(() => { lastFrame = prior; });
+  }
+
+  function remember(key, row) {
+    if (!frozen || frozen.has(key)) return;
+    frozen.set(key, row);
+    onRollback(() => frozen?.delete(key));
+  }
+
+  function hide(row) {
+    views.delete(barKey(row));
+    overlay.hide(row);
+  }
 
   function project(row, tentative) {
     const key = barKey(row), old = views.get(key);
+    remember(key, old);
     if (!old && views.size >= MAX_BARS) throw new RangeError('Candle projection limit reached');
     const priorNewest = newest;
     newest = Math.max(newest, row.lastTs);
@@ -164,22 +216,32 @@ function stagedCandles({ transaction, inTransaction, writer, reader, deferred, o
     });
   }
   function remove(asset, tentative) {
-    for (const [key, row] of views) {
-      if (row.asset !== asset) continue;
-      views.delete(key);
-      overlay.hide(row);
+    const keys = overlay.assetKeys.all(asset);
+    for (const fields of keys) {
+      const key = barKey(fields), row = views.get(key);
+      remember(key, row);
+      hide(row);
       if (tentative) onRollback(() => { views.set(key, row); overlay.show(row); });
     }
+    return keys.length;
   }
 
-  const loadBatches = reader.prepare('SELECT clearAsset,data FROM store_candle_batches ORDER BY id');
-  for (const { clearAsset, data } of loadBatches.iterate()) {
-    if (clearAsset !== null) remove(clearAsset, false);
-    else {
-      for (const delta of JSON.parse(gunzipSync(data, { maxOutputLength: 32 * 1024 ** 2 }))) project(delta, false);
-      batches++;
+  const loadBatches = reader.prepare(`SELECT id,clearAsset,data FROM store_candle_batches
+    WHERE generation=? AND id>? ORDER BY id`);
+  function load(rows) {
+    for (const { id, clearAsset, data } of rows) {
+      if (clearAsset !== null) remove(clearAsset, false);
+      else {
+        for (const delta of JSON.parse(gunzipSync(data, { maxOutputLength: 32 * 1024 ** 2 }))) {
+          if (id > (folded.get(barKey(delta)) ?? 0)) project(delta, false);
+        }
+        batches++;
+      }
     }
   }
+  if (checkpoint) load(loadBatches.iterate(checkpoint.generation, 0));
+  batches = 0;
+  load(loadBatches.iterate(0, checkpoint?.throughId ?? 0));
 
   function appendBars(rows) {
     for (let i = 0; i < rows.length; i += CANDLE_FRAME_ROWS) {
@@ -190,7 +252,7 @@ function stagedCandles({ transaction, inTransaction, writer, reader, deferred, o
         first = Math.min(first, row.ts);
         last = Math.max(last, row.ts);
       }
-      append.run(null, gzipSync(JSON.stringify(frame), { level: 1 }), tf, first, last);
+      journal(null, gzipSync(JSON.stringify(frame), { level: 1 }), tf, first, last);
     }
   }
   function appendActive(cutoffs, rows = deltas.values()) {
@@ -203,6 +265,16 @@ function stagedCandles({ transaction, inTransaction, writer, reader, deferred, o
       rows.push(row);
     }
     for (const frame of active.values()) appendBars(frame);
+  }
+  function clearAll() {
+    clearBatches.run();
+    eraseCheckpoint.run();
+    eraseFolded.run();
+    const prior = { checkpoint, checkpointing, lastFrame };
+    checkpoint = undefined;
+    checkpointing = false;
+    lastFrame = 0;
+    onRollback(() => ({ checkpoint, checkpointing, lastFrame } = prior));
   }
   function compact(all, crowded = false) {
     const closed = [], imports = new Map();
@@ -255,12 +327,12 @@ function stagedCandles({ transaction, inTransaction, writer, reader, deferred, o
       closed.push(delta);
     }
     for (const [asset, bars] of imports) packs.append(asset, bars);
-    if (all) clearBatches.run();
+    if (all) clearAll();
     else if (rewrite) {
       // A high frame count can be repeated samples in a small number of open
       // bars. Keep their merged contributions durable without materializing
       // all of them into the candle B-tree.
-      clearBatches.run();
+      clearAll();
       appendActive(cutoffs, views.values());
     } else {
       for (const [tf, cutoff] of Object.entries(cutoffs)) clearClosed.run(tf, cutoff);
@@ -275,6 +347,7 @@ function stagedCandles({ transaction, inTransaction, writer, reader, deferred, o
       overlay.hide(row);
     }
     deltas.clear();
+    deltaBase.clear();
     batches = 0;
     started = performance.now();
     nextSlice = more ? started + CANDLE_COMPACT_GAP_MS : null;
@@ -292,34 +365,171 @@ function stagedCandles({ transaction, inTransaction, writer, reader, deferred, o
     onRollback(() => { compacted = undefined; });
   }, () => {
     if (compacted) { finish(compacted); compacted = undefined; }
-    else if (deltas.size) { deltas.clear(); batches++; }
+    else if (deltas.size) { deltas.clear(); deltaBase.clear(); batches++; }
+  }, {
+    steps: () => workSteps(),
+    beforeSync: () => { if (work) finishSteps(workSteps()); },
   });
 
   function materialize(maxRows = Infinity) {
-    if (inTransaction() || views.size > maxRows || !views.size && !countBatches.get().n) return;
+    if (inTransaction() || views.size > maxRows || !views.size && !countBatches.get().n || (work && maxRows !== Infinity)) return;
+    if (work) finishSteps(workSteps());
     finish(transaction(() => compact(true)));
+  }
+
+  function* appendSteps() {
+    const rows = draining = deltas, before = deltaBase;
+    deltas = new Map();
+    deltaBase = new Map();
+    try {
+      const periods = new Map();
+      let n = 0;
+      for (const row of rows.values()) {
+        const period = row.tf + ':' + row.ts;
+        let frame = periods.get(period);
+        if (!frame) periods.set(period, frame = []);
+        frame.push(row);
+        if (++n % 1024 === 0) yield;
+      }
+      for (const points of periods.values()) {
+        for (let i = 0; i < points.length; i += 1024) {
+          const frame = points.slice(i, i + 1024).filter(row => rows.get(barKey(row)) === row);
+          if (!frame.length) continue;
+          transaction(() => appendBars(frame));
+          for (const row of frame) rows.delete(barKey(row));
+          yield;
+        }
+      }
+    } finally {
+      // A failed append leaves its undurable deltas available to retry.
+      for (const [key, row] of rows) {
+        const newer = deltas.get(key);
+        deltas.set(key, newer ? combined(row, newer) : row);
+        deltaBase.set(key, before.get(key));
+      }
+      draining = undefined;
+    }
+  }
+
+  function* compactSteps(all, crowded) {
+    const limit = Object.fromEntries(Object.entries(FRAMES).map(([tf, width]) => [tf, newest - MINUTE - width]));
+    let oldest, more = false, n = 0;
+    const rewrite = all || crowded;
+    if (!all) {
+      for (const row of views.values()) {
+        if (++n % 1024 === 0) yield;
+        if (row.ts > limit[row.tf]) continue;
+        if (oldest && (oldest.tf !== row.tf || oldest.ts !== row.ts)) more = true;
+        if (!oldest || row.ts + FRAMES[row.tf] < oldest.ts + FRAMES[oldest.tf]) oldest = row;
+      }
+      if (!oldest && !crowded) return;
+    }
+    const through = lastFrame = Math.max(lastFrame, journalTail.get().id ?? 0);
+    const generation = through + 1;
+    checkpointing = true;
+    frozen = new Map(deltaBase);
+    try {
+      let after = ['', '', -1];
+      for (;;) {
+        const page = overlay.pageKeys.all(...after);
+        if (!page.length) break;
+        const { asset, tf, ts } = page.at(-1);
+        after = [asset, tf, ts];
+        let i = 0;
+        while (i < page.length) {
+          const closed = [], active = [], imports = new Map();
+          const deadline = performance.now() + WRITE_SLICE_MS;
+          transaction(() => {
+            for (; i < page.length; i++) {
+              const key = barKey(page[i]), current = views.get(key);
+              if (!current) continue;
+              const original = frozen.has(key) ? frozen.get(key) : current;
+              if (!original) continue;
+              if (original === current && (all || (current.tf === oldest?.tf && current.ts <= oldest.ts))) {
+                if (current.tf === '1h' && current.samples === 1 && current.firstTs === current.ts &&
+                    current.lastTs === current.ts + FRAMES['1h'] - 1) {
+                  let bars = imports.get(current.asset);
+                  if (!bars) imports.set(current.asset, bars = []);
+                  bars.push(current);
+                } else saveBar(current);
+                // On an interrupted checkpoint, skip this row when replaying the old frames.
+                saveFolded.run(current.asset, current.tf, current.ts, through);
+                closed.push(current);
+              } else if (rewrite) active.push(original);
+              if (closed.length >= 256 || performance.now() >= deadline) { i++; break; }
+            }
+            for (const [asset, bars] of imports) packs.append(asset, bars);
+            if (active.length) journal(null, gzipSync(JSON.stringify(active), { level: 1 }), null, null, null, generation);
+          });
+          for (const row of closed) hide(row);
+          yield;
+        }
+      }
+      if (rewrite) {
+        transaction(() => publishCheckpoint.run(generation, through));
+        checkpoint = { generation, throughId: through };
+      }
+    } finally { frozen = undefined; }
+    if (rewrite) {
+      while (transaction(() => retireBatches.run(through, generation).changes)) yield;
+      while (transaction(() => retireFolded.run().changes)) yield;
+    }
+    nextSlice = more ? performance.now() + CANDLE_COMPACT_GAP_MS : null;
+  }
+
+  function pressure() { return views.size >= MAX_BARS * 0.75; }
+  function crowded() { return countJournal.get(checkpoint?.throughId ?? 0).n >= MAX_JOURNAL_ROWS; }
+  function* flushSteps(force) {
+    if (deltas.size) { yield* appendSteps(); batches++; }
+    const full = pressure(), journalFull = crowded();
+    const time = performance.now();
+    const due = !force && (nextSlice === null ? batches >= PROJECTION_COMPACT_BATCHES || time - started >= PROJECTION_COMPACT_MS
+      : time >= nextSlice);
+    if (full || journalFull || due) {
+      yield* compactSteps(full, journalFull);
+      started = performance.now();
+      batches = 0;
+    }
+    if (!deltas.size) queued.delete(1);
+  }
+  function* workSteps(force = false) {
+    const cursor = work ??= flushSteps(force);
+    while (work === cursor) {
+      let step;
+      try { step = cursor.next(); }
+      catch (error) { work = undefined; throw error; }
+      if (step.done) { work = undefined; return; }
+      yield;
+    }
   }
 
   return {
     record(delta) {
       eachFrame(delta, row => {
         const key = barKey(row), old = deltas.get(key);
+        if (!old) deltaBase.set(key, views.get(key));
         deltas.set(key, combined(old, row));
-        onRollback(() => old ? deltas.set(key, old) : deltas.delete(key));
+        onRollback(() => {
+          if (old) deltas.set(key, old);
+          else { deltas.delete(key); deltaBase.delete(key); }
+        });
         project(row, true);
       });
       if (!queued.get(1)) queued.set(1, true);
     },
     remove(asset) {
-      let recorded = false;
-      for (const [key, row] of deltas) {
-        if (row.asset !== asset) continue;
+      for (const fields of overlay.assetKeys.all(asset)) {
+        const key = barKey(fields);
+        const row = deltas.get(key), base = deltaBase.get(key), pending = draining?.get(key);
         deltas.delete(key);
-        onRollback(() => deltas.set(key, row));
+        deltaBase.delete(key);
+        draining?.delete(key);
+        onRollback(() => {
+          if (row) { deltas.set(key, row); deltaBase.set(key, base); }
+          if (pending) draining.set(key, pending);
+        });
       }
-      for (const row of views.values()) if (row.asset === asset) { recorded = true; break; }
-      remove(asset, true);
-      if (recorded) append.run(asset, null, null, null, null);
+      if (remove(asset, true)) journal(asset, null, null, null, null);
     },
     has: row => views.has(barKey(row)),
     list: overlay.list,
@@ -330,9 +540,13 @@ function stagedCandles({ transaction, inTransaction, writer, reader, deferred, o
     },
     materialize,
     relieve() {
-      if (inTransaction()) return;
-      if (views.size >= MAX_BARS * 0.75) materialize();
-      else if (countBatches.get().n >= MAX_JOURNAL_ROWS) finish(transaction(() => compact(false, true)));
+      if (!inTransaction() && !work && (pressure() || crowded())) {
+        if (!queued.get(1)) queued.set(1, true);
+        deferred.requestFlush();
+      }
+    },
+    *relieveSteps() {
+      if (!inTransaction() && (work || pressure() || crowded())) yield* workSteps(true);
     },
   };
 }
@@ -427,7 +641,8 @@ export function candleAccessors(db) {
     },
     candleClose: staged?.closeBefore,
     flushCandleProjection(maxRows) { staged?.materialize(maxRows); },
-    relieveCandleProjection() { staged?.relieve(); },
+    relieveCandleProjection() { if (staged) finishSteps(staged.relieveSteps()); },
+    *relieveCandleSteps() { if (staged) yield* staged.relieveSteps(); },
     clearCandles(asset) {
       return transaction(() => {
         staged?.remove(asset);
