@@ -1,5 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { setImmediate } from 'node:timers/promises'
 import { MarketBook } from '../src/aggregate/book.js'
 import { collisionReport, SPLIT_REVIEW_MS } from '../src/aggregate/collisions.js'
 import { Registry } from '../src/registry/index.js'
@@ -20,16 +24,22 @@ const catalog = { assets: [dollar, meme, second, legacy, rai, weth],
     id, symbolMap: { LEGACY: legacy.id, ...(id === 'beta' && { INDEX: rai.id }) },
   })) }
 
-function fixture(t) {
-  const store = openStore({ file: ':memory:', migrations })
-  const node = { store, now: start }
+function fixture(t, segmented = false) {
+  const node = { now: start }
+  const dir = mkdtempSync(join(tmpdir(), 'gator-pricing-'))
+  const file = join(dir, 'gator.db')
+  const clock = () => node.now
+  t.after(() => {
+    try { node.book?.stop(); node.store?.close() } finally { rmSync(dir, { recursive: true, force: true }) }
+  })
   node.restart = () => {
     node.book?.stop()
-    node.registry = new Registry(store, catalog)
-    node.book = new MarketBook({ store, registry: node.registry, ownKey, clock: () => node.now })
+    node.store?.close()
+    node.store = openStore({ file, migrations, segmented, clock })
+    node.registry = new Registry(node.store, structuredClone(catalog))
+    node.book = new MarketBook({ store: node.store, registry: node.registry, ownKey, clock })
   }
   node.restart()
-  t.after(() => { node.book.stop(); store.close() })
   node.read = (a) => node.book.rebuildNow(node.now).get(a.id)
   node.observe = (id, price, volume, at = node.now) =>
     node.book.ingest(ownKey, [[id, String(price), String(volume), null, null, null, at]], true)
@@ -99,7 +109,7 @@ test('zero-turnover pools without depth stay out of an active price and a pool-o
   assert.equal(price.price, 1)
   assert.equal(price.why.pools, 1)
   assert.equal(price.why.exchanges, 2)
-  assert.deepEqual(price.why.excludedPools, { [thin]: 'no turnover or depth', [missing]: 'no turnover or depth' })
+  assert.deepEqual(price.why.excludedPools, { [thin]: 'no volume or usable depth', [missing]: 'no volume or usable depth' })
   assert.equal(n.book.snapshots.get(meme.id).price, 2)
 })
 
@@ -170,8 +180,8 @@ test('a quiet venue day stops a false 18% move and persistent disagreement clear
   assert.equal(n.read(dollar).change1h, null, 'the prior hour is gone from the in-memory history lookup too')
 })
 
-test('a renamed exchange ticker is quarantined immediately and detached only after fresh, repeated contract evidence', t => {
-  const n = fixture(t)
+test('a renamed exchange ticker is quarantined immediately and detached only after fresh, repeated contract evidence', async t => {
+  const n = fixture(t, true)
   const readPools = () => {
     n.cex('theta', weth, 2_000)
     n.pool('v2', legacy, weth, 0.992 / 2_000, { volume: 25_000, depth: 21_000 })
@@ -198,12 +208,26 @@ test('a renamed exchange ticker is quarantined immediately and detached only aft
   assert.equal(n.registry.splits.size, 0, 'old pool readings cannot confirm a split')
   readPools()
   n.read(legacy)
-  for (let i = 0; i < 12; i++) {
+  for (let i = 0; i < 11; i++) {
     n.now += 50_000
     readPools()
     readExchanges()
     n.read(legacy)
   }
+  n.now += 50_000
+  readPools()
+  readExchanges()
+  const before = n.book.snapshots
+  n.book.sliceMs = 0
+  n.book.rebuildSliced()
+  while (n.book.rebuilding) {
+    if (n.book.snapshots === before) {
+      assert.equal(n.store.getMarket('cex:alpha:LEGACY-USD').base, legacy.id)
+      assert.equal(n.store.getMarket('cex:alpha:SECOND-LEGACY').quote, legacy.id)
+    }
+    await setImmediate()
+  }
+  assert.equal(n.book.rebuildError, null)
   assert.equal(n.registry.splits.size, 7)
   assert.equal(n.registry.cex('alpha', 'LEGACY', 'USD').base, 'unresolved:alpha:LEGACY')
   assert.equal(n.store.getMarket('cex:alpha:SECOND-LEGACY').quote, 'unresolved:alpha:LEGACY')

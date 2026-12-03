@@ -3,12 +3,12 @@
  * ($65.40) and another on HTX, Gate, Bitrue, KuCoin, MEXC and WEEX ($0.0044). The registry binds a ticker that is
  * unique in the bundle to that one token on every venue, so both projects' markets land on the same asset.
  *
- * Detection (pure, per aggregation): an asset's usable markets are sorted by USD price and cut wherever two
+ * Large price-cluster splits: an asset's usable markets are sorted by USD price and cut wherever two
  * neighbours are more than SPLIT_FACTOR (10×) apart. Real moves do not do that between venues of one project inside
  * one target window (a 3× pump with lagging venues stays one cluster); separate projects are typically several
  * orders of magnitude apart. With more than one cluster one is kept:
  *  (a) the cluster carrying the asset's own price: a proven DEX pool of the token, a reference price read for its
- *      address, or a market pinned by the bundle `symbolMap` (bundle mappings always win over a split);
+ *      address, or a market pinned by the bundle `symbolMap`;
  *  (b) otherwise the cluster with more distinct venues (own/proven ones first, then all reporting venues);
  *  (c) otherwise the one with more USD turnover (each market valued at its own price);
  *  a full tie detaches nothing (the guard below then withholds the price).
@@ -16,11 +16,12 @@
  *
  * Detachment: a CEX venue label (`htx` + `RAIN`) whose markets all sit outside the kept cluster is excluded from the
  * asset's price, volume, trust and counts. A pair whose venue label also trades inside the kept cluster is a dead
- * or broken pair of the same project and is only left out of that aggregation. DEX pools and `symbolMap` markets
- * are never detached; they stay in the asset and the 10× guard (aggregate/index.js) withholds the USD price if
- * they still disagree. Fresh markets with own/proven
+ * or broken pair of the same project and is only left out of that aggregation. DEX pools and pinned markets
+ * keep their binding in this price-cluster check. The 10× guard (aggregate/index.js) withholds the USD price
+ * if they still disagree. Fresh markets with own/proven
  * evidence are detached durably by the registry (`unresolved:<venue>:<label>`, remembered with ratio and time) and
- * re-checked once a day.
+ * re-checked once a day. Active pools that identify a contract can also confirm a ticker reassignment below 10×,
+ * including a ticker pinned by the bundle.
  */
 export const SPLIT_FACTOR = 10
 export const SPLIT_REVIEW_MS = 86_400_000

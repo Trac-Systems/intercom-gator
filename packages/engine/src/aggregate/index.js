@@ -260,7 +260,7 @@ function summarize(asset, entries, now, { reference, pinned, collisions, dayRati
   if (current.length && used.length > 1 && used.some(e => e.proven && active(e))) {
     used = used.filter(e => {
       if (active(e)) return true
-      if (final) (excludedPools ??= {})[e.market.id] = 'no turnover or depth'
+      if (final) (excludedPools ??= {})[e.market.id] = 'no volume or usable depth'
       return false
     })
   }
@@ -548,7 +548,7 @@ function borrowRates(lenders, assets, context) {
 
 /**
  * Use a USD-anchored conversion graph. Each path visits an asset at most once.
- * options.pinned(market) marks bundle symbolMap markets (never detached); options.collisions (a Map) receives each
+ * options.pinned(market) identifies bundle symbolMap markets for the wide price-cluster check. options.collisions receives each
  * asset's split and guard diagnostics from the final pass; options.referencePrices (asset → USD) anchors splits
  * (default: the fresh references); options.lenders (deployment → signed sibling ids, `priceSiblings`) lets a quote
  * without a price of its own borrow its sibling's (borrowRates).
