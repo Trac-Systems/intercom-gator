@@ -2,7 +2,7 @@
   "spec": 1,
   "id": "intercom-gator",
   "name": "Gator",
-  "version": "0.1.58",
+  "version": "0.1.59",
   "description": "Your own market-data node: prices with trust evidence, pools, new tokens, risk flags and a signed feed.",
   "toolPrefix": "gator",
   "publisher": {
@@ -13,7 +13,7 @@
   "source": {
     "type": "github",
     "repo": "Trac-Systems/intercom-gator",
-    "tag": "v0.1.58",
+    "tag": "v0.1.59",
     "sha256": "TO_BE_FILLED_BY_REGISTRY_BUILD"
   },
   "runtime": {
