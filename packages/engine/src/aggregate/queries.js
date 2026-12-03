@@ -113,6 +113,9 @@ function derivativeAssets(registry, snapshots) {
 
 /** Sample-data shapes with explicit nulls for measurements the node hasn't seen. */
 const UNDER_COVERED_TTL_MS = 15_000
+// A book with more markets than this recounts in background slices and keeps serving the last count (owner node 12-03:
+// ~273k markets, a recount on nearly every AgentHub status poll because the market count changes all the time).
+const UNDER_COVERED_SYNC_MAX = 20_000
 
 export class Queries {
   constructor(engine) {
@@ -838,6 +841,21 @@ export class Queries {
           b.dexVolume24h - a.dexVolume24h || b.pools - a.pools || b.tokens - a.tokens || a.name.localeCompare(b.name)
       )
   }
+  *underCoveredSteps(now) {
+    const { registry, book, scheduler } = this.engine
+    let underCovered = registry.markets.size, n = 0
+    const items = registry.markets.size
+    const candidates = book.coverageCandidates?.(now) ?? registry.markets.keys()
+    for (const id of candidates) {
+      if (++n % 512 === 0) yield
+      const market = registry.markets.get(id)
+      if (!market) continue
+      const target = coverageTarget(registry.marketRank(market), scheduler.targets)
+      if (book.coverage(id, target.window, now) >= target.count) underCovered--
+    }
+    return { at: now, underCovered, items }
+  }
+
   network() {
     const { store, registry, book, clock, budget, scheduler, transport } = this.engine
     const now = clock(),
@@ -858,16 +876,14 @@ export class Queries {
     // Walking every market costs ~160 ms on a large node, and each open dashboard polls this (profile 11-30: 14% of the
     // main thread, dashboards slow to load). Book coverage itself only refreshes every 15 s, so count at most that often.
     let cached = this.underCoveredCache
-    if (!cached || now - cached.at >= UNDER_COVERED_TTL_MS || now < cached.at || cached.items !== registry.markets.size) {
-      let underCovered = registry.markets.size
-      const candidates = book.coverageCandidates?.(now) ?? registry.markets.keys()
-      for (const id of candidates) {
-        const market = registry.markets.get(id)
-        if (!market) continue
-        const target = coverageTarget(registry.marketRank(market), scheduler.targets)
-        if (book.coverage(id, target.window, now) >= target.count) underCovered--
-      }
-      cached = this.underCoveredCache = { at: now, underCovered, items: registry.markets.size }
+    const due = !cached || now - cached.at >= UNDER_COVERED_TTL_MS || now < cached.at
+    const inline = registry.markets.size <= (this.underCoveredSyncMax ?? UNDER_COVERED_SYNC_MAX)
+    if (!cached || inline && (due || cached.items !== registry.markets.size)) {
+      cached = this.underCoveredCache = finishSteps(this.underCoveredSteps(now))
+    } else if (due && !this.underCoveredRun) {
+      this.underCoveredRun = runSliced(this.underCoveredSteps(now))
+        .then(result => { this.underCoveredCache = result }, () => {})
+        .finally(() => { this.underCoveredRun = null })
     }
     const { underCovered } = cached
     return {
