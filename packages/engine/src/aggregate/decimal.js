@@ -27,10 +27,10 @@ function compare(a, b) {
   return delta < 0n ? -1 : delta > 0n ? 1 : 0
 }
 
-export function medianPrice(entries) {
+export function medianPrice(entries, averageMaxRatio = Infinity) {
   const items = entries
     .filter((e) => e.weight > 0 && Number.isFinite(e.weight))
-    .map((e) => ({ amount: fixed(e.value), weight: e.weight }))
+    .map((e) => ({ amount: fixed(e.value), value: Number(e.value), weight: e.weight }))
     .filter((e) => e.amount)
     .sort((a, b) => compare(a.amount, b.amount))
   if (!items.length) return null
@@ -40,7 +40,9 @@ export function medianPrice(entries) {
     weight += item.weight
     const a = item.amount
     if (weight === half && items[index + 1]) {
-      const b = items[index + 1].amount,
+      const next = items[index + 1]
+      if (next.value > item.value * averageMaxRatio) return render(a.coefficient, a.scale)
+      const b = next.amount,
         scale = Math.max(a.scale, b.scale)
       const sum = a.coefficient * 10n ** BigInt(scale - a.scale) + b.coefficient * 10n ** BigInt(scale - b.scale)
       return render(sum * 5n, scale + 1)

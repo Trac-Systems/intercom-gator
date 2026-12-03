@@ -36,7 +36,10 @@ export function marketViews(app, people) {
   function markets(id) {
     const outliers = new Map();
     const excluded = (asset, market) => {
-      if (!outliers.has(asset)) outliers.set(asset, new Set(engine.whyTrusted(asset)?.outliers ?? []));
+      if (!outliers.has(asset)) {
+        const why = engine.whyTrusted(asset);
+        outliers.set(asset, new Set([...(why?.outliers ?? []), ...Object.keys(why?.excludedPools ?? {})]));
+      }
       return outliers.get(asset).has(market);
     };
     return engine.assetMarkets(id).map(m => {
@@ -90,13 +93,16 @@ export function marketViews(app, people) {
     const sources = rows.filter(m => m.price != null && m.base === id).map(m => {
       const fx = m.quote === 'fiat:USD' ? 1 : engine.book.snapshots.get(m.quote)?.price;
       const usd = fx ? fx * m.price : null;
+      const excluded = w.excludedPools?.[m.id] ?? (w.outliers?.includes(m.id) ? 'outlier' : null);
       return { venue: m.venue, pair: m.pair, price: m.price, ageSec: m.updated,
-        deltaPct: usd && price?.priceReal ? (usd / price.priceReal - 1) * 100 : null,
-        ...(w.outliers?.includes(m.id) && { excluded: 'outlier' }) };
+        deltaPct: usd && price?.priceReal && excluded !== 'circular quote' ? (usd / price.priceReal - 1) * 100 : null,
+        ...(excluded && { excluded }) };
     }).sort((a, b) => !!a.excluded - !!b.excluded);
     const windows = [...new Set(rows.filter(m => m.windowMs).map(m => m.windowMs / 60_000))];
+    const note = w.heldExchangePrice ? 'Holding the last price agreed by exchanges' :
+      w.stale ? 'Stale observations' : w.sourceDisagreement ? 'Market prices disagree' : null;
     return { ...w, reporters: w.agents, state: price?.trust, window: windows.map(w => w + ' min').join(' / ') || null,
-      sources, spotCheck: spotCheck(id, rows), note: w.stale ? 'Stale observations' : null };
+      sources, spotCheck: spotCheck(id, rows), note };
   }
   function flags(values = {}) {
     const entries = Object.entries(values);

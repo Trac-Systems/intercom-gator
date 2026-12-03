@@ -24,6 +24,9 @@
  */
 export const SPLIT_FACTOR = 10
 export const SPLIT_REVIEW_MS = 86_400_000
+export const SOURCE_SPLIT_FACTOR = 2
+export const CONTRACT_SPLIT_REASON = 'contract pools'
+const CONTRACT_SPLIT_CONFIRM_MS = 600_000
 const GAP = Math.log(SPLIT_FACTOR) + 1e-9
 
 /** `cex:<venue>:<BASE>-<QUOTE>` → the venue and the venue's base label; null for DEX markets. */
@@ -32,6 +35,13 @@ export function venueLabel(market) {
   const [, venue, pair] = market.id.split(':')
   const label = pair?.split('-')[0]
   return venue && label ? { venue, label, key: venue + ':' + label } : null
+}
+
+export function venueQuoteLabel(market) {
+  if (market.kind !== 'cex') return null
+  const [, venue, pair] = market.id.split(':')
+  const quote = pair?.split('-')[1]
+  return venue && quote ? venue + ':' + quote : null
 }
 
 /** A quote's USD rate: 1 for USD, otherwise a priced, non-stale snapshot of the quote asset; null when unknown. */
@@ -55,6 +65,57 @@ export function marketUsdVolume(p, snapshots) {
   return rate == null || !(p.price > 0) ? null : p.baseVolume * p.price * rate
 }
 
+/** A coherent group of active pools identifies the contract independently of exchange labels. */
+export function splitContractMarkets(entries, { now, reference, hasDepth, liquidVolume }) {
+  if (entries.length < 2) return null
+  const exchanges = entries.filter(e => venueLabel(e.market) && e.proven)
+  if (!exchanges.length) return null
+  const pools = entries.filter(e => e.market.kind === 'dex' && e.proven && !e.suspect &&
+    (e.volume > 0 || hasDepth(e.market)))
+  if (!pools.length) return null
+  const low = Math.min(...pools.map(e => e.price)), high = Math.max(...pools.map(e => e.price))
+  const corroborated = reference >= low / 1.03 && reference <= high * 1.03
+  const liquid = pools.some(e => e.volume >= liquidVolume || hasDepth(e.market))
+  if (high > low * 1.03 || !liquid || (!corroborated && pools.length < 2)) return null
+  const disagrees = e => e.price < low / SOURCE_SPLIT_FACTOR || e.price > high * SOURCE_SPLIT_FACTOR
+  if (!exchanges.some(disagrees)) return null
+  const excluded = new Set(entries.filter(e => e.market.kind === 'cex' && disagrees(e)))
+  const keptLabels = new Set(entries.filter(e => !excluded.has(e)).map(e => venueLabel(e.market)?.key))
+  const detached = new Set(exchanges.filter(e => excluded.has(e) && !keptLabels.has(venueLabel(e.market).key)))
+  const kept = entries.filter(e => !excluded.has(e))
+  // The disk binding needs repeated live evidence from both sides. The price can use the pools right away.
+  const freshPools = pools.filter(e => now - e.market.at <= 3 * e.market.window && e.fxFresh !== false)
+  const poolAt = freshPools.length === pools.length ? Math.max(...freshPools.map(e => e.market.at)) : null
+  return { excluded, detached, poolAt,
+    kept: { reason: CONTRACT_SPLIT_REASON, venues: new Set(kept.map(e => e.market.exchange)).size,
+      markets: kept.map(e => e.market.id).sort(), supported: true } }
+}
+
+/** Repeated observations of the same exchange label and contract must support a lasting split. */
+export function confirmContractSplits(collisions, previous, known, now) {
+  const pending = new Map()
+  for (const [asset, record] of collisions) {
+    if (record.kept?.reason !== CONTRACT_SPLIT_REASON) continue
+    const groups = new Map()
+    for (const d of record.detached) {
+      if (known.get(d.key)?.asset === asset) continue
+      d.current = false
+      if (!d.confirmable || record.poolAt == null) continue
+      if (!groups.has(d.key)) groups.set(d.key, [])
+      groups.get(d.key).push(d)
+    }
+    for (const [label, rows] of groups) {
+      const key = label + '/' + asset, exchangeAt = Math.max(...rows.map(d => d.at))
+      const first = previous.get(key) ?? { since: now, exchangeAt, poolAt: record.poolAt }
+      pending.set(key, first)
+      if (now - first.since >= CONTRACT_SPLIT_CONFIRM_MS && exchangeAt > first.exchangeAt && record.poolAt > first.poolAt) {
+        for (const d of rows) d.current = true
+      }
+    }
+  }
+  return pending
+}
+
 const distance = (price, low, high) => Math.max(0, Math.log(low / price), Math.log(price / high))
 
 /** The cluster nearest to `price`, if it lies within SPLIT_FACTOR of it and no other cluster is as near. */
@@ -75,11 +136,14 @@ function nearest(clusters, price) {
  * two projects nor invent a cluster. Entries more than SPLIT_FACTOR from the kept cluster's turnover-weighted
  * centre are excluded. Returns null when nothing is excluded.
  * @param {Array<object>} entries
- * @param {{ reference?: number|null, pinned?: (market: object) => boolean, dexAnchor?: boolean }} [options]
+ * @param {{ reference?: number|null, pinned?: (market: object) => boolean, dexAnchor?: boolean,
+ *   poolAnchor?: (entry: object) => boolean }} [options]
  * `dexAnchor: false` for a native coin: its pools trade a wrapped token, and its exchange tickers are not ambiguous.
  * @returns {null | { excluded: Set<object>, detached: Set<object>, kept: object }}
  */
-export function splitCollisions(entries, { reference = null, pinned = () => false, dexAnchor = true } = {}) {
+export function splitCollisions(entries, { reference = null, pinned = () => false, dexAnchor = true,
+  poolAnchor = () => true } = {}) {
+  if (entries.length < 2 && !(reference > 0)) return null
   const valid = entries.filter(e => e.price > 0 && Number.isFinite(e.price))
   const anyProven = valid.some(e => e.proven)
   const voters = valid.filter(e => !anyProven || e.proven)
@@ -105,7 +169,7 @@ export function splitCollisions(entries, { reference = null, pinned = () => fals
   const described = clusters.map((voting, index) => {
     const real = voting.filter(e => !e.virtual)
     const anchorKind = voting.some(e => e.virtual) ? 'reference'
-      : dexAnchor && real.some(e => e.market.kind === 'dex') ? 'dex'
+      : dexAnchor && real.some(e => e.market.kind === 'dex' && poolAnchor(e)) ? 'dex'
         : real.some(e => pinned(e.market)) ? 'symbolMap' : null
     return {
       index, real, members: members[index], anchor: anchorKind,
@@ -174,10 +238,14 @@ function venueCentre(entries) {
 export function describeSplit(split, fresh, keptPrice) {
   return {
     kept: { ...split.kept, price: keptPrice },
+    ...(split.kept.reason === CONTRACT_SPLIT_REASON && { poolAt: split.poolAt }),
     detached: [...split.detached].map(e => {
       const { venue, label, key } = venueLabel(e.market)
       return { market: e.market.id, venue, label, key, price: e.price, ratio: keptPrice > 0 ? e.price / keptPrice : null,
-        volume: e.volume, proven: e.proven, current: fresh.has(e) }
+        volume: e.volume, proven: e.proven, current: fresh.has(e),
+        ...(split.kept.reason === CONTRACT_SPLIT_REASON && {
+          at: e.market.at, confirmable: fresh.has(e) && e.fxFresh !== false,
+        }) }
     }),
   }
 }

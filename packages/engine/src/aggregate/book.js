@@ -6,7 +6,7 @@ import { aggregateAssetsSteps, capSupply, marketMedian, totalCapCheck, weightedM
 import { decimal } from '../obs/index.js'
 import { coverageTarget, COVERAGE_WINDOWS } from '../scheduler/index.js'
 import { zeroTickerBook, marketHalts } from '../sources/cex.js'
-import { marketUsdVolume, quoteRate } from './collisions.js'
+import { confirmContractSplits, CONTRACT_SPLIT_REASON, marketUsdVolume, quoteRate } from './collisions.js'
 import { volumeSuspects } from './volume-guard.js'
 import { evidenceComparisons } from './evidence-comparisons.js'
 import { PersistedBookPrices } from './persisted-prices.js'
@@ -226,6 +226,8 @@ export class MarketBook {
     this.checkLog = new Map()
     this.historyBreaks = new Map()
     this.historyResets = new Map()
+    this.exchangePrices = new Map()
+    this.pendingContractSplits = new Map()
     const history = !store.candleClose && db.prepare(`SELECT CASE WHEN lastTs<=? THEN close ELSE open END AS close FROM candles
       WHERE asset=? AND tf=? AND firstTs<=? AND ts BETWEEN ? AND ? ORDER BY ts DESC LIMIT 1`)
     this.history = store.candleClose ?? (({ asset, tf, at, from, to }) => history.get(at, asset, tf, at, from, to - 1))
@@ -239,6 +241,7 @@ export class MarketBook {
     this.sliceMs = SLICE_MS
     this.poolDepths = db.prepare(`SELECT m.base,m.quote,p.liquidity FROM pools p
       JOIN markets m ON m.id='dex:'||p.chain||':'||p.pool WHERE p.liquidity IS NOT NULL`)
+    this.pricingPoolDepth = db.prepare('SELECT liquidity FROM pools WHERE chain=? AND pool=?')
     // Filter by the assets being classified before probing the pool index.
     // A large restored database can hold far more pools than current USD prices.
     const separator = "instr(substr(m.id,5),':')"
@@ -693,7 +696,7 @@ export class MarketBook {
       supported.add(m.base)
       // The aggregate's fresh-source count expires at one target window. A supported quote
       // with zero measured turnover can still establish the price until that market goes stale.
-      if (!(m.usdVolume ?? m.baseVolume) && !(fx?.why.spreadPct > 3)) {
+      if (!(m.usdVolume ?? m.baseVolume) && !((fx?.why.alignedSpreadPct ?? fx?.why.spreadPct) > 3)) {
         const usd = m.price * (fx?.price ?? 1)
         const range = zeroTurnover.get(m.base) ?? [usd, usd]
         zeroTurnover.set(m.base, [Math.min(range[0], usd), Math.max(range[1], usd)])
@@ -855,11 +858,12 @@ export class MarketBook {
     if (sliced) this.dirty = false
     this.haltRevision = this.registry.haltRevision
     const referencePrices = this.registry.referencePrices(now)
-    const review = this.registry.reviewSplits(now, referencePrices)
+    const review = this.registry.reviewSplits(now, referencePrices, this.snapshots, this.marketPrices)
     const reviewMarkets = new Map()
     for (const [key, base] of review) {
       if (!base) continue
-      for (const market of this.registry.splitMarkets(key, base, reviewMarkets)) reviewMarkets.set(market.id, market)
+      const contract = this.registry.splits.get(key)?.reason === CONTRACT_SPLIT_REASON
+      for (const market of this.registry.splitMarkets(key, base, reviewMarkets, contract)) reviewMarkets.set(market.id, market)
     }
     const prices = new Map()
     const followed = new Map()
@@ -946,9 +950,24 @@ export class MarketBook {
     const collisions = new Map()
     const suspects = this.guardVolumes(prices)
     if (late()) { busy += performance.now() - mark; yield; mark = performance.now() }
+    const knownContractSplits = new Set(), exchangePrices = new Map(), measuredDepth = new Map()
+    for (const [key, split] of this.registry.splits) {
+      if (split.reason === CONTRACT_SPLIT_REASON && !review.has(key)) knownContractSplits.add(split.asset)
+    }
+    const hasDepth = market => {
+      if (market.kind !== 'dex') return false
+      if (!measuredDepth.has(market.id)) {
+        const [, chain, pool] = market.id.split(':', 3)
+        const depth = this.pricingPoolDepth.get(chain, pool)?.liquidity ?? 0
+        measuredDepth.set(market.id, depth >= MARKET_POLICY.minPoolLiquidityUsd)
+      }
+      return measuredDepth.get(market.id)
+    }
     const next = yield* finish(aggregateAssetsSteps(this.registry.assets, prices.values(), now, anchors,
       { pinned: m => this.registry.mapped(m), collisions, referencePrices, dayRatio: m => this.dayRatio(m, now),
-        lenders: this.siblings, suspects }))
+        lenders: this.siblings, suspects, hasDepth, previousExchanges: this.exchangePrices, exchangePrices,
+        knownContractSplits }))
+    const pendingContractSplits = confirmContractSplits(collisions, this.pendingContractSplits, this.registry.splits, now)
     // Candle lookups for the change figures read only history written by earlier rebuilds: done before the last slice.
     const changes = [['change1h', 3600000, '1m', 120000], ['change24h', DAY, '1h', 7200000],
       ['change7d', 7 * DAY, '1h', 7200000]].map(([field, offset, tf, tolerance]) => {
@@ -974,6 +993,11 @@ export class MarketBook {
       if (late()) { busy += performance.now() - mark; yield; mark = performance.now() }
       const day = result.dayRatio
       delete result.dayRatio
+      if (result.why.heldExchangePrice) {
+        result.change1h = result.change24h = result.change7d = result.trending = null
+        this.historyBreaks.delete(result.asset)
+        continue
+      }
       const old = history(result.asset, true)
       changes.forEach(({ field }, i) => {
         result[field] = old[i] && +old[i].close > 0 ? (result.price / +old[i].close - 1) * 100 : null
@@ -1193,6 +1217,8 @@ export class MarketBook {
       this.marketPrices = prices
       this.volumeSuspects = suspects
       this.collisions = collisions
+      this.exchangePrices = exchangePrices
+      this.pendingContractSplits = pendingContractSplits
       this.snapshots = next
       this.persistedPrices.publication.at = now
       this.refreshed = this.clock()

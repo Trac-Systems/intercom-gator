@@ -1,6 +1,8 @@
 import { medianPrice, multiplyPrice } from './decimal.js'
 import { coverageTarget } from '../scheduler/index.js'
-import { describeSplit, splitCollisions, SPLIT_FACTOR } from './collisions.js'
+import { describeSplit, splitCollisions, splitContractMarkets, SOURCE_SPLIT_FACTOR, SPLIT_FACTOR,
+  venueLabel, venueQuoteLabel } from './collisions.js'
+import { MARKET_POLICY } from '../../../store/src/markets.js'
 import { HYPEREVM_FULL_SUPPLY } from '../sources/supply-hyperliquid.js'
 
 // A cap from the total supply (no circulating figure) must be one the market can carry: at most this multiple of the
@@ -210,17 +212,66 @@ function outliers(used, weights, price, pinned = () => false) {
   return out.size && agree.size >= 2 && agree.size >= 2 * outSources.size && agreeing * 3 >= total * 2 ? out : null
 }
 
-function summarize(asset, entries, now, { reference, pinned, collisions, dayRatio } = {}) {
-  const current = entries.filter((e) => now - e.market.at <= 3 * e.market.window && !e.fxStale)
+/** Agreeing exchanges, counted once each. Keep their USD price through a temporary feed gap. */
+function exchangeConsensus(entries) {
+  const exchanges = new Map()
+  for (const e of entries) {
+    if (e.market.kind !== 'cex' || !e.proven) continue
+    const prev = exchanges.get(e.market.exchange)
+    if (!prev || e.market.at > prev.market.at) exchanges.set(e.market.exchange, e)
+  }
+  if (exchanges.size < 2) return null
+  const quotes = [...exchanges.values()].sort((a, b) => a.price - b.price)
+  if (quotes.at(-1).price > quotes[0].price * 1.03) return null
+  return {
+    priceText: medianPrice(quotes.map(e => ({ value: e.priceText, weight: 1 }))),
+    at: Math.max(...quotes.map(e => Math.min(e.market.at, e.fxAt))),
+  }
+}
+
+function heldExchangePrice(asset, { priceText, at }, now) {
+  const price = Number(priceText), marketCap = totalCapCheck(asset, price * (capSupply(asset) ?? NaN), null)
+  return {
+    asset: asset.id, price, priceText, at, marketCap, fdv: asset.totalSupply == null ? null : price * asset.totalSupply,
+    volume24h: null, trust: 'red', agents: 0, exchanges: 0,
+    why: { agents: 0, provenAgents: 0, provenSources: 0, ownSources: 0, provenVolume24h: 0, exchanges: 0,
+      pools: 0, independentSources: 0, spreadPct: null, ageMs: Math.max(0, now - at), fresh: false, stale: true,
+      depegs: [], heldExchangePrice: true },
+  }
+}
+
+function summarize(asset, entries, now, { reference, pinned, collisions, dayRatio, hasDepth,
+  previousExchange, exchangePrices, knownContractSplit, setPath, recordContract, excludedPools, final }) {
+  const current = entries.filter(e => now - e.market.at <= 3 * e.market.window && !e.fxStale)
+  if (!current.some(e => e.exchangeFresh && e.proven)) {
+    const hold = previousExchange ?? (!knownContractSplit && exchangeConsensus(entries))
+    if (hold) {
+      exchangePrices?.set(asset.id, hold)
+      return heldExchangePrice(asset, hold, now)
+    }
+  }
+  if (!entries.length) return null
   const timely = current.length ? current : entries
   // A path through a quote asset whose own sources disagree by more than 3% (often a ticker collision on some
   // venue) adds no reliable information; use it only when nothing better exists.
   const reliable = timely.filter((e) => e.fxSpread <= 0.03 + 1e-12)
   let used = reliable.length ? reliable : timely
+  const active = e => e.market.kind !== 'dex' || e.volume > 0 || hasDepth(e.market)
+  if (current.length && used.length > 1 && used.some(e => e.proven && active(e))) {
+    used = used.filter(e => {
+      if (active(e)) return true
+      if (final) (excludedPools ??= {})[e.market.id] = 'no turnover or depth'
+      return false
+    })
+  }
+  const contractAsset = asset.address !== 'native' && !asset.id.endsWith(':native')
+  const contract = contractAsset && current.length ?
+    splitContractMarkets(used, { now, reference, hasDepth, liquidVolume: MARKET_POLICY.minPoolLiquidityUsd }) : null
   // The same ticker can be another project on some venues (collisions.js): keep one price cluster.
   // A native coin's pools trade its wrapped token; they never outvote its exchanges (inverted wSOL pools once
   // detached all 39 SOL exchange markets).
-  const split = splitCollisions(used, { reference, pinned, dexAnchor: asset.address !== 'native' })
+  const split = contract || splitCollisions(used, { reference, pinned, dexAnchor: contractAsset,
+    poolAnchor: e => !e.suspect && (e.volume >= MARKET_POLICY.minPoolLiquidityUsd || hasDepth(e.market)) })
   if (split) used = used.filter((e) => !split.excluded.has(e))
   const weigh = () => {
     const totalVolume = used.reduce((sum, e) => sum + (e.suspect ? 0 : e.volume), 0)
@@ -233,7 +284,7 @@ function summarize(asset, entries, now, { reference, pinned, collisions, dayRati
     const weights = used.map(e => ({ value: e.priceText, proven: e.proven,
       weight: (e.proven && !supportedVolume) || !totalVolume ? 1 : weightOf(e) }))
     const capped = capUnproven(capVenues(used, weights))
-    return { totalVolume, capped, priceText: medianPrice(capped) }
+    return { totalVolume, capped, priceText: medianPrice(capped, SOURCE_SPLIT_FACTOR) }
   }
   let { totalVolume, capped, priceText } = weigh()
   const dropped = Number(priceText) > 0 ? outliers(used, capped, Number(priceText), pinned) : null
@@ -260,6 +311,8 @@ function summarize(asset, entries, now, { reference, pinned, collisions, dayRati
   let alignedSpread = 0,
     low = Infinity,
     high = 0,
+    usedLow = Infinity,
+    usedHigh = 0,
     provenLow = Infinity,
     provenHigh = 0,
     coreWeight = 0,
@@ -275,6 +328,10 @@ function summarize(asset, entries, now, { reference, pinned, collisions, dayRati
     else exchanges.add(market.exchange)
     const source = market.kind === 'dex' ? market.id : market.exchange
     sources.add(source)
+    if (capped[i].weight > 0) {
+      usedLow = Math.min(usedLow, usd)
+      usedHigh = Math.max(usedHigh, usd)
+    }
     // Trust is judged on the core markets; thin outlying tails are counted above but do not decide it.
     if (!core.has(entry)) continue
     const entryFresh = !(now - market.at > market.window || fxStale || fxFresh === false)
@@ -320,7 +377,8 @@ function summarize(asset, entries, now, { reference, pinned, collisions, dayRati
   const depegs = [...new Set([...core].flatMap((e) => e.depegs))].sort()
   // The venues' own 24 h move (last / open) over the core markets, weighted like the price; checks change24h.
   const days = dayRatio ? used.flatMap((e, i) => {
-    const ratio = core.has(e) ? dayRatio(e.market) : null
+    const ratio = core.has(e) && e.proven && !e.fxStale && !e.depegs.length && now - e.market.at <= 3 * e.market.window ?
+      dayRatio(e.market) : null
     return ratio > 0 ? [{ value: ratio, weight: capped[i].weight }] : []
   }) : []
   const stale = current.length === 0
@@ -329,10 +387,12 @@ function summarize(asset, entries, now, { reference, pinned, collisions, dayRati
   // or a small network can still verify a price). Unproven reports remain visible and disagreement can still lower
   // trust.
   const confirmed = (provenAgents.size >= 5 && provenSources.size >= 2) || ownSources.size >= 2
+  const wideSplit = guardHigh > guardLow * SOURCE_SPLIT_FACTOR
+  const contractSplit = !!(contract || knownContractSplit)
   const trust =
-    stale || alignedSpread > 0.03 + 1e-12
+    stale || wideSplit || alignedSpread > 0.03 + 1e-12
       ? 'red'
-      : confirmed && alignedSpread <= 0.01 + 1e-12 && !depegs.length
+      : confirmed && !contractSplit && alignedSpread <= 0.01 + 1e-12 && !depegs.length
         ? 'green'
         : 'yellow'
   // A cap is shown only for a price the node can stand behind: green, or yellow with two independent sources, the
@@ -340,6 +400,11 @@ function summarize(asset, entries, now, { reference, pinned, collisions, dayRati
   // $109B) otherwise ranked a token third. The price and its caveat stay visible; a stale asset keeps its last cap.
   const capVisible = stale || trust === 'green' ||
     (trust === 'yellow' && (sources.size >= 2 || pools.size > 0 || asset.address === 'native' || !!asset.stable))
+  for (const e of contract?.excluded ?? []) {
+    if (!e.proven) continue
+    usedLow = Math.min(usedLow, e.price)
+    usedHigh = Math.max(usedHigh, e.price)
+  }
   const why = {
     agents: agents.size,
     provenAgents: provenAgents.size,
@@ -352,15 +417,17 @@ function summarize(asset, entries, now, { reference, pinned, collisions, dayRati
     exchanges: exchanges.size,
     pools: pools.size,
     independentSources: sources.size,
-    // The time-aligned spread that decided the colour.
-    spreadPct: alignedSpread * 100,
+    spreadPct: Math.max(alignedSpread, (usedHigh - usedLow) / price) * 100,
+    alignedSpreadPct: alignedSpread * 100,
     ageMs: Math.max(0, now - oldest),
     fresh,
     stale,
     depegs,
-    ...(dropped && { outliers: [...dropped].map((e) => e.market.id) }),
+    ...(wideSplit || contractSplit ? { sourceDisagreement: true } : {}),
+    ...((contract || dropped) && { outliers: [...(contract?.excluded ?? []), ...(dropped ?? [])].map(e => e.market.id) }),
+    ...(excludedPools && { excludedPools }),
   }
-  return {
+  const result = {
     asset: asset.id,
     price,
     priceText,
@@ -375,6 +442,12 @@ function summarize(asset, entries, now, { reference, pinned, collisions, dayRati
     fdv: asset.totalSupply == null || !capVisible ? null : price * asset.totalSupply,
     dayRatio: days.length ? weightedMedian(days) : null,
   }
+  const exchange = exchangePrices && !stale && !contract && exchangeConsensus(used.filter(e => e.exchangeFresh))
+  if (exchange) exchangePrices.set(asset.id, exchange)
+  else if (exchangePrices && previousExchange && !contractSplit) exchangePrices.set(asset.id, previousExchange)
+  setPath(result, used.filter((e, i) => core.has(e) && capped[i].weight > 0))
+  if (contract) recordContract?.(result, contract)
+  return result
 }
 
 // A chain deployment without a price of its own (BSC USDT, Base USDC: their pools price other tokens, nothing prices
@@ -432,6 +505,7 @@ function borrowedRate(token, id, lender) {
       pools: 0,
       independentSources: 0,
       spreadPct: lender.why.spreadPct,
+      alignedSpreadPct: lender.why.alignedSpreadPct,
       ageMs: lender.why.ageMs,
       fresh: lender.why.fresh,
       stale: false,
@@ -491,13 +565,22 @@ export function aggregateAssets(...args) {
  * run in between. Callers that cannot pause use aggregateAssets. */
 const AGGREGATE_STEP = 100
 export function* aggregateAssetsSteps(assets, markets, now, references = new Map(),
-  { pinned, collisions, referencePrices, dayRatio, lenders, suspects } = {}) {
-  const byBase = new Map(), byQuote = new Map()
+  { pinned = () => false, collisions, referencePrices, dayRatio, lenders, suspects, hasDepth = () => false,
+    previousExchanges, exchangePrices, knownContractSplits } = {}) {
+  const byBase = new Map(), byQuote = new Map(), quoteAssets = new Set(), poolBases = new Set(), poolsByQuote = new Map()
   let counted = 0
   for (const m of markets) {
     if (++counted % AGGREGATE_STEP === 0) yield
     if (!byBase.has(m.base)) byBase.set(m.base, [])
     byBase.get(m.base).push(m)
+    if (m.quote !== 'fiat:USD') quoteAssets.add(m.quote)
+    if (m.kind === 'dex') {
+      poolBases.add(m.base)
+      if (m.quote !== 'fiat:USD') {
+        if (!poolsByQuote.has(m.quote)) poolsByQuote.set(m.quote, [])
+        poolsByQuote.get(m.quote).push(m)
+      }
+    }
     if (lenders?.has(m.quote)) {
       if (!byQuote.has(m.quote)) byQuote.set(m.quote, [])
       byQuote.get(m.quote).push(m)
@@ -510,22 +593,43 @@ export function* aggregateAssetsSteps(assets, markets, now, references = new Map
   let frontier = new Map([['fiat:USD', fiat]])
   const rates = new Map([...references, ...frontier])
   const paths = new WeakMap()
-  const evaluate = (asset, available) => {
-    let entries, dependencies
+  const setPath = (result, used) => {
+    const path = new Set([result.asset])
+    for (const { market, rate } of used) {
+      path.add(market.quote)
+      if (market.kind === 'dex') path.add(market.id)
+      for (const id of paths.get(rate) ?? []) path.add(id)
+    }
+    paths.set(result, path)
+  }
+  const blockedQuotes = new Map()
+  const evaluate = (asset, { final = false, circularPools, recordContract } = {}) => {
+    const entries = []
+    let excludedPools
     for (const market of byBase.get(asset.id) ?? []) {
-      const rate = available.get(market.quote)
-      if (!rate || market.quote === asset.id || paths.get(rate)?.has(asset.id)) continue
+      const rate = rates.get(market.quote), path = rate && paths.get(rate)
+      if (!rate) continue
+      // Pool-derived references without their quote path are usable as display prices only.
+      const providers = rate.why.referenceProviders
+      if (providers?.length && providers.every(p => p === 'dexscreener')) continue
+      if (final && market.kind === 'cex' && blockedQuotes.get(market.quote)?.has(venueQuoteLabel(market))) continue
+      const circular = market.quote === asset.id || path?.has(asset.id)
+      if (market.kind === 'dex') {
+        if (circular || path?.has(market.id) || circularPools?.has(market.id)) {
+          if (final) (excludedPools ??= {})[market.id] = 'circular quote'
+          continue
+        }
+      } else if (circular) continue
       const priceText = multiplyPrice(market.priceText ?? market.price, rate.priceText ?? rate.price)
       const price = Number(priceText)
       if (!(price > 0) || !Number.isFinite(price)) continue
-      dependencies ??= new Set([asset.id])
-      dependencies.add(market.quote)
-      for (const id of paths.get(rate) ?? []) dependencies.add(id)
       const depegs = [...rate.why.depegs]
       if (assets.get(market.quote)?.stable && Math.abs(rate.price - 1) > 0.01) depegs.push(market.quote)
-      entries ??= []
+      const wideDisagreement = rate.trust === 'red' && rate.why.sourceDisagreement
+      const fxSpread = wideDisagreement ? rate.why.spreadPct : rate.why.alignedSpreadPct ?? rate.why.spreadPct
       entries.push({
         market,
+        rate,
         price,
         priceText,
         // The market's own USD price (market price × quote rate), never the asset's aggregate price.
@@ -535,19 +639,21 @@ export function* aggregateAssetsSteps(assets, markets, now, references = new Map
         fxAt: rate.at,
         fxStale: rate.why.stale,
         fxFresh: rate.why.fresh,
-        fxSpread: (rate.why.spreadPct ?? 0) / 100,
+        fxSpread: (fxSpread ?? 0) / 100,
+        exchangeFresh: market.kind === 'cex' && now - market.at <= market.window &&
+          !rate.why.stale && rate.why.fresh !== false,
         proven: market.provenAgents.length > 0 &&
           (rate === fiat || rate.why.provenSources > 0 || rate.why.referenceProviders?.length > 0),
         depegs,
       })
     }
-    collisions?.delete(asset.id)
-    const result = entries
-      ? summarize(asset, entries, now, {
-        reference: referencePrices?.get(asset.id) ?? references.get(asset.id)?.price, pinned, collisions, dayRatio })
-      : null
-    if (result) paths.set(result, dependencies)
-    return result
+    return summarize(asset, entries, now, {
+      reference: referencePrices?.get(asset.id) ?? references.get(asset.id)?.price, pinned, hasDepth, setPath,
+      previousExchange: previousExchanges?.get(asset.id), knownContractSplit: knownContractSplits?.has(asset.id),
+      collisions: final ? collisions : null, dayRatio: final ? dayRatio : null,
+      exchangePrices: final ? exchangePrices : null,
+      recordContract, excludedPools, final,
+    })
   }
   const rounds = function* (first) {
     for (let depth = 0; depth < 4 && frontier.size; depth++) {
@@ -556,7 +662,7 @@ export function* aggregateAssetsSteps(assets, markets, now, references = new Map
         if (++counted % AGGREGATE_STEP === 0) yield
         if (rates.has(id) && !(first && depth === 0 && references.has(id))) continue
         const asset = assets.get(id)
-        const result = asset && evaluate(asset, rates)
+        const result = asset && evaluate(asset)
         if (result) frontier.set(id, result)
       }
       for (const [id, value] of frontier) {
@@ -577,13 +683,61 @@ export function* aggregateAssetsSteps(assets, markets, now, references = new Map
     frontier = new Map(borrowed)
     yield* rounds(false)
   }
+  // A directly priced quote can acquire most of its weight from pools in the full book. Test the complete
+  // quote paths as well as the frozen conversion paths before allowing a pool to price either side.
+  const quotePaths = new Map(), corrected = new Map()
+  const recordContract = (result, split) => {
+    blockedQuotes.set(result.asset, new Set([...split.detached].map(e => venueLabel(e.market).key)))
+    if (quoteAssets.has(result.asset) && result.trust !== 'red') corrected.set(result.asset, result)
+  }
+  for (const [id, rate] of borrowed) {
+    if (++counted % AGGREGATE_STEP === 0) yield
+    if (!quoteAssets.has(id)) continue
+    quotePaths.set(id, paths.get(rate))
+    quoteAssets.add(rate.why.borrowedFrom)
+  }
+  for (const id of poolBases) {
+    if (++counted % AGGREGATE_STEP === 0) yield
+    if (borrowed.has(id) || (!quoteAssets.has(id) && !byBase.get(id).some(m => m.kind === 'cex'))) continue
+    const asset = assets.get(id)
+    const result = asset && evaluate(asset, { recordContract })
+    const path = result && paths.get(result)
+    if (path && quoteAssets.has(id)) quotePaths.set(id, path)
+  }
+  for (const [id, result] of corrected) rates.set(id, result)
+  const circularPools = new Set()
+  for (const [quote, pools] of poolsByQuote) {
+    if (++counted % AGGREGATE_STEP === 0) yield
+    if (!quotePaths.has(quote)) continue
+    const remaining = [quote], dependencies = new Set(remaining)
+    for (const id of remaining) {
+      if (++counted % AGGREGATE_STEP === 0) yield
+      for (const dependency of quotePaths.get(id)) {
+        if (dependencies.has(dependency)) continue
+        dependencies.add(dependency)
+        if (quotePaths.has(dependency)) remaining.push(dependency)
+      }
+    }
+    for (const pool of pools) {
+      if (++counted % AGGREGATE_STEP === 0) yield
+      if (dependencies.has(pool.base) || dependencies.has(pool.id)) circularPools.add(pool.id)
+    }
+  }
   for (const id of byBase.keys()) {
     if (++counted % AGGREGATE_STEP === 0) yield
     // A borrowed deployment had no price of its own; any it gains now rests on a borrowed rate, so it stays borrowed.
     if (borrowed.has(id)) continue
     const asset = assets.get(id)
-    const result = asset && evaluate(asset, rates)
+    const result = asset && evaluate(asset, { final: true, circularPools })
     if (result) resolved.set(id, result)
+  }
+  for (const [id, price] of previousExchanges ?? []) {
+    if (++counted % AGGREGATE_STEP === 0) yield
+    const asset = assets.get(id)
+    if (asset && !knownContractSplits?.has(id) && !byBase.has(id)) {
+      exchangePrices?.set(id, price)
+      resolved.set(id, heldExchangePrice(asset, price, now))
+    }
   }
   return resolved
 }

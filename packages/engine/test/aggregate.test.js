@@ -73,7 +73,8 @@ test('a 1.5% rise across ten staggered venue reads stays green (previously yello
   const result = aggregateAssets(assets, markets, now).get('coin')
   assert.equal(result.trust, 'green')
   // A 30-second window covers at most four price steps, about 0.67%.
-  assert.ok(result.why.spreadPct > 0.6 && result.why.spreadPct < 0.7)
+  assert.ok(result.why.alignedSpreadPct > 0.6 && result.why.alignedSpreadPct < 0.7)
+  assert.ok(Math.abs(result.why.spreadPct - 1.5 / result.price * 100) < 1e-10)
 })
 
 test('reporters of one market reading another instrument (WEEX XBT as BTC) are set aside, not a 100% spread', () => {
@@ -150,7 +151,8 @@ test('the FX timestamp determines whether a converted quote is within 30 seconds
   assert.equal(withFx(30_000, 1).trust, 'yellow')
   const apart = withFx(30_001, 1)
   assert.equal(apart.trust, 'green')
-  assert.equal(apart.why.spreadPct, 0)
+  assert.equal(apart.why.alignedSpreadPct, 0)
+  assert.ok(Math.abs(apart.why.spreadPct - 1.2 / apart.price * 100) < 1e-10)
   // The FX market's own reporter spread still counts, even without an aligned venue pair.
   const noisyFx = withFx(30_001, [0.994, 1.006])
   assert.equal(noisyFx.trust, 'yellow')
