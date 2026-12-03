@@ -107,8 +107,11 @@ function candleOverlay(reader, packs) {
   const recent = reader.prepare(combine(publicFields, true, false) + descending);
   const hourlyRecent = reader.prepare(combine(publicFields, true, true) + descending);
   const historical = ['ts','firstTs','lastTs','open','close'];
-  const history = reader.prepare(combine(historical, true, false) + order);
-  const hourlyHistory = reader.prepare(combine(historical, true, true) + order);
+  const nearby = includePacks => {
+    const sql = combine(['ts', 'close'], true, includePacks);
+    return { before: reader.prepare(sql + ' ORDER BY ts DESC LIMIT 1'), after: reader.prepare(sql + ' ORDER BY ts LIMIT 1') };
+  };
+  const neighbours = nearby(false), hourlyNeighbours = nearby(true);
   const previous = `coalesce((SELECT ${fields.close} FROM candle_buffer.deltas d
     LEFT JOIN main.candles c USING(asset,tf,ts) WHERE d.asset=:asset AND d.tf=:tf AND d.ts=n.ts-:width),
     (SELECT c.close FROM main.candles c WHERE c.asset=:asset AND c.tf=:tf AND c.ts=n.ts-:width))`;
@@ -131,7 +134,10 @@ function candleOverlay(reader, packs) {
     hide: row => drop.run(row.asset, row.tf, row.ts),
     list: args => (args.tf === '1h' ? hourly : list).all(args),
     recent: args => (args.tf === '1h' ? hourlyRecent : recent).all(args),
-    history: args => (args.tf === '1h' ? hourlyHistory : history).all(args),
+    neighbour(args, before) {
+      const queries = args.tf === '1h' ? hourlyNeighbours : neighbours;
+      return (before ? queries.before : queries.after).get(args);
+    },
     nearest(args) {
       let row = nearest.get(args);
       if (args.tf === '1h' && (!row || row.ts + 1 < args.to)) {
@@ -550,7 +556,7 @@ function stagedCandles({ transaction, inTransaction, writer, reader, deferred, o
     journalBars: () => ({ count: views.size, rows: views.values() }),
     list: overlay.list,
     recent: overlay.recent,
-    history: overlay.history,
+    neighbour: overlay.neighbour,
     nearest: overlay.nearest,
     import(row) { project(row, true); },
     persistImports(rows) {
@@ -593,14 +599,15 @@ export function candleAccessors(db, clock) {
   const legacyRecent = !staged && reader.prepare(legacyQuery + ' ORDER BY ts DESC LIMIT :limit OFFSET :offset');
   const raw = staged?.list ?? (args => candles.all(args));
   const recent = staged?.recent ?? (args => legacyRecent.all(args));
-  const legacyHistory = !staged && writer.prepare(`SELECT ts,open,close,firstTs,lastTs FROM main.candles
-    WHERE asset=:asset AND tf=:tf AND ts>=:from AND ts<:to ORDER BY ts LIMIT :limit OFFSET :offset`);
+  const legacyHistory = 'SELECT close FROM main.candles WHERE asset=:asset AND tf=:tf AND ts>=:from AND ts<:to';
+  const legacyBefore = !staged && writer.prepare(legacyHistory + ' ORDER BY ts DESC LIMIT 1');
+  const legacyAfter = !staged && writer.prepare(legacyHistory + ' ORDER BY ts LIMIT 1');
   const legacyNearest = !staged && writer.prepare(`SELECT n.ts, n.lastTs>:at AS opening,
     CASE WHEN n.lastTs<=:at THEN n.close ELSE n.open END AS close, (SELECT p.close FROM main.candles p
     WHERE p.asset=:asset AND p.tf=:tf AND p.ts=n.ts-:width) AS previous FROM (
       SELECT ts,open,close,lastTs FROM main.candles WHERE asset=:asset AND tf=:tf
       AND ts>=:from AND ts<:to AND firstTs<=:at ORDER BY ts DESC LIMIT 1) n`);
-  const history = staged?.history ?? (args => legacyHistory.all(args));
+  const neighbour = staged?.neighbour ?? ((args, before) => (before ? legacyBefore : legacyAfter).get(args));
   const nearest = staged?.nearest ?? (args => legacyNearest.get(args));
   const nextSeries = reader.prepare(`SELECT asset,tf FROM (
     SELECT * FROM (SELECT asset,tf FROM main.candles WHERE (asset,tf)>(:asset,:tf) ORDER BY asset,tf LIMIT 1)
@@ -686,7 +693,7 @@ export function candleAccessors(db, clock) {
       const width = FRAMES[tf];
       const row = nearest({ asset, tf, at, from, to, width });
       if (!row) return;
-      return historicalClose(row, width, (from, to, limit) => history({ asset, tf, from, to, limit, offset: 0 }));
+      return historicalClose(row, width, asset, tf, neighbour);
     },
     repairCandles: repairs.run,
     stopCandleRepair: repairs.stop,

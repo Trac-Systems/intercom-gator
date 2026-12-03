@@ -16,6 +16,8 @@ function outside(value, low, high, factor) {
   return value < low / factor || value > high * factor;
 }
 
+const supportsClose = (value, reference) => reference > 0 && !outside(value, reference, reference, CLOSE_FACTOR);
+
 function replacement(value, before, after, factor) {
   const num = +value, left = +before.close, right = +after.close;
   if (agree(num, left) || agree(num, right)) return;
@@ -33,15 +35,18 @@ function replacement(value, before, after, factor) {
   }
 }
 
-export function historicalClose(bar, width, read) {
+export function historicalClose(bar, width, asset, tf, read) {
   const { close, opening, previous } = bar;
-  if (agree(+close, +previous)) return { close };
+  const value = +close;
+  if (supportsClose(value, +previous)) return { close };
   const distance = candleNeighbourTime(width);
-  const rows = read(Math.max(0, bar.ts - distance), bar.ts + distance + 1, 2 * Math.ceil(distance / width) + 1);
-  const i = rows.findIndex(row => row.ts === bar.ts);
-  const before = rows[i - 1], after = rows[i + 1];
-  const prices = neighbours(before, bar.ts, after, distance) && replacement(close, before, after, CLOSE_FACTOR);
-  return { close: prices ? (opening ? prices[0] : prices[1]) : close };
+  const before = previous ?? read({ asset, tf, from: Math.max(0, bar.ts - distance), to: bar.ts }, true)?.close;
+  if (!before || supportsClose(value, +before)) return { close };
+  const after = read({ asset, tf, from: bar.ts + 1, to: bar.ts + distance + 1 }, false)?.close;
+  if (agree(+before, +after) && outside(value, Math.min(+before, +after), Math.max(+before, +after), CLOSE_FACTOR)) {
+    return { close: opening ? before : after };
+  }
+  return { close };
 }
 
 export function cleanCandle(earlier, before, bar, after, later, width) {
