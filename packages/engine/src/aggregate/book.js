@@ -232,9 +232,7 @@ export class MarketBook {
     this.historyResets = new Map()
     this.exchangePrices = new Map()
     this.pendingContractSplits = new Map()
-    const history = !store.candleClose && db.prepare(`SELECT CASE WHEN lastTs<=? THEN close ELSE open END AS close FROM candles
-      WHERE asset=? AND tf=? AND firstTs<=? AND ts BETWEEN ? AND ? ORDER BY ts DESC LIMIT 1`)
-    this.history = store.candleClose ?? (({ asset, tf, at, from, to }) => history.get(at, asset, tf, at, from, to - 1))
+    this.history = store.candleClose
     this.historyCache = new Map()
     this.referenceRows = db.prepare('SELECT * FROM engine_references WHERE at>=? ORDER BY asset,provider')
     this.persistedPrices = new PersistedBookPrices(store)

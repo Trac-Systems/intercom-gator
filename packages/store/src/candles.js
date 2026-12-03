@@ -1,6 +1,7 @@
 import { gzipSync, gunzipSync } from 'node:zlib';
 import { compareDecimal, decimal, integer, page, timeRange } from './values.js';
 import { candlePacks } from './candle-packs.js';
+import { historicalClose } from './candle-prices.js';
 import { finishSteps, WRITE_SLICE_MS } from './work-slices.js';
 import { PROJECTION_COMPACT_BATCHES, PROJECTION_COMPACT_MS } from './deferred-writes.js';
 
@@ -102,8 +103,13 @@ function candleOverlay(reader, packs) {
   const list = reader.prepare(combine(publicFields, true, false) + order);
   const hourly = reader.prepare(combine(publicFields, true, true) + order);
   const historical = ['ts','firstTs','lastTs','open','close'];
-  const nearest = reader.prepare(combine(historical, true, false, true) + ' ORDER BY ts DESC LIMIT 1');
-  const nearestPack = reader.prepare(`SELECT ${historical.map(name => 'c.' + name)}
+  const history = reader.prepare(combine(historical, true, false) + order);
+  const hourlyHistory = reader.prepare(combine(historical, true, true) + order);
+  const preceding = sql => reader.prepare(`SELECT n.ts, n.lastTs>:at AS opening,
+    CASE WHEN n.lastTs<=:at THEN n.close ELSE n.open END AS close, (SELECT c.close FROM main.candles c
+    WHERE c.asset=:asset AND c.tf=:tf AND c.ts=n.ts-:width AND ${unmerged}) AS previous FROM (${sql}) n`);
+  const nearest = preceding(combine(historical, true, false, true) + ' ORDER BY ts DESC LIMIT 1');
+  const nearestPack = preceding(`SELECT ${historical.map(name => 'c.' + name)}
     FROM candle_pack_rows c WHERE ${range('c')} AND c.ts>:after AND c.firstTs<=:at
     AND c.packLast>=:from AND c.packFirst<:to AND ${packs.valid} AND ${packs.unshadowed} AND ${unmerged}
     ORDER BY c.ts DESC LIMIT 1`);
@@ -118,12 +124,13 @@ function candleOverlay(reader, packs) {
     pageKeys, assetKeys,
     hide: row => drop.run(row.asset, row.tf, row.ts),
     list: args => (args.tf === '1h' ? hourly : list).all(args),
-    closeBefore(args) {
+    history: args => (args.tf === '1h' ? hourlyHistory : history).all(args),
+    nearest(args) {
       let row = nearest.get(args);
       if (args.tf === '1h' && (!row || row.ts + 1 < args.to)) {
         row = nearestPack.get({ ...args, after: row?.ts ?? -1 }) ?? row;
       }
-      return row && { close: row.lastTs <= args.at ? row.close : row.open };
+      return row;
     },
   };
 }
@@ -533,7 +540,8 @@ function stagedCandles({ transaction, inTransaction, writer, reader, deferred, o
     },
     has: row => views.has(barKey(row)),
     list: overlay.list,
-    closeBefore: overlay.closeBefore,
+    history: overlay.history,
+    nearest: overlay.nearest,
     import(row) { project(row, true); },
     persistImports(rows) {
       if (rows.length) appendBars(rows);
@@ -571,6 +579,15 @@ export function candleAccessors(db) {
   const staged = deferred && stagedCandles(db, packs, saveBar);
   const candles = !staged && reader.prepare(`SELECT asset,tf,ts,open,high,low,close,samples FROM candles
     WHERE asset=? AND tf=? AND ts>=? AND ts<? ORDER BY ts LIMIT ? OFFSET ?`);
+  const legacyHistory = !staged && reader.prepare(`SELECT ts,open,close,firstTs,lastTs FROM main.candles
+    WHERE asset=:asset AND tf=:tf AND ts>=:from AND ts<:to ORDER BY ts LIMIT :limit OFFSET :offset`);
+  const legacyNearest = !staged && reader.prepare(`SELECT n.ts, n.lastTs>:at AS opening,
+    CASE WHEN n.lastTs<=:at THEN n.close ELSE n.open END AS close, (SELECT p.close FROM main.candles p
+    WHERE p.asset=:asset AND p.tf=:tf AND p.ts=n.ts-:width) AS previous FROM (
+      SELECT ts,open,close,lastTs FROM main.candles WHERE asset=:asset AND tf=:tf
+      AND ts>=:from AND ts<:to AND firstTs<=:at ORDER BY ts DESC LIMIT 1) n`);
+  const history = staged?.history ?? (args => legacyHistory.all(args));
+  const nearest = staged?.nearest ?? (args => legacyNearest.get(args));
 
   // Apply only the new minute contributions. Reapplying a whole minute to its
   // parent would double-count samples, and rebuilding parents would lose history.
@@ -639,7 +656,12 @@ export function candleAccessors(db) {
       // the journal without giving up the shared transaction.
       return db.batchWrites(() => writeHourlyCandles(asset, bars, true));
     },
-    candleClose: staged?.closeBefore,
+    candleClose({ asset, tf, at, from, to }) {
+      const width = FRAMES[tf];
+      const row = nearest({ asset, tf, at, from, to, width });
+      if (!row) return;
+      return historicalClose(row, width, (from, to, limit) => history({ asset, tf, from, to, limit, offset: 0 }));
+    },
     flushCandleProjection(maxRows) { staged?.materialize(maxRows); },
     relieveCandleProjection() { if (staged) finishSteps(staged.relieveSteps()); },
     *relieveCandleSteps() { if (staged) yield* staged.relieveSteps(); },

@@ -107,6 +107,36 @@ test('changes use the last observed USD close at the one-hour, one-day and seven
   assert.equal(snapshot.fdv, 100000)
 })
 
+test('a pool price uses nearby candles for changes and preserves a sustained drop', (t) => {
+  const store = openStore({ file: ':memory:', migrations })
+  t.after(() => store.close())
+  const hour = 3600_000, now = Date.UTC(2026, 11, 3, 19, 56), asset = 'eth:wrapped'
+  const registry = new Registry(store, { assets: [{ id: asset, symbol: 'WRAP', name: 'Wrapped' }], chains: [], exchanges: [] })
+  const market = 'dex:eth:pool', ownKey = 'a'.repeat(64)
+  store.upsertPool({ chain: 'eth', pool: 'pool', dex: 'test', token0: asset, token1: 'fiat:USD', firstSeen: 1, liquidity: 1e6 })
+  registry.register({ id: market, chain: 'eth', kind: 'dex', base: asset, quote: 'fiat:USD' })
+  const write = (at, price) => ({ asset, at, price })
+  const samples = (offset, width, following) => {
+    const ts = now - offset
+    return [write(ts - 2 * width, '59543.4'), write(ts - 1000, '59542.8'), write(ts, '5759.5'),
+      write(ts + width, following)]
+  }
+  store.recordPrices([
+    ...samples(hour, 60_000, '59698'),
+    ...samples(24 * hour, hour, '59698'),
+    ...samples(7 * 24 * hour, hour, '5800'),
+    write(now - 7 * 24 * hour + 2 * hour, '5800'),
+  ])
+  const book = new MarketBook({ store, registry, ownKey, clock: () => now })
+  book.ingest(ownKey, [[market, '51617', 10, '516170', null, null, now]], true)
+  const snapshot = book.refresh().get(asset)
+  assert.equal(snapshot.why.exchanges, 0)
+  const move = close => (51617 / close - 1) * 100
+  assert.equal(snapshot.change1h, move(59698))
+  assert.equal(snapshot.change24h, move(59698))
+  assert.equal(snapshot.change7d, move(5759.5))
+})
+
 test("change24h follows the venues' own 24 h move when the node's history disagrees with it", (t) => {
   const store = openStore({ file: ':memory:', migrations })
   t.after(() => store.close())
