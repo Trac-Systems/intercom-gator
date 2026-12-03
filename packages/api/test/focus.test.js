@@ -81,3 +81,19 @@ test('coverage counts distinct reporters across base and quote markets at the ho
   assert.equal(data.pools,1);
   assert.deepEqual(data.poolsSeen,[{ market:rows[1][0], venue:'two' }]);
 });
+
+test('coverage reuses the reporter counts of an asset for five minutes, then recounts', async t => {
+  let now = Date.now();
+  const app = await fixture(t).start('coverage-cache', { clock: () => now });
+  const focus = 'bitcoin:native', peer = 'b'.repeat(64), later = 'e'.repeat(64);
+  app.engine.registry.register({ id:'cex:one:BTC-USD', base:focus, quote:'fiat:USD', exchange:'one', kind:'cex' });
+  const write = app.store.writer.prepare('INSERT INTO obs(market,reporter,srcTs,at,price) VALUES(?,?,?,?,?)');
+  write.run('cex:one:BTC-USD', peer, now - 50, now, '1');
+  const api = httpClient(app.dataDir);
+  assert.equal((await api('GET','/assets/BTC/coverage')).reporters.lastDay, 1);
+  write.run('cex:one:BTC-USD', later, now - 10, now, '1');
+  now += 60_000;
+  assert.equal((await api('GET','/assets/BTC/coverage')).reporters.lastDay, 1, 'reused within five minutes');
+  now += 5 * 60_000;
+  assert.equal((await api('GET','/assets/BTC/coverage')).reporters.lastDay, 2, 'recounted after five minutes');
+});

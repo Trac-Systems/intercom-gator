@@ -2,6 +2,10 @@ const HOUR = 3_600_000;
 // Reading a day of evidence for every related market (a quote asset relates to thousands) held the main thread
 // ~5 s per request (11-30 profile). Yield between markets once this much time has passed.
 export const COVERAGE_SLICE_MS = 15;
+// The hourly agent routine asks for coverage and the focus list (which includes coverage of every focused asset) in one
+// run; a large node spent ~20 s of main-thread time per run re-reading the same day of evidence (owner node 12-03).
+export const COVERAGE_ACTIVITY_TTL_MS = 5 * 60_000;
+const COVERAGE_ACTIVITY_KEEP = 256;
 
 /** Local evidence only. A reporter is a distinct signing identity seen by this node. */
 export function coverageReader(engine) {
@@ -60,15 +64,33 @@ export function coverageReader(engine) {
         spans.add(row.span);
         if (row.span < 0 || !hasLegacySpan.get(row.span)) record(row.reporter, exchange, 1, row.firstTs);
       }
-      for (const row of evidence.rawRows(id, day, now)) include(row);
+      // One market can hold a day of heavy evidence: yield inside it too (12-03: 1-3 s stalls within one market).
+      let rows = 0;
+      for (const row of evidence.rawRows(id, day, now)) {
+        include(row);
+        if (++rows % 64 === 0 && performance.now() - sliceAt >= COVERAGE_SLICE_MS) {
+          await new Promise(resolve => setImmediate(resolve));
+          sliceAt = performance.now();
+        }
+      }
       for (const row of evidence.latestByMarket(id) ?? []) include(row);
     }
     return { day: dayReporters.size, hour: hourReporters.size, localSamples, localAt, peerAt, observedVenues: venues.size };
   }
+  const activityCache = new Map();
+  async function cachedActivity(asset, own, now) {
+    const hit = activityCache.get(asset);
+    if (hit && now >= hit.at && now - hit.at < COVERAGE_ACTIVITY_TTL_MS) return hit.value;
+    const value = await combinedActivity(asset, own, now);
+    activityCache.delete(asset);
+    if (activityCache.size >= COVERAGE_ACTIVITY_KEEP) activityCache.delete(activityCache.keys().next().value);
+    activityCache.set(asset, { at: now, value });
+    return value;
+  }
   return async function coverage(asset) {
     const now = engine.clock(), own = engine.transport.publicKey;
     const { day, hour, localSamples, localAt, peerAt, observedVenues } = evidence ?
-      await combinedActivity(asset, own, now) : activity.get({ asset, own, hour: now - HOUR, day: now - 24 * HOUR, now });
+      await cachedActivity(asset, own, now) : activity.get({ asset, own, hour: now - HOUR, day: now - 24 * HOUR, now });
     const token = engine.registry.assets.get(asset);
     let lastAt = latest.get({ now, asset }).at;
     if (evidence && (localAt !== null || peerAt !== null)) lastAt = Math.max(lastAt ?? 0, localAt ?? 0, peerAt ?? 0);
