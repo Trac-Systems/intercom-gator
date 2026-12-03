@@ -99,8 +99,12 @@ export function marketViews(app, people) {
         ...(excluded && { excluded }) };
     }).sort((a, b) => !!a.excluded - !!b.excluded);
     const windows = [...new Set(rows.filter(m => m.windowMs).map(m => m.windowMs / 60_000))];
+    const gap = w.disagreementSpreadPct?.toFixed(1);
     const note = w.heldExchangePrice ? 'Holding the last price agreed by exchanges' :
-      w.stale ? 'Stale observations' : w.sourceDisagreement ? 'Market prices disagree' : null;
+      gap != null ? (w.disagreementRecorded ? `Contract and exchange prices were ${gap}% apart when separated` :
+        `Contract and exchange prices are ${gap}% apart`) +
+        (w.referenceProviders?.length && w.fresh === false ? '. Address reference is past its live window' : '') :
+        w.stale ? 'Stale observations' : w.sourceDisagreement ? 'Market prices disagree' : null;
     return { ...w, reporters: w.agents, state: price?.trust, window: windows.map(w => w + ' min').join(' / ') || null,
       sources, spotCheck: spotCheck(id, rows), note };
   }

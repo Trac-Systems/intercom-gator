@@ -7,7 +7,8 @@ import { readCatalogAliases } from '../sources/cex-symbols.js'
 import { categoryLabels } from '@gator/bundle'
 import { nativeCategoryId } from './native-category.js'
 import { symbolPattern } from '../obs/index.js'
-import { CONTRACT_SPLIT_REASON, quoteRate, SPLIT_FACTOR, SPLIT_REVIEW_MS, venueLabel } from '../aggregate/collisions.js'
+import { CONTRACT_REFERENCE_REASON, isContractSplit, quoteRate, SPLIT_FACTOR, SPLIT_REVIEW_MS,
+  venueLabel } from '../aggregate/collisions.js'
 
 const EVM = /^0x[0-9a-f]{40}$/i
 const SOL = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/
@@ -289,7 +290,7 @@ export class Registry {
     )
       return 'fiat:' + label
     const split = this.splits.get(venue.id + ':' + label)
-    if (!reviewing && split?.reason === CONTRACT_SPLIT_REASON && !split.reviewing) return 'unresolved:' + venue.id + ':' + label
+    if (!reviewing && isContractSplit(split?.reason) && !split.reviewing) return 'unresolved:' + venue.id + ':' + label
     const explicit = venue.symbolMap?.[label]
     if (explicit && this.curated.get(venue.id)?.has(label)) return this.assets.has(explicit) ? explicit : null
     // A label split off as another project on this venue stays unresolved until the daily re-check.
@@ -427,7 +428,7 @@ export class Registry {
    * A split is reviewed early (at most every 10 minutes) when the asset's reference price sits near the detached price
    * and far from the kept one (a turnover or venue-count choice that the token's own price contradicts).
    */
-  reviewSplits(now, references = new Map(), snapshots, prices) {
+  reviewSplits(now, references = new Map(), snapshots, prices, contractReferences) {
     const far = (a, b) => !(Math.abs(Math.log(a / b)) <= Math.log(SPLIT_FACTOR))
     const contradicted = s => {
       const ref = references.get(s.asset)
@@ -437,15 +438,17 @@ export class Registry {
     const due = new Map()
     for (const [key, split] of this.splits) {
       if (now - split.checkedAt < SPLIT_REVIEW_MS && !contradicted(split)) continue
-      if (split.reason === CONTRACT_SPLIT_REASON) {
+      if (isContractSplit(split.reason)) {
         const kept = snapshots?.get(split.asset)
-        if (!kept?.why.pools || !kept.why.fresh || kept.trust === 'red') continue
+        const ref = split.reason === CONTRACT_REFERENCE_REASON ? contractReferences?.get(split.asset) : null
+        const price = kept?.why.pools && kept.why.fresh && kept.trust !== 'red' ? kept.price : ref?.fresh ? ref.price : null
+        if (!(price > 0)) continue
         let agrees = false
         for (const m of this.markets.where('base', 'unresolved:' + key)) {
           const p = prices?.get(m.id)
           if (!p?.provenAgents.length || now - p.at > p.window) continue
           const rate = quoteRate(snapshots, p.quote)
-          if (rate && Math.abs(p.price * rate / kept.price - 1) <= 0.03) agrees = true
+          if (rate && Math.abs(p.price * rate / price - 1) <= 0.03) agrees = true
         }
         if (!agrees) continue
       }
@@ -481,7 +484,7 @@ export class Registry {
   }
   *previewSplitPrices(durable, prices, reviewed) {
     for (const { key, record } of durable) {
-      for (const market of this.splitMarkets(key, 'unresolved:' + key, reviewed, record.kept.reason === CONTRACT_SPLIT_REASON)) {
+      for (const market of this.splitMarkets(key, 'unresolved:' + key, reviewed, isContractSplit(record.kept.reason))) {
         reviewed.set(market.id, market)
         const p = prices.get(market.id)
         if (p) { p.base = market.base; p.quote = market.quote }
@@ -495,7 +498,7 @@ export class Registry {
     if (!durable.length && !review.size) return confirmed
     this.store.transaction(() => {
       for (const [key, base] of review) {
-        if (base) this.rebindLabel(key, base, this.splits.get(key)?.reason === CONTRACT_SPLIT_REASON)
+        if (base) this.rebindLabel(key, base, isContractSplit(this.splits.get(key)?.reason))
       }
       for (const { asset, record, key, items } of durable) {
         const values = items.map(d => d.price).sort((a, b) => a - b)
@@ -509,7 +512,7 @@ export class Registry {
         this.splits.set(key, split)
         this.store.onRollback(() => previous ? this.splits.set(key, previous) : this.splits.delete(key))
         confirmed.add(key)
-        for (const id of this.rebindLabel(key, 'unresolved:' + key, split.reason === CONTRACT_SPLIT_REASON)) {
+        for (const id of this.rebindLabel(key, 'unresolved:' + key, isContractSplit(split.reason))) {
           const p = prices?.get(id)
           if (p) {
             const market = this.markets.get(id)

@@ -6,7 +6,8 @@ import { aggregateAssetsSteps, capSupply, marketMedian, totalCapCheck, weightedM
 import { decimal } from '../obs/index.js'
 import { coverageTarget, COVERAGE_WINDOWS } from '../scheduler/index.js'
 import { zeroTickerBook, marketHalts } from '../sources/cex.js'
-import { confirmContractSplits, CONTRACT_SPLIT_REASON, marketUsdVolume, quoteRate } from './collisions.js'
+import { confirmContractSplits, CONTRACT_REFERENCE_FRESH_MS, CONTRACT_REFERENCE_MAX_AGE_MS, isAddressProvider, isContractSplit,
+  marketUsdVolume, quoteRate } from './collisions.js'
 import { volumeSuspects } from './volume-guard.js'
 import { evidenceComparisons } from './evidence-comparisons.js'
 import { PersistedBookPrices } from './persisted-prices.js'
@@ -860,12 +861,36 @@ export class MarketBook {
     }
     if (sliced) this.dirty = false
     this.haltRevision = this.registry.haltRevision
+    const references = new Map(), addressRows = new Map()
+    const displaySince = now - (this.referenceValidity ?? 600_000)
+    const contractSince = now - CONTRACT_REFERENCE_MAX_AGE_MS
+    for (const ref of this.referenceRows.all(Math.min(displaySince, contractSince))) {
+      if (ref.at >= displaySince) {
+        if (!references.has(ref.asset)) references.set(ref.asset, [])
+        references.get(ref.asset).push(ref)
+      }
+      if (ref.at >= contractSince && ref.price > 0 && isAddressProvider(ref.provider)) {
+        if (!addressRows.has(ref.asset)) addressRows.set(ref.asset, [])
+        addressRows.get(ref.asset).push(ref)
+      }
+    }
+    const contractReferences = new Map()
+    for (const [asset, rows] of addressRows) {
+      const current = rows.filter(r => now - r.at <= CONTRACT_REFERENCE_FRESH_MS)
+      const refs = current.length ? current : rows
+      const low = Math.min(...refs.map(r => r.price)), high = Math.max(...refs.map(r => r.price))
+      if (high > low * 1.03) continue
+      contractReferences.set(asset, {
+        at: Math.min(...refs.map(r => r.at)), price: weightedMedian(refs.map(r => ({ value: r.price, weight: 1 }))),
+        providers: refs.map(r => r.provider), fresh: current.length > 0,
+      })
+    }
     const referencePrices = this.registry.referencePrices(now)
-    const review = this.registry.reviewSplits(now, referencePrices, this.snapshots, this.marketPrices)
+    const review = this.registry.reviewSplits(now, referencePrices, this.snapshots, this.marketPrices, contractReferences)
     const reviewMarkets = new Map()
     for (const [key, base] of review) {
       if (!base) continue
-      const contract = this.registry.splits.get(key)?.reason === CONTRACT_SPLIT_REASON
+      const contract = isContractSplit(this.registry.splits.get(key)?.reason)
       for (const market of this.registry.splitMarkets(key, base, reviewMarkets, contract)) reviewMarkets.set(market.id, market)
     }
     const prices = new Map()
@@ -907,11 +932,6 @@ export class MarketBook {
       if (median) prices.set(id, median)
     }
     if (late()) { busy += performance.now() - mark; yield; mark = performance.now() }
-    const references = new Map()
-    for (const ref of this.referenceRows.all(now - (this.referenceValidity ?? 600_000))) {
-      if (!references.has(ref.asset)) references.set(ref.asset, [])
-      references.get(ref.asset).push(ref)
-    }
     const anchors = new Map()
     for (const [asset, refs] of references) {
       const token = this.registry.assets.get(asset),
@@ -953,9 +973,11 @@ export class MarketBook {
     const collisions = new Map()
     const suspects = this.guardVolumes(prices)
     if (late()) { busy += performance.now() - mark; yield; mark = performance.now() }
-    const knownContractSplits = new Set(), exchangePrices = new Map(), measuredDepth = new Map()
+    const knownContractSplits = new Map(), exchangePrices = new Map(), measuredDepth = new Map()
     for (const [key, split] of this.registry.splits) {
-      if (split.reason === CONTRACT_SPLIT_REASON && !review.has(key)) knownContractSplits.add(split.asset)
+      if (!isContractSplit(split.reason) || review.has(key)) continue
+      if (!knownContractSplits.has(split.asset)) knownContractSplits.set(split.asset, [])
+      if (split.ratio > 0) knownContractSplits.get(split.asset).push({ value: split.ratio, weight: 1 })
     }
     const hasDepth = market => {
       if (market.kind !== 'dex') return false
@@ -967,7 +989,7 @@ export class MarketBook {
       return measuredDepth.get(market.id)
     }
     const next = yield* finish(aggregateAssetsSteps(this.registry.assets, prices.values(), now, anchors,
-      { pinned: m => this.registry.mapped(m), collisions, referencePrices, dayRatio: m => this.dayRatio(m, now),
+      { pinned: m => this.registry.mapped(m), collisions, referencePrices, contractReferences, dayRatio: m => this.dayRatio(m, now),
         lenders: this.siblings, suspects, hasDepth, previousExchanges: this.exchangePrices, exchangePrices,
         knownContractSplits }))
     const pendingContractSplits = confirmContractSplits(collisions, this.pendingContractSplits, this.registry.splits, now)
@@ -996,7 +1018,7 @@ export class MarketBook {
       if (late()) { busy += performance.now() - mark; yield; mark = performance.now() }
       const day = result.dayRatio
       delete result.dayRatio
-      if (result.why.heldExchangePrice) {
+      if (result.why.heldExchangePrice || (result.why.sourceDisagreement && result.why.referenceProviders?.length)) {
         result.change1h = result.change24h = result.change7d = result.trending = null
         this.historyBreaks.delete(result.asset)
         continue

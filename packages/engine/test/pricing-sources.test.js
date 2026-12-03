@@ -246,6 +246,99 @@ test('a renamed exchange ticker is quarantined immediately and detached only aft
   assert.equal(n.store.getMarket('cex:alpha:SECOND-LEGACY').quote, legacy.id)
 })
 
+test('a stray XAUT-like exchange pair stays out of the price and spread without costing green', t => {
+  const n = fixture(t)
+  for (let i = 0; i < 2; i++) {
+    n.cex('theta', weth, 2_000)
+    for (const venue of venues.slice(0, -1)) n.cex(venue, legacy, 3739, { volume: 8e6 })
+    for (const pool of ['v2', 'v3', 'v4', 'curve']) {
+      n.pool(pool, legacy, weth, 3741 / 2_000, { volume: 100_000, depth: 100_000 })
+    }
+    const stray = n.cex('theta', legacy, 1030, { volume: 1.6 })
+    const p = n.read(legacy)
+    assert.equal(p.price, 3739)
+    assert.equal(p.trust, 'green')
+    assert.equal(p.why.exchanges, 7)
+    assert.equal(p.why.sourceDisagreement, undefined)
+    assert.ok(p.why.spreadPct < 0.1)
+    assert.deepEqual(p.why.outliers, [stray])
+    n.now += 11 * minute
+  }
+  assert.equal(n.registry.splits.size, 0)
+})
+
+test('a FRAX-like contract reference wins over the ticker while quiet pools age out', t => {
+  const n = fixture(t)
+  n.registry.assets.get(legacy.id).rank = 346
+  n.now += 5 * hour
+  const readExchanges = () => {
+    n.cex('theta', weth, 2_000)
+    for (const venue of venues.slice(0, -1)) n.cex(venue, legacy, 0.1815, { volume: 1e6 })
+  }
+  let reference = n.store.writer.prepare('INSERT OR REPLACE INTO engine_references VALUES (?,?,?,?)')
+  n.pool('old-v3', legacy, weth, 0.992 / 2_000, { depth: 25_000, at: start })
+  readExchanges()
+  reference.run(legacy.id, 'dexscreener', 0.9938, n.now)
+  assert.equal(n.read(legacy).price, 0.1815)
+  reference.run(legacy.id, 'llama-prices', 0.9938, n.now - 94 * minute)
+  let p = n.read(legacy)
+  assert.equal(p.price, 0.9938)
+  assert.equal(p.trust, 'yellow')
+  assert.equal(p.why.fresh, false)
+  assert.equal(p.why.sourceDisagreement, true)
+  assert.equal(p.why.disagreementSpreadPct > 80, true)
+  assert.equal(n.book.pendingContractSplits.size, 0)
+
+  n.now += 1_000
+  readExchanges()
+  reference.run(legacy.id, 'llama-prices', 0.9938, n.now)
+  assert.equal(n.read(legacy).why.fresh, true)
+  for (let i = 0; i < 12; i++) {
+    n.now += 50_000
+    readExchanges()
+    n.read(legacy)
+  }
+  assert.equal(n.registry.splits.size, 0, 'new ticker rows alone cannot confirm a split')
+  reference.run(legacy.id, 'llama-prices', 0.994, n.now)
+  assert.equal(n.read(legacy).price, 0.994)
+  assert.equal(n.registry.splits.size, 7)
+  assert.equal(n.registry.cex('alpha', 'LEGACY', 'USD').base, 'unresolved:alpha:LEGACY')
+  n.restart()
+  p = n.read(legacy)
+  assert.equal(p.price, 0.994)
+  assert.equal(p.why.sourceDisagreement, true)
+  assert.equal(p.why.disagreementRecorded, true)
+  assert.ok(p.why.disagreementSpreadPct > 80)
+
+  n.now += SPLIT_REVIEW_MS
+  for (const venue of venues.slice(0, -1)) n.cex(venue, legacy, 0.994)
+  reference = n.store.writer.prepare('INSERT OR REPLACE INTO engine_references VALUES (?,?,?,?)')
+  reference.run(legacy.id, 'llama-prices', 0.994, n.now)
+  n.read(legacy)
+  n.read(legacy)
+  assert.equal(n.registry.splits.size, 0)
+})
+
+test('a wide-coverage contract keeps its ticker when an address reference disagrees with its pools', t => {
+  const n = fixture(t)
+  const reference = n.store.writer.prepare('INSERT OR REPLACE INTO engine_references VALUES (?,?,?,?)')
+  for (const age of [94 * minute, 0]) {
+    for (const venue of venues.slice(0, -1)) n.cex(venue, legacy, 3739)
+    // One address provider on its own cannot override the exchanges of a major.
+    reference.run(legacy.id, 'llama-prices', 1030, n.now - age)
+    assert.equal(n.read(legacy).trust, 'green')
+    n.cex('theta', weth, 2_000)
+    n.pool('confirmed', legacy, weth, 3741 / 2_000, { depth: 30_000, volume: 60_000 })
+    reference.run(legacy.id, 'jupiter', 1030, n.now - age)
+    const p = n.read(legacy)
+    assert.equal(p.price, 3739)
+    assert.equal(p.trust, 'green')
+    assert.equal(p.why.sourceDisagreement, undefined)
+    assert.equal(n.registry.splits.size, 0)
+    n.now += 11 * minute
+  }
+})
+
 test('staggered RAI-like sources at $2.79 and $7.47 never publish the average or a green price', t => {
   const n = fixture(t)
   const readPools = () => {
@@ -261,7 +354,8 @@ test('staggered RAI-like sources at $2.79 and $7.47 never publish the average or
   assert.equal(p.trust, 'yellow')
   assert.equal(p.why.sourceDisagreement, true)
   assert.ok(p.why.alignedSpreadPct < 0.3)
-  assert.ok(Math.abs(p.why.spreadPct - (7.47 - 2.786) * 100 / p.price) < 1e-8)
+  assert.ok(p.why.spreadPct < 0.3)
+  assert.ok(Math.abs(p.why.disagreementSpreadPct - (7.47 - p.price) * 100 / p.price) < 1e-8)
   assert.equal(n.registry.mapped(n.registry.cex('beta', 'INDEX', 'USD')), true)
   for (let i = 0; i < 12; i++) {
     n.now += 50_000
@@ -271,7 +365,10 @@ test('staggered RAI-like sources at $2.79 and $7.47 never publish the average or
   }
   assert.equal(n.registry.cex('beta', 'INDEX', 'USD').base, 'unresolved:beta:INDEX')
   n.restart()
-  assert.equal(n.read(rai).trust, 'yellow')
+  const after = n.read(rai)
+  assert.equal(after.trust, 'yellow')
+  assert.equal(after.why.disagreementRecorded, true)
+  assert.ok(after.why.disagreementSpreadPct > 160)
 })
 
 test('an unresolved two-way split uses an actual quote with red trust and adds no candle', t => {

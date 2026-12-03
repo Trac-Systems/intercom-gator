@@ -74,7 +74,8 @@ test('a 1.5% rise across ten staggered venue reads stays green (previously yello
   assert.equal(result.trust, 'green')
   // A 30-second window covers at most four price steps, about 0.67%.
   assert.ok(result.why.alignedSpreadPct > 0.6 && result.why.alignedSpreadPct < 0.7)
-  assert.ok(Math.abs(result.why.spreadPct - 1.5 / result.price * 100) < 1e-10)
+  // The lightest tail is outside the core weight.
+  assert.ok(Math.abs(result.why.spreadPct - (markets.at(-1).price - markets[1].price) / result.price * 100) < 1e-10)
 })
 
 test('reporters of one market reading another instrument (WEEX XBT as BTC) are set aside, not a 100% spread', () => {
@@ -176,6 +177,20 @@ test('a thin outlying market or a noisy quote path does not turn a widely traded
   // Substantial markets that disagree still turn it red.
   const split = market('H', 'coin', 'fiat:USD', 110, ['1', '2', '3', '4', '5'], 3000)
   assert.equal(aggregateAssets(assets, [...major, split], now).get('coin').trust, 'red')
+})
+
+test('a green SOL-like price shows the range of its substantial markets', () => {
+  const id = 'solana:native'
+  const assets = new Map([[id, { id, address: 'native' }]])
+  const markets = [
+    market('A', id, 'fiat:USD', 66.60, ['1', '2', '3'], 10e6),
+    market('B', id, 'fiat:USD', 66.70, ['4', '5'], 10e6),
+    { ...market('thin', id, 'fiat:USD', 6.70, ['6'], 1), kind: 'dex' },
+  ]
+  const result = aggregateAssets(assets, markets, now).get(id)
+  assert.equal(result.trust, 'green')
+  assert.equal(result.why.pools, 1)
+  assert.ok(Math.abs(result.why.spreadPct - 0.1 * 100 / result.price) < 1e-8)
 })
 
 test('USD conversion uses measured depeg, distinct venue volume and reporter disagreement', () => {
