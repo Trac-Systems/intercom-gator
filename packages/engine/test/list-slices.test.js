@@ -51,6 +51,7 @@ test('a request gets the last finished Markets list at once while a slow fresh o
   t.after(close)
   update()
   book.rebuildNow(BOOK_TIME)
+  engine.queries.listFreshMs = 0 // these cases exercise the build path; reuse is tested separately
   const q = engine.queries, options = { sort: 'marketCap', order: 'desc', limit: 20 }
   const first = await q.marketListAsync(options)
   assert.equal(first.items.length, 20)
@@ -82,6 +83,7 @@ test('a Markets list finishes even when the book rebuilds during every slice (12
   t.after(close)
   update()
   book.rebuildNow(BOOK_TIME)
+  engine.queries.listFreshMs = 0 // these cases exercise the build path; reuse is tested separately
   const q = engine.queries, options = { tab: 'trending', limit: 50 }
   const expected = q.marketList(options)
   q.lists = undefined
@@ -108,6 +110,7 @@ test('a Markets list older than LIST_STALE_MS is still served at once while its 
   t.after(close)
   update()
   book.rebuildNow(BOOK_TIME)
+  engine.queries.listFreshMs = 0 // these cases exercise the build path; reuse is tested separately
   const q = engine.queries, options = { tab: 'gainers', limit: 20 }
   const first = await q.marketListAsync(options), key = JSON.stringify(options)
   q.lastLists.get(key).at = Date.now() - LIST_STALE_MS - 60_000
@@ -149,6 +152,7 @@ test('any page of a finished list answers at once while a new build runs, and wa
   t.after(() => { engine.queries.stopWarming(); close() })
   update()
   book.rebuildNow(BOOK_TIME)
+  engine.queries.listFreshMs = 0 // these cases exercise the build path; reuse is tested separately
   const q = engine.queries
   q.warmLists({ intervalMs: 3_600_000 })
   await q.warming
@@ -164,4 +168,24 @@ test('any page of a finished list answers at once while a new build runs, and wa
   assert.equal(page.total, expected.total)
   release(); await new Promise(r => setTimeout(r, 20))
   q.readMarketList = read
+})
+
+test('a list finished less than LIST_FRESH_MS ago answers without starting a new build', async t => {
+  const { LIST_FRESH_MS } = await import('../src/aggregate/queries.js')
+  const { engine, book, update, close } = wideBook(200, { dex: true })
+  t.after(close)
+  update()
+  book.rebuildNow(BOOK_TIME)
+  const q = engine.queries, options = { tab: 'losers', limit: 20 }
+  const first = await q.marketListAsync(options)
+  const read = q.readMarketList.bind(q)
+  let calls = 0
+  q.readMarketList = async opts => { calls++; return read(opts) }
+  assert.deepEqual(await q.marketListAsync(options), first)
+  assert.deepEqual((await q.marketListAsync({ ...options, offset: 20 })).total, first.total, 'another page of the same list')
+  assert.equal(calls, 0, 'no new scan within LIST_FRESH_MS')
+  q.lastLists.get(JSON.stringify(options)).at -= LIST_FRESH_MS
+  q.fullLists.get(q.listKey(options)).at -= LIST_FRESH_MS
+  await q.marketListAsync(options); await new Promise(r => setTimeout(r, 20))
+  assert.equal(calls, 1, 'an older list starts one new build')
 })

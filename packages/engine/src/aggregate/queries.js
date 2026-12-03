@@ -12,6 +12,9 @@ export const LIST_SERVE_MAX_MS = 30 * 60_000
 export const LIST_WARM_MS = 10 * 60_000
 export const LIST_WARM_TABS = ['all', 'trending', 'gainers', 'losers']
 const LIST_FULL_KEEP = 32
+// A list finished less than this long ago answers directly without a new build. Every build scans all assets (owner node
+// 12-03: ~440k rows, 37% of the main thread when tabs were requested every 30 s), so requests must not each start one.
+export const LIST_FRESH_MS = 60_000
 const LIST_KEEP = 64
 import { MARKET_POLICY } from '../../../store/src/markets.js'
 import { coverageTarget } from '../scheduler/index.js'
@@ -287,13 +290,21 @@ export class Queries {
     this.lastLists ??= new Map()
     const { now, ...params } = options
     const key = JSON.stringify(params)
+    if (params.tab !== 'watch') {
+      const recent = this.lastLists.get(key), full = this.fullLists?.get(this.listKey(params))
+      const fresh = this.listFreshMs ?? LIST_FRESH_MS
+      // Fresh in wall time and in the node's clock (visibility and the 24 h figures follow `now`).
+      const young = e => e && Date.now() - e.at < fresh && (now == null || e.now == null || Math.abs(now - e.now) < fresh)
+      if (young(recent)) return Promise.resolve(recent.result)
+      if (young(full)) return Promise.resolve(this.listPage(full.list, params))
+    }
     let pending = this.pendingLists.get(key)
     if (!pending) {
       pending = this.readMarketList(options).then(result => {
         if (params.tab !== 'watch') {
           this.lastLists.delete(key)
           if (this.lastLists.size >= LIST_KEEP) this.lastLists.delete(this.lastLists.keys().next().value)
-          this.lastLists.set(key, { result, at: Date.now() })
+          this.lastLists.set(key, { result, at: Date.now(), now })
         }
         return result
       }).finally(() => this.pendingLists.delete(key))
@@ -373,7 +384,7 @@ export class Queries {
         this.fullLists ??= new Map()
         this.fullLists.delete(key)
         if (this.fullLists.size >= LIST_FULL_KEEP) this.fullLists.delete(this.fullLists.keys().next().value)
-        this.fullLists.set(key, { list, at: Date.now() })
+        this.fullLists.set(key, { list, at: Date.now(), now })
       }
     }
     const items = []
