@@ -1,4 +1,10 @@
 import { finishSteps, runSliced, sortSlices } from '../../../store/src/work-slices.js'
+
+// Markets lists: how long a request waits for a fresh list before it takes the last finished one, how old that one may
+// be, and how many views keep one.
+export const LIST_WAIT_MS = 300
+export const LIST_STALE_MS = 120_000
+const LIST_KEEP = 64
 import { MARKET_POLICY } from '../../../store/src/markets.js'
 import { coverageTarget } from '../scheduler/index.js'
 import { exchangeRows, trackVenueVolumes } from './venue-trust.js'
@@ -263,15 +269,33 @@ export class Queries {
    */
   marketList(options = {}) { return finishSteps(this.marketListSteps(options, false)) }
 
+  // A sliced list on a busy node can take tens of seconds: its slices queue behind the price-book rebuild, and it
+  // starts again whenever a rebuild publishes before it finishes (owner node 12-03: Markets and Movers 35-39 s on
+  // every new book generation). A request therefore gets the fresh list when it is ready within LIST_WAIT_MS, and
+  // otherwise the last finished list for the same view while it is at most LIST_STALE_MS old; the fresh one keeps
+  // building and replaces it.
   marketListAsync(options = {}) {
     this.pendingLists ??= new Map()
+    this.lastLists ??= new Map()
     const { now, ...params } = options
     const key = JSON.stringify(params)
-    const pending = this.pendingLists.get(key)
-    if (pending) return pending
-    const result = this.readMarketList(options).finally(() => this.pendingLists.delete(key))
-    this.pendingLists.set(key, result)
-    return result
+    let pending = this.pendingLists.get(key)
+    if (!pending) {
+      pending = this.readMarketList(options).then(result => {
+        if (params.tab !== 'watch') {
+          this.lastLists.delete(key)
+          if (this.lastLists.size >= LIST_KEEP) this.lastLists.delete(this.lastLists.keys().next().value)
+          this.lastLists.set(key, { result, at: Date.now() })
+        }
+        return result
+      }).finally(() => this.pendingLists.delete(key))
+      this.pendingLists.set(key, pending)
+    }
+    const last = this.lastLists.get(key)
+    if (!last || Date.now() - last.at > LIST_STALE_MS) return pending
+    let timer
+    const waited = new Promise(resolve => { timer = setTimeout(resolve, LIST_WAIT_MS, last.result) })
+    return Promise.race([pending.catch(() => last.result), waited]).finally(() => clearTimeout(timer))
   }
 
   async readMarketList(options) {
