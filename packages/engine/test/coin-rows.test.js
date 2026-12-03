@@ -120,6 +120,23 @@ test('disagreeing references never become a conversion rate (DexScreener USDT $7
   assert.deepEqual(bitcoin.why.depegs, [])
 })
 
+test('the sparkline and candles API display repaired history', async t => {
+  const { store, request, trade } = await fixture(t)
+  const hour = 3600_000, from = start - 3 * hour
+  trade('BTC', 'USD', 51_617, 2)
+  store.recordPrices([
+    { asset: btc, at: from, price: '59543' },
+    { asset: btc, at: from + hour, price: '59542' },
+    { asset: btc, at: from + hour + 10, price: '5759.5' },
+    { asset: btc, at: from + 2 * hour, price: '59698' },
+  ])
+  await store.repairCandles()
+  const detail = await request('GET', '/assets/' + encodeURIComponent(btc))
+  assert.deepEqual(detail.spark7d.slice(0, 3), [59543, 59698, 59698])
+  const { candles } = await request('GET', '/assets/' + encodeURIComponent(btc) + '/candles', { tf: '1h', from, to: start })
+  assert.deepEqual(candles.map(row => [row.l, row.c]), [[59543, 59543], [59542, 59698], [59698, 59698]])
+})
+
 test('paging counters cover the collapsed list and sorting keeps one row per coin', async t => {
   const { request } = await tether(t)
   const all = await request('GET', '/markets')

@@ -2,6 +2,7 @@ import { gzipSync, gunzipSync } from 'node:zlib';
 import { compareDecimal, decimal, integer, page, timeRange } from './values.js';
 import { candlePacks } from './candle-packs.js';
 import { historicalClose } from './candle-prices.js';
+import { candleRepairs } from './candle-repair.js';
 import { finishSteps, WRITE_SLICE_MS } from './work-slices.js';
 import { PROJECTION_COMPACT_BATCHES, PROJECTION_COMPACT_MS } from './deferred-writes.js';
 
@@ -100,14 +101,19 @@ function candleOverlay(reader, packs) {
   // timestamp instead of sorting the union into a temporary B-tree.
   const publicFields = ['asset','tf','ts','open','high','low','close','samples'];
   const order = ' ORDER BY ts LIMIT :limit OFFSET :offset';
+  const descending = ' ORDER BY ts DESC LIMIT :limit OFFSET :offset';
   const list = reader.prepare(combine(publicFields, true, false) + order);
   const hourly = reader.prepare(combine(publicFields, true, true) + order);
+  const recent = reader.prepare(combine(publicFields, true, false) + descending);
+  const hourlyRecent = reader.prepare(combine(publicFields, true, true) + descending);
   const historical = ['ts','firstTs','lastTs','open','close'];
   const history = reader.prepare(combine(historical, true, false) + order);
   const hourlyHistory = reader.prepare(combine(historical, true, true) + order);
+  const previous = `coalesce((SELECT ${fields.close} FROM candle_buffer.deltas d
+    LEFT JOIN main.candles c USING(asset,tf,ts) WHERE d.asset=:asset AND d.tf=:tf AND d.ts=n.ts-:width),
+    (SELECT c.close FROM main.candles c WHERE c.asset=:asset AND c.tf=:tf AND c.ts=n.ts-:width))`;
   const preceding = sql => reader.prepare(`SELECT n.ts, n.lastTs>:at AS opening,
-    CASE WHEN n.lastTs<=:at THEN n.close ELSE n.open END AS close, (SELECT c.close FROM main.candles c
-    WHERE c.asset=:asset AND c.tf=:tf AND c.ts=n.ts-:width AND ${unmerged}) AS previous FROM (${sql}) n`);
+    CASE WHEN n.lastTs<=:at THEN n.close ELSE n.open END AS close, ${previous} AS previous FROM (${sql}) n`);
   const nearest = preceding(combine(historical, true, false, true) + ' ORDER BY ts DESC LIMIT 1');
   const nearestPack = preceding(`SELECT ${historical.map(name => 'c.' + name)}
     FROM candle_pack_rows c WHERE ${range('c')} AND c.ts>:after AND c.firstTs<=:at
@@ -124,6 +130,7 @@ function candleOverlay(reader, packs) {
     pageKeys, assetKeys,
     hide: row => drop.run(row.asset, row.tf, row.ts),
     list: args => (args.tf === '1h' ? hourly : list).all(args),
+    recent: args => (args.tf === '1h' ? hourlyRecent : recent).all(args),
     history: args => (args.tf === '1h' ? hourlyHistory : history).all(args),
     nearest(args) {
       let row = nearest.get(args);
@@ -511,7 +518,7 @@ function stagedCandles({ transaction, inTransaction, writer, reader, deferred, o
   }
 
   return {
-    record(delta) {
+    record(delta, note) {
       eachFrame(delta, row => {
         const key = barKey(row), old = deltas.get(key);
         if (!old) deltaBase.set(key, views.get(key));
@@ -521,6 +528,7 @@ function stagedCandles({ transaction, inTransaction, writer, reader, deferred, o
           else { deltas.delete(key); deltaBase.delete(key); }
         });
         project(row, true);
+        note(row);
       });
       if (!queued.get(1)) queued.set(1, true);
     },
@@ -539,7 +547,9 @@ function stagedCandles({ transaction, inTransaction, writer, reader, deferred, o
       if (remove(asset, true)) journal(asset, null, null, null, null);
     },
     has: row => views.has(barKey(row)),
+    journalBars: () => ({ count: views.size, rows: views.values() }),
     list: overlay.list,
+    recent: overlay.recent,
     history: overlay.history,
     nearest: overlay.nearest,
     import(row) { project(row, true); },
@@ -560,7 +570,7 @@ function stagedCandles({ transaction, inTransaction, writer, reader, deferred, o
 }
 
 /** @param {import('./database.js').StoreDatabase} db */
-export function candleAccessors(db) {
+export function candleAccessors(db, clock) {
   const { transaction, writer, reader, deferred } = db;
   const packs = deferred && candlePacks(db);
   const current = writer.prepare('SELECT * FROM candles WHERE asset=? AND tf=? AND ts=?');
@@ -577,24 +587,37 @@ export function candleAccessors(db) {
       bar.firstTs, bar.firstId, bar.lastTs, bar.lastId);
   }
   const staged = deferred && stagedCandles(db, packs, saveBar);
-  const candles = !staged && reader.prepare(`SELECT asset,tf,ts,open,high,low,close,samples FROM candles
-    WHERE asset=? AND tf=? AND ts>=? AND ts<? ORDER BY ts LIMIT ? OFFSET ?`);
-  const legacyHistory = !staged && reader.prepare(`SELECT ts,open,close,firstTs,lastTs FROM main.candles
+  const legacyQuery = `SELECT asset,tf,ts,open,high,low,close,samples FROM main.candles
+    WHERE asset=:asset AND tf=:tf AND ts>=:from AND ts<:to`;
+  const candles = !staged && reader.prepare(legacyQuery + ' ORDER BY ts LIMIT :limit OFFSET :offset');
+  const legacyRecent = !staged && reader.prepare(legacyQuery + ' ORDER BY ts DESC LIMIT :limit OFFSET :offset');
+  const raw = staged?.list ?? (args => candles.all(args));
+  const recent = staged?.recent ?? (args => legacyRecent.all(args));
+  const legacyHistory = !staged && writer.prepare(`SELECT ts,open,close,firstTs,lastTs FROM main.candles
     WHERE asset=:asset AND tf=:tf AND ts>=:from AND ts<:to ORDER BY ts LIMIT :limit OFFSET :offset`);
-  const legacyNearest = !staged && reader.prepare(`SELECT n.ts, n.lastTs>:at AS opening,
+  const legacyNearest = !staged && writer.prepare(`SELECT n.ts, n.lastTs>:at AS opening,
     CASE WHEN n.lastTs<=:at THEN n.close ELSE n.open END AS close, (SELECT p.close FROM main.candles p
     WHERE p.asset=:asset AND p.tf=:tf AND p.ts=n.ts-:width) AS previous FROM (
       SELECT ts,open,close,lastTs FROM main.candles WHERE asset=:asset AND tf=:tf
       AND ts>=:from AND ts<:to AND firstTs<=:at ORDER BY ts DESC LIMIT 1) n`);
   const history = staged?.history ?? (args => legacyHistory.all(args));
   const nearest = staged?.nearest ?? (args => legacyNearest.get(args));
+  const nextSeries = reader.prepare(`SELECT asset,tf FROM (
+    SELECT * FROM (SELECT asset,tf FROM main.candles WHERE (asset,tf)>(:asset,:tf) ORDER BY asset,tf LIMIT 1)
+    ${staged ? `UNION ALL SELECT * FROM (SELECT asset,tf FROM candle_buffer.deltas
+      WHERE (asset,tf)>(:asset,:tf) ORDER BY asset,tf LIMIT 1)
+    UNION ALL SELECT * FROM (SELECT asset,'1h' AS tf FROM store_candle_packs
+      WHERE asset>=:asset AND (asset>:asset OR :tf<'1h') ORDER BY asset LIMIT 1)` : ''}
+    ) ORDER BY asset,tf LIMIT 1`);
+  const repairs = candleRepairs(db, FRAMES, { raw, recent, nextSeries: (asset, tf) => nextSeries.get({ asset, tf }),
+    clock, journalBars: staged?.journalBars });
 
   // Apply only the new minute contributions. Reapplying a whole minute to its
   // parent would double-count samples, and rebuilding parents would lose history.
   function flush(minutes) {
     for (const delta of minutes.values()) {
-      if (staged) staged.record(delta);
-      else eachFrame(delta, saveBar);
+      if (staged) staged.record(delta, repairs.note);
+      else eachFrame(delta, row => { saveBar(row); repairs.note(row); });
     }
     minutes.clear();
   }
@@ -617,6 +640,7 @@ export function candleAccessors(db) {
         if (minutes.size >= 1024) flush(minutes);
       }
       flush(minutes);
+      repairs.wake();
       return recorded;
     });
   }
@@ -640,6 +664,8 @@ export function candleAccessors(db) {
       for (const row of imported) staged.import(row);
       staged.persistImports(imported);
     }
+    for (const row of imported) repairs.note(row);
+    repairs.wake();
     return imported.length;
   }
 
@@ -662,12 +688,15 @@ export function candleAccessors(db) {
       if (!row) return;
       return historicalClose(row, width, (from, to, limit) => history({ asset, tf, from, to, limit, offset: 0 }));
     },
+    repairCandles: repairs.run,
+    stopCandleRepair: repairs.stop,
     flushCandleProjection(maxRows) { staged?.materialize(maxRows); },
     relieveCandleProjection() { if (staged) finishSteps(staged.relieveSteps()); },
     *relieveCandleSteps() { if (staged) yield* staged.relieveSteps(); },
     clearCandles(asset) {
       return transaction(() => {
         staged?.remove(asset);
+        repairs.clear(asset);
         const packed = packs?.remove(asset) ?? 0;
         return packed + removeAsset.run(asset).changes;
       });
@@ -675,7 +704,7 @@ export function candleAccessors(db) {
     candles({ asset, tf = '1m', ...options }) {
       if (!Object.hasOwn(FRAMES, tf)) throw new RangeError('Unknown candle timeframe');
       const [from, to] = timeRange(options), [limit, offset] = page(options);
-      return staged ? staged.list({ asset, tf, from, to, limit, offset }) : candles.all(asset, tf, from, to, limit, offset);
+      return repairs.apply(asset, tf, raw({ asset, tf, from, to, limit, offset }));
     },
   };
 }

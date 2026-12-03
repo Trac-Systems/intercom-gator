@@ -34,7 +34,10 @@ export function openStore(options) {
         { maxLatestPairs: options.maxLatestPairs });
     }
     const { receiptRows, latestObservation, recordReportActivity, ...legacy } = observations;
-    const markets = marketAccessors(db), candles = candleAccessors(db);
+    const markets = marketAccessors(db);
+    const { stopCandleRepair, ...candles } = candleAccessors(db, options.clock ?? Date.now);
+    const close = db.close;
+    db.close = () => { stopCandleRepair(); close(); };
     const store = {
       ...db, ...markets, ...recordAccessors(db), ...candles, ...legacy, ...pruneAccessors({ ...db, ...markets, ...candles }),
     };

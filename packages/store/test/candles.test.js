@@ -88,6 +88,67 @@ test('historical close picks the latest eligible bucket across packed and active
   assert.equal(close(17 * hour + 30), '7');
 });
 
+test('startup repairs isolated prices across saved, packed and journal candles', async t => {
+  const open = storeOpener(t);
+  const options = { segmented: true, clock: () => 20 * day };
+  let s = open(options);
+  markets(s);
+  const insert = s.writer.prepare(`INSERT INTO candles VALUES ('eth:native',?,?,?,?,?,?,3,?,0,?,0)`);
+  for (const [tf, width] of [['1m', minute], ['5m', 5 * minute], ['1h', hour], ['1d', day]]) {
+    insert.run(tf, width, '59543', '59543', '59543', '59543', width, width);
+    insert.run(tf, 2 * width, '59542', '59708', '5759.5', '5759.5', 2 * width, 2 * width + 1);
+    insert.run(tf, 3 * width, '59719', '59719', '59698', '59698', 3 * width, 3 * width);
+  }
+  s.importHourlyCandles('eth:native', Array.from({ length: 300 }, (_, i) => ({
+    ts: (i + 100) * hour, open: '59543', high: i === 250 ? '160000' : '59543', low: '59543', close: '59543', source: 'fixture',
+  })));
+  s.recordPrices([price(30 * hour, '59543'), price(31 * hour, '8500'), price(32 * hour, '59543')]);
+  s.close();
+  s = open(options);
+  const before = bars(s, '1h');
+  assert.equal(before.find(r => r[0] === 31 * hour)[4], '8500');
+  const { changed } = await s.repairCandles();
+  assert.ok(changed >= 6);
+  for (const [tf, width] of [['1m', minute], ['5m', 5 * minute], ['1h', hour], ['1d', day]]) {
+    assert.deepEqual(bars(s, tf).find(r => r[0] === 2 * width), [2 * width, '59542', '59708', '59542', '59698', 3]);
+  }
+  assert.deepEqual(bars(s, '1h', { from: 350 * hour, limit: 1 }), [[350 * hour, '59543', '59543', '59543', '59543', 1]]);
+  assert.deepEqual(bars(s, '1h').find(r => r[0] === 31 * hour), [31 * hour, '59543', '59543', '59543', '59543', 1]);
+  s.close();
+  s = open(options);
+  assert.equal((await s.repairCandles()).scanned, 0);
+  assert.equal(bars(s, '1h').find(r => r[0] === 31 * hour)[4], '59543');
+  s.clearCandles('eth:native');
+  assert.deepEqual(bars(s, '1h'), []);
+});
+
+test('new closed candles are repaired and a late price can confirm the original move', async t => {
+  let now = minute;
+  const open = storeOpener(t);
+  const options = { segmented: true, clock: () => now };
+  let s = open(options);
+  markets(s);
+  await s.repairCandles();
+  for (const value of ['59000', '59000', '4100']) {
+    s.recordPrices([price(now, value)]);
+    now += minute;
+    await s.repairCandles();
+  }
+  s.recordPrices([price(now, '59000')]);
+  assert.equal(bars(s, '1m').find(r => r[0] === 3 * minute)[4], '4100');
+  s.close();
+  now += minute;
+  s = open(options);
+  await s.repairCandles();
+  assert.equal(bars(s, '1m').find(r => r[0] === 3 * minute)[4], '59000');
+  s.recordPrices([price(4 * minute + 1, '4200')]);
+  now += minute;
+  s.recordPrices([price(now, '4100')]);
+  await s.repairCandles();
+  assert.equal(bars(s, '1m').find(r => r[0] === 3 * minute)[4], '4100');
+  assert.equal(bars(s, '1m').find(r => r[0] === 4 * minute)[4], '4200');
+});
+
 test('scheduled candle compaction retires one sealed period while the other periods remain readable', t => {
   const open = storeOpener(t);
   let s = open({ segmented: true });

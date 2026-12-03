@@ -1,7 +1,12 @@
+import { compareDecimal } from './values.js';
+
 const CLOSE_FACTOR = 1.5;
+const WICK_FACTOR = 1.45;
 
 const agree = (a, b) => a > 0 && b > 0 && a <= 1.2 * b && b <= 1.2 * a;
+// Pool candles can have several empty buckets between observations.
 const candleNeighbourTime = width => width === 3_600_000 ? 6 * width : Math.max(2 * width, 15 * 60_000);
+export const wickNeighbourTime = width => width === 60_000 ? 90 * width : candleNeighbourTime(width);
 
 function neighbours(before, ts, after, distance) {
   return before && after && ts - before.ts <= distance && after.ts - ts <= distance;
@@ -37,4 +42,42 @@ export function historicalClose(bar, width, read) {
   const before = rows[i - 1], after = rows[i + 1];
   const prices = neighbours(before, bar.ts, after, distance) && replacement(close, before, after, CLOSE_FACTOR);
   return { close: prices ? (opening ? prices[0] : prices[1]) : close };
+}
+
+export function cleanCandle(earlier, before, bar, after, later, width) {
+  const distance = wickNeighbourTime(width);
+  if (!neighbours(before, bar.ts, after, distance)) return;
+  // Fast path for a bar whose entire range fits near at least one adjacent close.
+  const left = +before.close, right = +after.close, low = +bar.low, high = +bar.high;
+  if ((agree(low, left) && agree(high, left)) || (agree(low, right) && agree(high, right))) return;
+  const bodyTime = width === 60_000 ? 30 * width : candleNeighbourTime(width);
+  const nearby = neighbours(before, bar.ts, after, bodyTime);
+  const open = (nearby && replacement(bar.open, before, after, CLOSE_FACTOR)?.[0]) || bar.open;
+  const close = (nearby && replacement(bar.close, before, after, CLOSE_FACTOR)?.[1]) || bar.close;
+  if (!nearby && !(agree(+open, +close) && agree(+open, left) && agree(+close, right))) return;
+  let lows = replacement(bar.low, before, after, WICK_FACTOR);
+  let highs = replacement(bar.high, before, after, WICK_FACTOR);
+  const bodyLow = Math.min(+open, +close), bodyHigh = Math.max(+open, +close);
+  const checkLow = !lows && low < bodyLow / WICK_FACTOR;
+  const checkHigh = !highs && high > bodyHigh * WICK_FACTOR;
+  if ((checkLow || checkHigh) && agree(bodyLow, bodyHigh)) {
+    // One bad price can reach the wick of one bar and the close of the next.
+    // Check that neighbouring close with the surrounding bodies first.
+    const left = neighbours(earlier, before.ts, bar, distance) && replacement(before.close, earlier, bar, CLOSE_FACTOR)?.[1];
+    const right = neighbours(bar, after.ts, later, distance) && replacement(after.close, bar, later, CLOSE_FACTOR)?.[0];
+    const previous = left ? { ...before, close: left } : before;
+    const next = right ? { ...after, close: right } : after;
+    if (left || right) {
+      if (checkLow) lows = replacement(bar.low, previous, next, WICK_FACTOR);
+      if (checkHigh) highs = replacement(bar.high, previous, next, WICK_FACTOR);
+    }
+  }
+  const lowSpike = lows && low < Math.min(...lows);
+  const highSpike = highs && high > Math.max(...highs);
+  if (open === bar.open && close === bar.close && !lowSpike && !highSpike) return;
+
+  const upper = [open, close, ...(highSpike ? highs : [])].sort(compareDecimal).at(-1);
+  const lower = [open, close, ...(lowSpike ? lows : [])].sort(compareDecimal)[0];
+  return [open, highSpike || compareDecimal(bar.high, upper) < 0 ? upper : bar.high,
+    lowSpike || compareDecimal(bar.low, lower) > 0 ? lower : bar.low, close];
 }
