@@ -27,8 +27,11 @@ export const SPLIT_FACTOR = 10
 export const SPLIT_REVIEW_MS = 86_400_000
 export const SOURCE_SPLIT_FACTOR = 2
 export const CONTRACT_SPLIT_REASON = 'contract pools'
+export const CONTRACT_REFERENCE_FRESH_MS = 600_000
 const CONTRACT_SPLIT_CONFIRM_MS = 600_000
 const GAP = Math.log(SPLIT_FACTOR) + 1e-9
+
+export const isAddressProvider = provider => provider === 'llama-prices' || provider === 'jupiter'
 
 /** `cex:<venue>:<BASE>-<QUOTE>` → the venue and the venue's base label; null for DEX markets. */
 export function venueLabel(market) {

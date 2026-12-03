@@ -1,6 +1,6 @@
 import { medianPrice, multiplyPrice } from './decimal.js'
 import { coverageTarget } from '../scheduler/index.js'
-import { describeSplit, splitCollisions, splitContractMarkets, SOURCE_SPLIT_FACTOR, SPLIT_FACTOR,
+import { CONTRACT_REFERENCE_FRESH_MS, describeSplit, isAddressProvider, splitCollisions, splitContractMarkets, SOURCE_SPLIT_FACTOR, SPLIT_FACTOR,
   venueLabel, venueQuoteLabel } from './collisions.js'
 import { MARKET_POLICY } from '../../../store/src/markets.js'
 import { HYPEREVM_FULL_SUPPLY } from '../sources/supply-hyperliquid.js'
@@ -461,18 +461,25 @@ const TRUST_ORDER = { green: 0, yellow: 1, red: 2 }
 
 /** The weighted median USD price the deployment's own fresh, supported pools imply against counter assets whose price
  * does not rest on it; null without such evidence. */
-function ownEvidence(id, { byBase, byQuote, rates, paths, now }) {
+function ownEvidence(id, { byBase, byQuote, rates, paths, now, hasDepth }, referenceAgrees) {
   const implied = []
   for (const [list, side] of [[byBase.get(id), 'base'], [byQuote.get(id), 'quote']]) {
     for (const m of list ?? []) {
       if (!m.provenAgents.length || now - m.at > 3 * m.window || !(m.price > 0)) continue
       const counter = side === 'base' ? m.quote : m.base
       const rate = counter === id ? null : rates.get(counter)
-      if (!rate || rate.why.stale || rate.why.fresh === false || paths.get(rate)?.has(id) || rate.why.borrowedFrom ||
+      if (!rate || rate.trust === 'red' || rate.why.stale || rate.why.fresh === false ||
+          paths.get(rate)?.has(id) || rate.why.borrowedFrom ||
           !(counter === 'fiat:USD' || rate.why.provenSources > 0 || rate.why.referenceProviders?.length)) continue
+      if (rate.why.referenceProviders?.every(p => p === 'dexscreener')) continue
       const value = side === 'base' ? m.price * rate.price : rate.price / m.price
       if (!(value > 0) || !Number.isFinite(value)) continue
       const usd = m.usdVolume ?? (m.baseVolume > 0 ? m.baseVolume * (side === 'base' ? value : rate.price) : 0)
+      if (m.kind === 'dex') {
+        // Quiet pools can be out of date even when their balances were just read. When the measured sibling
+        // and the address reference agree, only pools with measured trading can outweigh both prices.
+        if (referenceAgrees ? usd < MARKET_POLICY.minPoolLiquidityUsd : !(usd > 0 || hasDepth(m))) continue
+      }
       implied.push({ value, usd })
     }
   }
@@ -527,7 +534,7 @@ function borrowRates(lenders, assets, context) {
   for (const [id, siblings] of lenders) {
     if (!byQuote.has(id)) continue
     const own = rates.get(id)
-    if (own && !own.why.stale && !own.why.referenceProviders?.length) continue
+    if (own && !own.why.stale && (own.why.sourceDisagreement || !own.why.referenceProviders?.length)) continue
     let lender = null
     for (const sibling of siblings) {
       const p = rates.get(sibling)
@@ -540,7 +547,11 @@ function borrowRates(lenders, assets, context) {
     }
     if (!lender) continue
     const off = value => value > 0 && Math.abs(value / lender.price - 1) > BORROW_BOUND + 1e-12
-    if (off(ownEvidence(id, context)) || off(references.get(id)?.price)) continue
+    const ref = references.get(id)
+    if (off(ref?.price)) continue
+    const referenceAgrees = ref && context.now - ref.at <= CONTRACT_REFERENCE_FRESH_MS &&
+      ref.why.referenceProviders?.some(isAddressProvider)
+    if (off(ownEvidence(id, context, referenceAgrees))) continue
     out.set(id, borrowedRate(assets.get(id), id, lender))
   }
   return out
@@ -673,7 +684,8 @@ export function* aggregateAssetsSteps(assets, markets, now, references = new Map
   }
   yield* rounds(true)
   // Borrowing is decided on the rates resolved without it, then the assets it makes reachable resolve in more rounds.
-  const borrowed = lenders?.size ? borrowRates(lenders, assets, { byBase, byQuote, rates, paths, references, now }) : new Map()
+  const borrowed = lenders?.size ? borrowRates(lenders, assets, { byBase, byQuote, rates, paths, references, now, hasDepth })
+    : new Map()
   if (borrowed.size) {
     for (const [id, rate] of borrowed) {
       paths.set(rate, new Set([id, rate.why.borrowedFrom, ...(paths.get(rates.get(rate.why.borrowedFrom)) ?? [])]))

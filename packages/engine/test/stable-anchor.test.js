@@ -216,3 +216,38 @@ test('an own fresh price wins, and a stale or reference-only sibling never lends
   assert.equal(out.get('x:usd').why.borrowedFrom, undefined)
   assert.equal(out.get('x:usd').price, 0.97)
 })
+
+test('quiet reverse pools cannot veto signed sibling prices that agree with deployment references', () => {
+  const deployments = [
+    { id: 'solana:USDT', lender: USDT, implied: 0.527, turnover: 0 },
+    { id: 'bsc:USDC', lender: USDC, implied: 0.915, turnover: 681 },
+    { id: STABLES.polygon, lender: USDT, implied: 5.477, turnover: 0 },
+  ]
+  const assets = new Map([USDT, USDC, ...deployments.map(d => d.id)].map(id => [id, { id, stable: true }]))
+  const markets = [], pools = [], references = new Map(), lenders = new Map()
+  const market = (id, base, quote, price, usdVolume, kind = 'cex') => ({
+    id, base, quote, price, priceText: String(price), usdVolume, kind, exchange: id.split(':')[1],
+    at: start, window: 600_000, agents: ['me'], provenAgents: ['me'], ownFresh: true, spread: 0,
+  })
+  for (const [id, label, price] of [[USDT, 'USDT', 0.9985], [USDC, 'USDC', 0.9998]]) {
+    for (const venue of ['first', 'second']) markets.push(market(`cex:${venue}:${label}-USD`, id, 'fiat:USD', price, 1e6))
+  }
+  for (const { id, lender, implied, turnover } of deployments) {
+    const counter = id.split(':')[0] + ':counter'
+    assets.set(counter, { id: counter })
+    for (const venue of ['first', 'second']) markets.push(market(`cex:${venue}:${counter}-USD`, counter, 'fiat:USD', 10, 1e6))
+    pools.push(market(`dex:${counter}`, counter, id, 10 / implied, turnover, 'dex'))
+    references.set(id, { asset: id, price: 0.9993, at: start, trust: 'yellow',
+      why: { stale: false, fresh: true, depegs: [], referenceProviders: ['llama-prices'] } })
+    lenders.set(id, [lender])
+  }
+  const rebuild = () => aggregateAssets(assets, [...markets, ...pools], start, references,
+    { lenders, hasDepth: m => m.id === 'dex:bsc:counter' })
+  const out = rebuild()
+  for (const { id, lender } of deployments) {
+    assert.equal(out.get(id).trust, 'green')
+    assert.equal(out.get(id).why.borrowedFrom, lender)
+  }
+  pools[1].usdVolume = 25_000
+  assert.equal(rebuild().get('bsc:USDC').why.borrowedFrom, undefined, 'an actively trading pool still vetoes off-peg borrowing')
+})
