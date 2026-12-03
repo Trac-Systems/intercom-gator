@@ -4,6 +4,7 @@ import { runSliced } from './work-slices.js';
 const PAGE = 256;
 const REPAIR_ID = 'store:isolated-candle-prices';
 const prices = ['open', 'high', 'low', 'close'];
+
 // Store only the changed bars. Raw contributions remain available when late
 // samples change a bar or its neighbours, including across journal compaction.
 export function candleRepairs({ writer, reader, transaction, onRollback }, frames, { raw, recent, nextSeries, clock, journalBars }) {
@@ -103,6 +104,7 @@ export function candleRepairs({ writer, reader, transaction, onRollback }, frame
         const result = yield* scan(asset, tf, at);
         scanned += result.scanned;
         changed += result.changed;
+        if (stopped) break;
         series = nextSeries(asset, tf);
         yield;
       }
