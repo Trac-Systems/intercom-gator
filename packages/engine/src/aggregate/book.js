@@ -1031,8 +1031,12 @@ export class MarketBook {
       const off = day > 0 && result.change24h != null ? Math.abs(Math.log((1 + result.change24h / 100) / day)) : 0
       // When venues are nearly flat, a double-digit historical move needs much less leeway.
       const flat = day > 0 && Math.abs(Math.log(day)) <= Math.log(FLAT_DAY_FACTOR)
+      // Sources that disagree and no venue day move to check against: a history far from the price (often written by
+      // markets now excluded, e.g. an exchange ticker that names another token) is withheld, then reset like a break.
+      const unchecked = !(day > 0) && !!result.why?.sourceDisagreement && result.change24h != null &&
+        Math.abs(Math.log(1 + result.change24h / 100)) > Math.log(HISTORY_BREAK_FACTOR)
       let reset = false
-      if (result.trust !== 'red' && off > Math.log(flat ? FLAT_HISTORY_BREAK_FACTOR : HISTORY_BREAK_FACTOR) &&
+      if (result.trust !== 'red' && (unchecked || off > Math.log(flat ? FLAT_HISTORY_BREAK_FACTOR : HISTORY_BREAK_FACTOR)) &&
           !(this.historyResets.get(result.asset) > now - HISTORY_RESET_GAP_MS)) {
         const since = this.historyBreaks.get(result.asset) ?? now
         this.historyBreaks.set(result.asset, since)
@@ -1049,6 +1053,7 @@ export class MarketBook {
         result.change24h = (day - 1) * 100
       }
       if (reset) result.change1h = result.change7d = null
+      if (unchecked) result.change1h = result.change24h = result.change7d = null
       result.trending = Math.log1p(result.volume24h) * (1 + Math.abs(result.change24h ?? 0) / 100)
       const previous = this.snapshots.get(result.asset)
       // Candles chart the aggregated price only, never raw quotes (a dead pair would draw false wicks).

@@ -406,3 +406,34 @@ test('staggered quiet pools show disagreement with yellow trust while trading po
   n.pool('quiet-2', meme, weth, 3 / 2_000, { volume: 10_000, depth: 100_000 })
   assert.equal(n.read(meme).trust, 'red')
 })
+
+test('history written by a ticker that named another token is withheld and then reset', t => {
+  const n = fixture(t)
+  n.registry.assets.get(legacy.id).rank = 346
+  n.store.recordPrices([
+    { asset: legacy.id, price: '0.19', at: start - 7 * day },
+    { asset: legacy.id, price: '0.1903', at: start - day },
+    { asset: legacy.id, price: '0.1811', at: start - hour },
+  ])
+  const reference = n.store.writer.prepare('INSERT OR REPLACE INTO engine_references VALUES (?,?,?,?)')
+  const tick = () => {
+    n.cex('theta', weth, 2_000)
+    for (const venue of venues.slice(0, -1)) n.cex(venue, legacy, 0.1815, { volume: 1e6 })
+    reference.run(legacy.id, 'llama-prices', 0.9938, n.now)
+  }
+  n.pool('old-v3', legacy, weth, 0.992 / 2_000, { depth: 25_000, at: start })
+  tick()
+  let p = n.read(legacy)
+  assert.ok(p.price > 0.99 && p.price < 1, String(p.price))
+  assert.equal(p.why.sourceDisagreement, true)
+  assert.equal(p.change24h, null, 'no +422% from the old ticker history')
+  assert.equal(p.change1h, null)
+  assert.equal(p.change7d, null)
+  n.now += 11 * minute
+  tick()
+  p = n.read(legacy)
+  assert.equal(p.change24h, null)
+  for (const tf of ['1h', '1d']) {
+    assert.ok(!n.store.candles({ asset: legacy.id, tf }).some(b => +b.close < 0.5), tf + ' bars from the old ticker are gone')
+  }
+})
