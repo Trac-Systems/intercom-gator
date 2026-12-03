@@ -383,3 +383,26 @@ test('an unresolved two-way split uses an actual quote with red trust and adds n
   assert.ok(p.why.spreadPct > 100)
   assert.equal(n.store.candles({ asset: rai.id, tf: '1m' }).length, 0)
 })
+
+test('staggered quiet pools show disagreement with yellow trust while trading pools can make it red', t => {
+  const n = fixture(t)
+  n.cex('alpha', weth, 2_000)
+  n.pool('quiet-1', meme, weth, 1 / 2_000, { depth: 100_000 })
+  n.now += 50_000
+  n.cex('alpha', weth, 2_000)
+  n.pool('quiet-2', meme, weth, 3 / 2_000, { depth: 100_000 })
+  n.pool('linked', second, meme, 2)
+  const p = n.read(meme)
+  assert.ok([1, 3].includes(p.price))
+  assert.equal(p.trust, 'yellow')
+  assert.equal(p.why.sourceDisagreement, true)
+  assert.ok(p.why.spreadPct > 50)
+  const linked = n.book.snapshots.get(second.id)
+  assert.equal(linked.trust, 'red')
+  assert.equal(linked.why.quoteDisagreement, true)
+  n.now += 1_000
+  n.cex('alpha', weth, 2_000)
+  n.pool('quiet-1', meme, weth, 1 / 2_000, { volume: 30_000, depth: 100_000, at: start + 1_000 })
+  n.pool('quiet-2', meme, weth, 3 / 2_000, { volume: 10_000, depth: 100_000 })
+  assert.equal(n.read(meme).trust, 'red')
+})

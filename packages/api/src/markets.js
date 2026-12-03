@@ -104,7 +104,8 @@ export function marketViews(app, people) {
       gap != null ? (w.disagreementRecorded ? `Contract and exchange prices were ${gap}% apart when separated` :
         `Contract and exchange prices are ${gap}% apart`) +
         (w.referenceProviders?.length && w.fresh === false ? '. Address reference is past its live window' : '') :
-        w.stale ? 'Stale observations' : w.sourceDisagreement ? 'Market prices disagree' : null;
+        w.stale ? 'Stale observations' : w.sourceDisagreement ? 'Market prices disagree' :
+          w.quoteDisagreement ? 'Prices disagree for a currency used to convert these markets' : null;
     return { ...w, reporters: w.agents, state: price?.trust, window: windows.map(w => w + ' min').join(' / ') || null,
       sources, spotCheck: spotCheck(id, rows), note };
   }
