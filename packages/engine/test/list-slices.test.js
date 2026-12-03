@@ -76,3 +76,69 @@ test('a request gets the last finished Markets list at once while a slow fresh o
   await assert.rejects(q.marketListAsync({ ...options, offset: 20 }), /went away/)
   assert.deepEqual(await q.marketListAsync(options), first)
 })
+
+test('a Markets list finishes even when the book rebuilds during every slice (12-03 large node: Trending never loaded)', async t => {
+  const { engine, book, update, close } = wideBook(1500, { dex: true })
+  t.after(close)
+  update()
+  book.rebuildNow(BOOK_TIME)
+  const q = engine.queries, options = { tab: 'trending', limit: 50 }
+  const expected = q.marketList(options)
+  q.lists = undefined
+  // Each yielded slice sees a new book generation, as when rebuilds outpace a list build.
+  const steps = q.marketListSteps.bind(q)
+  let swaps = 0
+  q.marketListSteps = function* (...args) {
+    const inner = steps(...args)
+    for (;;) {
+      const { done, value } = inner.next()
+      if (done) return value
+      book.snapshots = new Map(book.snapshots); swaps++
+      yield value
+    }
+  }
+  const result = await Promise.race([q.marketListAsync(options), new Promise((_, reject) => setTimeout(() => reject(new Error('list never finished')), 5000))])
+  assert.ok(swaps > 2)
+  assert.deepEqual(result.items.map(r => r.id), expected.items.map(r => r.id))
+})
+
+test('a Markets list older than LIST_STALE_MS is still served at once while its new build runs', async t => {
+  const { LIST_WAIT_MS, LIST_STALE_MS, LIST_SERVE_MAX_MS } = await import('../src/aggregate/queries.js')
+  const { engine, book, update, close } = wideBook(200, { dex: true })
+  t.after(close)
+  update()
+  book.rebuildNow(BOOK_TIME)
+  const q = engine.queries, options = { tab: 'gainers', limit: 20 }
+  const first = await q.marketListAsync(options), key = JSON.stringify(options)
+  q.lastLists.get(key).at = Date.now() - LIST_STALE_MS - 60_000
+  const read = q.readMarketList.bind(q)
+  let release
+  q.readMarketList = async opts => { await new Promise(r => { release = r }); return read(opts) }
+  const started = performance.now()
+  assert.deepEqual(await q.marketListAsync(options), first)
+  assert.ok(performance.now() - started < LIST_WAIT_MS + 200)
+  release(); await new Promise(r => setTimeout(r, 20))
+  // Past LIST_SERVE_MAX_MS the request waits for the new list again.
+  q.lastLists.get(key).at = Date.now() - LIST_SERVE_MAX_MS - 1
+  q.readMarketList = async () => ({ items: [], total: 0, hidden: {}, fresh: true })
+  assert.equal((await q.marketListAsync(options)).fresh, true)
+})
+
+test('large nodes allow ~60 s old prices and space rebuilds up to 45 s; small nodes keep 15 s / 10 s', async t => {
+  const { LARGE_READ_LIMIT_MS } = await import('../src/aggregate/book.js')
+  const { book, update, close } = wideBook(50, { dex: true })
+  t.after(() => { clearTimeout(book.rebuildTimer); close() })
+  update()
+  book.rebuildNow(BOOK_TIME)
+  book.rebuildMs = 500
+  assert.equal(book.readLimitMs(), 15_000)
+  book.rebuildMs = 10_000
+  assert.equal(book.readLimitMs(), LARGE_READ_LIMIT_MS)
+  book.refreshed = book.clock(); book.rebuilding = null; clearTimeout(book.rebuildTimer); book.rebuildTimer = null
+  book.scheduleRebuild()
+  assert.equal(book.rebuildTimer._idleTimeout, 40_000, '4 x a 10 s rebuild, under the 45 s large-node cap')
+  clearTimeout(book.rebuildTimer); book.rebuildTimer = null; book.rebuildMs = 2_000
+  book.scheduleRebuild()
+  assert.equal(book.rebuildTimer._idleTimeout, 8_000)
+  clearTimeout(book.rebuildTimer); book.rebuildTimer = null
+})

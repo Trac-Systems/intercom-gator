@@ -4,6 +4,8 @@ import { finishSteps, runSliced, sortSlices } from '../../../store/src/work-slic
 // be, and how many views keep one.
 export const LIST_WAIT_MS = 300
 export const LIST_STALE_MS = 120_000
+// A list older than LIST_STALE_MS is still served after LIST_WAIT_MS while its new build runs, up to this age.
+export const LIST_SERVE_MAX_MS = 15 * 60_000
 const LIST_KEEP = 64
 import { MARKET_POLICY } from '../../../store/src/markets.js'
 import { coverageTarget } from '../scheduler/index.js'
@@ -292,7 +294,8 @@ export class Queries {
       this.pendingLists.set(key, pending)
     }
     const last = this.lastLists.get(key)
-    if (!last || Date.now() - last.at > LIST_STALE_MS) return pending
+    // 12-03: a list older than LIST_STALE_MS used to wait for the new build; on a large node that took up to a minute.
+    if (!last || Date.now() - last.at > LIST_SERVE_MAX_MS) return pending
     let timer
     const waited = new Promise(resolve => { timer = setTimeout(resolve, LIST_WAIT_MS, last.result) })
     return Promise.race([pending.catch(() => last.result), waited]).finally(() => clearTimeout(timer))
@@ -300,14 +303,17 @@ export class Queries {
 
   async readMarketList(options) {
     const { book } = this.engine
-    for (;;) {
+    // The first try uses one book generation. A rebuild during it restarts the build once; the second try finishes even
+    // if prices move again (12-03 owner node: rebuilds outpaced list builds and Trending never loaded). The scan reads each
+    // asset once in id order, so such a list only mixes rows from two consecutive rebuilds.
+    for (let attempt = 0; ; attempt++) {
       const snapshots = book.refresh()
-      const result = await runSliced(this.marketListSteps(options, true, snapshots))
+      const result = await runSliced(this.marketListSteps(options, true, snapshots, attempt === 0))
       if (result) return result
     }
   }
 
-  *marketListSteps(options = {}, sliced = true, snapshots = this.engine.book.refresh()) {
+  *marketListSteps(options = {}, sliced = true, snapshots = this.engine.book.refresh(), strict = true) {
     const { book } = this.engine
     const tab = options.tab ?? 'all'
     const { sort, order } = listOrder(options)
@@ -323,7 +329,7 @@ export class Queries {
         if (step.done) { list = step.value; break }
         if (sliced) yield
         // The paged scan must use one complete book generation.
-        if (book.snapshots !== snapshots) return
+        if (strict && book.snapshots !== snapshots) return
       }
       if (tab !== 'watch') {
         if (cache.size >= 16) cache.delete(cache.keys().next().value)
@@ -334,7 +340,7 @@ export class Queries {
     for (const { row, spark } of list.rows.slice(offset, offset + limit)) {
       items.push({ ...(typeof row === 'function' ? row() : row), spark7d: this.spark(spark) })
       if (sliced) yield
-      if (book.snapshots !== snapshots) return
+      if (strict && book.snapshots !== snapshots) return
     }
     return { items, total: list.rows.length, hidden: { ...list.hidden } }
   }

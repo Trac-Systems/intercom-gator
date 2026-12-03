@@ -70,6 +70,13 @@ export const HISTORY_TTL_MS = 60_000
 // The 24h/7d figures read hourly candles that closed a day or a week ago; they only move when the hour changes.
 export const HOURLY_HISTORY_TTL_MS = 10 * 60_000
 const SPACING_CAP_MS = 10_000
+// Large nodes (owner node 12-03: 273k priced assets, one rebuild 9-12 s CPU / 17-35 s wall) capped at 10 s spacing kept a
+// rebuild running a third of the time and every rebuild restarted the sliced market lists, so a tab could wait a minute
+// or never load. Once one rebuild costs LARGE_REBUILD_MS of CPU, prices may be up to LARGE_READ_LIMIT_MS old (owner
+// 12-03: "yes" to ~60 s on large nodes) and the spacing cap rises to LARGE_SPACING_CAP_MS (4 x rebuild, ~20% share).
+export const LARGE_REBUILD_MS = 3_000
+export const LARGE_READ_LIMIT_MS = 60_000
+const LARGE_SPACING_CAP_MS = 45_000
 const retaining = new WeakSet()
 
 function retainComparisons(store) {
@@ -756,19 +763,23 @@ export class MarketBook {
       // running back to back (profile: 37% of the main thread vs the 20% target; dashboards took seconds to load).
       // It now waits like any other change; prices are still never older than READ_LIMIT_MS.
       const age = now - this.refreshed
-      if (this.rebuildError || age >= READ_LIMIT_MS) this.scheduleRebuild(true)
+      if (this.rebuildError || age >= this.readLimitMs()) this.scheduleRebuild(true)
       else if (halted || age >= (this.dirty ? this.maxStaleMs : 1000)) this.scheduleRebuild()
       return this.snapshots
     }
     if (!halted && now - this.refreshed < (this.dirty ? this.maxStaleMs : 1000)) return this.snapshots
     return this.rebuildNow(now)
   }
+  /** A node whose last rebuild cost at least LARGE_REBUILD_MS of main-thread time. */
+  large() { return this.rebuildMs >= LARGE_REBUILD_MS }
+  /** How old served prices may get before the next rebuild starts at once. */
+  readLimitMs() { return this.large() ? LARGE_READ_LIMIT_MS : READ_LIMIT_MS }
   /** A background rebuild, spaced so rebuilds take at most ~1/(1+REBUILD_SPACING) of the main thread. */
   scheduleRebuild(soon = false) {
     if (this.rebuilding || this.stopped || (this.rebuildTimer && (!soon || this.rebuildError))) return
     clearTimeout(this.rebuildTimer)
     const wait = this.rebuildError ? 1000 : soon ? 0 :
-      Math.min(SPACING_CAP_MS, Math.max(0, this.refreshed + REBUILD_SPACING * this.rebuildMs - this.clock()))
+      Math.min(this.large() ? LARGE_SPACING_CAP_MS : SPACING_CAP_MS, Math.max(0, this.refreshed + REBUILD_SPACING * this.rebuildMs - this.clock()))
     this.rebuildTimer = setTimeout(() => { this.rebuildTimer = null; this.rebuildSliced() }, wait)
     this.rebuildTimer.unref?.()
   }
@@ -824,7 +835,7 @@ export class MarketBook {
   *rebuildSteps(now, sliced) {
     let busy = 0, mark = performance.now()
     // A rebuild that starts after the last one went stale takes larger slices, so readers get fresh prices sooner.
-    const sliceMs = now - this.refreshed >= READ_LIMIT_MS && this.refreshed > -Infinity
+    const sliceMs = now - this.refreshed >= this.readLimitMs() && this.refreshed > -Infinity
       ? Math.max(this.sliceMs, STALE_SLICE_MS) : this.sliceMs
     const late = () => sliced && performance.now() - mark > sliceMs
     const finish = function* (steps) {
