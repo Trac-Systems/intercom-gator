@@ -137,6 +137,39 @@ test('an exchange price is held stale through an outage and restart even with a 
   assert.equal(n.read(dollar).visibility, 'live')
 })
 
+test('a quiet venue day stops a false 18% move and persistent disagreement clears existing candles', t => {
+  const n = fixture(t)
+  n.store.recordPrices([
+    { asset: dollar.id, price: '1.0001', at: start - 7 * day },
+    { asset: dollar.id, price: '1.2216', at: start - day },
+    { asset: dollar.id, price: '86.9', at: start - 2 * hour },
+    { asset: dollar.id, price: '0.41', at: start - hour },
+    { asset: weth.id, price: '59733', at: start - day },
+  ])
+  const tick = () => {
+    n.cex('alpha', dollar, 0.99924, { dayRatio: 0.9995 })
+    n.cex('beta', dollar, 0.99924, { dayRatio: 0.9995 })
+    n.cex('gamma', weth, 51808, { dayRatio: 51808 / 59733 })
+  }
+  tick()
+  const before = n.read(dollar)
+  assert.ok(Math.abs(before.change24h + 0.05) < 1e-8)
+  assert.equal(before.change7d, null)
+  assert.ok(n.book.snapshots.get(weth.id).change24h < -12)
+  assert.ok(n.store.candles({ asset: dollar.id, tf: '1h' }).some(b => b.close === '1.2216'))
+  n.now += 11 * minute
+  tick()
+  const after = n.read(dollar)
+  assert.ok(Math.abs(after.change24h + 0.05) < 1e-8)
+  assert.equal(after.change1h, null)
+  assert.equal(after.change7d, null)
+  for (const tf of ['1m', '1h', '1d']) {
+    const bars = n.store.candles({ asset: dollar.id, tf })
+    assert.deepEqual(bars.map(b => [b.open, b.high, b.low, b.close]), [['0.99924', '0.99924', '0.99924', '0.99924']])
+  }
+  assert.equal(n.read(dollar).change1h, null, 'the prior hour is gone from the in-memory history lookup too')
+})
+
 test('a renamed exchange ticker is quarantined immediately and detached only after fresh, repeated contract evidence', t => {
   const n = fixture(t)
   const readPools = () => {

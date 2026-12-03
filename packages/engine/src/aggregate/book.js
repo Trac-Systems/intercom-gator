@@ -25,6 +25,9 @@ const DAY_TICK_MS = 2 * 3600_000
 // bars are dropped (at most once a day) so its chart and change7d lose the cliff; the seeder refills them from the
 // current venues. The daily cap bounds a venue whose open is not a rolling 24 h one.
 const HISTORY_BREAK_FACTOR = 1.4
+const FLAT_DAY_FACTOR = 1.02
+const FLAT_DAY_CHECK_FACTOR = 1.05
+const FLAT_HISTORY_BREAK_FACTOR = 1.10
 const HISTORY_BREAK_MS = 600_000
 const HISTORY_RESET_GAP_MS = DAY
 export const PROVEN = 3
@@ -1003,22 +1006,26 @@ export class MarketBook {
         result[field] = old[i] && +old[i].close > 0 ? (result.price / +old[i].close - 1) * 100 : null
       })
       const off = day > 0 && result.change24h != null ? Math.abs(Math.log((1 + result.change24h / 100) / day)) : 0
-      if (off > Math.log(HISTORY_BREAK_FACTOR) && !(this.historyResets.get(result.asset) > now - HISTORY_RESET_GAP_MS)) {
+      // When venues are nearly flat, a double-digit historical move needs much less leeway.
+      const flat = day > 0 && Math.abs(Math.log(day)) <= Math.log(FLAT_DAY_FACTOR)
+      let reset = false
+      if (result.trust !== 'red' && off > Math.log(flat ? FLAT_HISTORY_BREAK_FACTOR : HISTORY_BREAK_FACTOR) &&
+          !(this.historyResets.get(result.asset) > now - HISTORY_RESET_GAP_MS)) {
         const since = this.historyBreaks.get(result.asset) ?? now
         this.historyBreaks.set(result.asset, since)
         if (now - since >= HISTORY_BREAK_MS) {
           drops.push(result.asset)
-          this.historyBreaks.delete(result.asset)
-          this.historyResets.set(result.asset, now)
+          reset = true
         }
       } else this.historyBreaks.delete(result.asset)
       if (day > 0 && (result.change24h == null ||
-          Math.abs(Math.log((1 + result.change24h / 100) / day)) > Math.log(DAY_CHECK_FACTOR))) {
+          off > Math.log(flat ? FLAT_DAY_CHECK_FACTOR : DAY_CHECK_FACTOR))) {
         // The history disagrees with the venues (or is missing): their move stands; the 7 d figure rests on the
         // same history, so it is withheld until it agrees again.
         if (result.change24h != null) result.change7d = null
         result.change24h = (day - 1) * 100
       }
+      if (reset) result.change1h = result.change7d = null
       result.trending = Math.log1p(result.volume24h) * (1 + Math.abs(result.change24h ?? 0) / 100)
       const previous = this.snapshots.get(result.asset)
       // Candles chart the aggregated price only, never raw quotes (a dead pair would draw false wicks).
@@ -1028,7 +1035,7 @@ export class MarketBook {
         result.trust !== 'red' &&
         !result.why?.stale &&
         result.at <= now &&
-        (!previous || result.at !== previous.at || result.priceText !== previous.priceText)
+        (reset || !previous || result.at !== previous.at || result.priceText !== previous.priceText)
       )
         samples.push({ asset: result.asset, price: sample, at: result.at })
     }
@@ -1250,12 +1257,19 @@ export class MarketBook {
         if (i < firstSample) end = Math.min(firstSample, i + 64)
         else end = Math.min(end, i + 16)
       }
+      const start = i
       this.store.transaction(() => {
         while (i < end) {
           ops[i++]()
           if (late()) break
         }
       })
+      for (let j = start; j < Math.min(i, firstSample); j++) {
+        const asset = drops[j]
+        this.historyBreaks.delete(asset)
+        this.historyResets.set(asset, now)
+        for (const { key } of changes) this.historyCache.delete(asset + key)
+      }
       if (i < ops.length) { busy += performance.now() - mark; yield; mark = performance.now() }
     }
     for (const result of changed.values()) {
