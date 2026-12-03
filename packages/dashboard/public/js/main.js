@@ -557,12 +557,16 @@ async function boot() {
   if (api.mode === 'offline') { showOffline(); return; }
   if (api.mode === 'demo') showDemoBanner();
   try {
-    const [me, mk, nw, net] = await Promise.all([api.me(), ctx.cached('markets:all', () => api.markets({ tab: 'all' })), ctx.cached('new', () => api.newTokens()), api.network()]);
+    // The New list only feeds the menu count; on a large node it takes 1-2 s, so it must not hold up the first view.
+    ctx.cached('new', () => api.newTokens()).then((nw) => {
+      ctx.noteTokens(nw.items);
+      newCount = nw.items.length >= 100 ? '99+' : nw.items.length;
+      renderNav();
+    }, () => { /* the count stays empty */ });
+    const [me, mk, net] = await Promise.all([api.me(), ctx.cached('markets:all', () => api.markets({ tab: 'all' })), api.network()]);
     ctx.me = me; ctx.watch = new Set(me.watchlist || []);
     ctx.notePerson(me);
-    ctx.noteTokens(mk.items); ctx.noteTokens(nw.items);
-    newCount = nw.items.length;
-    if (newCount >= 100) newCount = '99+';
+    ctx.noteTokens(mk.items);
     ctx.network = net;
     $('#rph').textContent = cnt(net.myReportsPerHour);
   } catch (e) {
