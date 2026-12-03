@@ -609,6 +609,9 @@ export function candleAccessors(db, clock) {
       AND ts>=:from AND ts<:to AND firstTs<=:at ORDER BY ts DESC LIMIT 1) n`);
   const neighbour = staged?.neighbour ?? ((args, before) => (before ? legacyBefore : legacyAfter).get(args));
   const nearest = staged?.nearest ?? (args => legacyNearest.get(args));
+  const anyHistory = (staged ? reader : writer).prepare(`SELECT 1 FROM main.candles WHERE asset=:asset
+    ${staged ? `UNION ALL SELECT 1 FROM candle_buffer.deltas WHERE asset=:asset
+      UNION ALL SELECT 1 FROM store_candle_packs WHERE asset=:asset` : ''} LIMIT 1`);
   const nextSeries = reader.prepare(`SELECT asset,tf FROM (
     SELECT * FROM (SELECT asset,tf FROM main.candles WHERE (asset,tf)>(:asset,:tf) ORDER BY asset,tf LIMIT 1)
     ${staged ? `UNION ALL SELECT * FROM (SELECT asset,tf FROM candle_buffer.deltas
@@ -695,6 +698,7 @@ export function candleAccessors(db, clock) {
       if (!row) return;
       return historicalClose(row, width, asset, tf, neighbour);
     },
+    hasCandles: asset => !!anyHistory.get({ asset }),
     repairCandles: repairs.run,
     stopCandleRepair: repairs.stop,
     flushCandleProjection(maxRows) { staged?.materialize(maxRows); },

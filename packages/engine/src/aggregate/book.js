@@ -17,6 +17,7 @@ import { poolAdmissionCache } from './pool-depths.js'
 export const REFERENCE_AGREEMENT = Object.freeze({ stable: 0.02, other: 0.1 })
 
 const DAY = 86400_000
+const NO_HISTORICAL_CLOSES = [null, null, null]
 // change24h from the node's hourly history must agree with the venues' own 24 h move within this factor. History
 // written while another listing set the price (INDEX at $0.0046 before Coinbase's $0.209; CTX at HTX's $0.54) would
 // otherwise rank the asset first among gainers or losers.
@@ -998,18 +999,30 @@ export class MarketBook {
         const at = now - offset
         const width = tf === '1m' ? 60000 : 3600000
         const ts = Math.floor(at / width) * width
-        return { field, tf, at, from: ts - tolerance, to: ts + 1, key: '|' + offset + '|' + ts,
-          until: now + (tf === '1h' ? HOURLY_HISTORY_TTL_MS : HISTORY_TTL_MS) }
+        // Each change only reads one bucket at a time. Drop the old bucket
+        // together so a rebuild can use the existing asset keys directly.
+        let bucket = this.historyCache.get(field)
+        if (bucket?.ts !== ts) this.historyCache.set(field, bucket = { ts, entries: new Map() })
+        const until = now + (tf === '1h' ? HOURLY_HISTORY_TTL_MS : HISTORY_TTL_MS)
+        return { field, tf, at, from: ts - tolerance, to: ts + 1, entries: bucket.entries,
+          until, missing: { value: null, until } }
       })
-    const history = (asset, cached) => changes.map(({ tf, at, from, to, key, until }) => {
+    const history = (asset, cached) => {
       // The older candles behind the live figures barely move between rebuilds.
-      const cacheKey = cached ? asset + key : null
-      const hit = cached && this.historyCache.get(cacheKey)
-      if (hit && hit.until > now) return hit.value
-      const value = this.history({ asset, tf, at, from, to }) ?? null
-      if (cached) this.historyCache.set(cacheKey, { value, until })
-      return value
-    })
+      const closes = []
+      for (const { tf, at, from, to, entries, missing, until } of changes) {
+        const hit = cached && entries.get(asset)
+        if (hit && hit.until > now) {
+          closes.push(hit.value)
+          continue
+        }
+        const close = this.history({ asset, tf, at, from, to })?.close
+        const value = close == null ? null : +close
+        if (cached) entries.set(asset, value == null ? missing : { value, until })
+        closes.push(value)
+      }
+      return closes
+    }
     yield* finish(this.persistedPrices.load())
     // Change figures, history breaks and candle samples: this rebuild's own objects and book-private state only.
     const samples = [], drops = []
@@ -1023,9 +1036,10 @@ export class MarketBook {
         continue
       }
       const old = history(result.asset, true)
-      changes.forEach(({ field }, i) => {
-        result[field] = old[i] && +old[i].close > 0 ? (result.price / +old[i].close - 1) * 100 : null
-      })
+      for (let i = 0; i < changes.length; i++) {
+        const close = old[i]
+        result[changes[i].field] = close > 0 ? (result.price / close - 1) * 100 : null
+      }
       const off = day > 0 && result.change24h != null ? Math.abs(Math.log((1 + result.change24h / 100) / day)) : 0
       // When venues are nearly flat, a double-digit historical move needs much less leeway.
       const flat = day > 0 && Math.abs(Math.log(day)) <= Math.log(FLAT_DAY_FACTOR)
@@ -1065,10 +1079,11 @@ export class MarketBook {
       )
         samples.push({ asset: result.asset, price: sample, at: result.at })
     }
-    if (this.historyCache.size > 4 * changes.length * next.size) {
+    for (const { entries } of changes) {
+      if (entries.size <= 4 * next.size) continue
       let n = 0
-      for (const [key, hit] of this.historyCache) {
-        if (hit.until <= now) this.historyCache.delete(key)
+      for (const [asset, hit] of entries) {
+        if (hit.until <= now) entries.delete(asset)
         if (++n % 256 === 0 && late()) { busy += performance.now() - mark; yield; mark = performance.now() }
       }
     }
@@ -1076,7 +1091,7 @@ export class MarketBook {
     const aggregated = new Map(next)
     const retired = new Set(), staleRanks = new Set()
     let inputs = yield* finish(this.visibilityInputs(aggregated, now, prices))
-    const staleHistory = asset => history(asset, false)
+    const staleHistory = asset => this.store.hasCandles(asset) ? history(asset, false) : NO_HISTORICAL_CLOSES
     const addFallback = (asset, entry) => {
       next.set(asset, this.persistedPrices.fallback(asset, entry, now, inputs.lastMarketExpiry.get(asset), staleHistory))
     }
@@ -1294,7 +1309,7 @@ export class MarketBook {
         const asset = drops[j]
         this.historyBreaks.delete(asset)
         this.historyResets.set(asset, now)
-        for (const { key } of changes) this.historyCache.delete(asset + key)
+        for (const { entries } of changes) entries.delete(asset)
       }
       if (i < ops.length) { busy += performance.now() - mark; yield; mark = performance.now() }
     }

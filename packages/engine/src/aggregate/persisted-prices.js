@@ -109,8 +109,7 @@ export class PersistedBookPrices {
     let { change1h, change24h, change7d } = source
     if ((refreshAt == null && source.trust !== 'red') || now >= (refreshAt ?? Infinity) ||
         (snapshot && (snapshot.at !== at || snapshot.priceText !== priceText))) {
-      const figures = history(asset).map(row =>
-        row && +row.close > 0 ? (price / +row.close - 1) * 100 : null)
+      const figures = history(asset).map(close => close > 0 ? (price / close - 1) * 100 : null)
       ;[change1h, change24h, change7d] = figures
       entry.refreshAt = now + STALE_HISTORY_MS
     } else if (refreshAt == null) {
