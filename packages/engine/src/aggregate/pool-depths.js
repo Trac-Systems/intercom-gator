@@ -2,7 +2,11 @@ import { MARKET_POLICY } from '../../../store/src/markets.js'
 
 const threshold = MARKET_POLICY.minPoolLiquidityUsd
 const caches = new WeakMap()
-const MAX_ASSETS = 65_536
+// Every rebuild asks for every priced DEX asset in the same order, so a cache smaller than that set evicts each entry
+// just before it is needed again and nearly every lookup reads SQLite (owner node 12-03: 273,468 priced DEX assets
+// against 65,536 entries; these reads were ~21% of each 15 s rebuild). About 50 bytes per entry.
+export const POOL_ADMISSION_MAX_ASSETS = 1_048_576
+const MAX_ASSETS = POOL_ADMISSION_MAX_ASSETS
 
 // Only classification uses this cache. It distinguishes missing depth, depth
 // below the admission threshold, and depth at or above it.
