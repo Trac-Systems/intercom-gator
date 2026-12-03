@@ -881,7 +881,8 @@ export class MarketBook {
       const low = Math.min(...refs.map(r => r.price)), high = Math.max(...refs.map(r => r.price))
       if (high > low * 1.03) continue
       contractReferences.set(asset, {
-        at: Math.min(...refs.map(r => r.at)), price: weightedMedian(refs.map(r => ({ value: r.price, weight: 1 }))),
+        at: Math.min(...refs.map(r => r.at)), latestAt: Math.max(...refs.map(r => r.at)),
+        price: weightedMedian(refs.map(r => ({ value: r.price, weight: 1 }))),
         providers: refs.map(r => r.provider), fresh: current.length > 0,
       })
     }

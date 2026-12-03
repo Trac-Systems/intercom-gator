@@ -93,7 +93,7 @@ export function splitContractMarkets(entries, { now, reference, addressReference
     }
   }
   if (!addressReference) return null
-  const { price, at, providers, fresh } = addressReference
+  const { price, latestAt, providers, fresh } = addressReference
   const venues = Map.groupBy(exchanges.filter(e => e.exchangeFresh), e => e.market.exchange)
   if (venues.size < 2) return null
   const covered = wideCoverage || venues.size >= 20
@@ -114,7 +114,8 @@ export function splitContractMarkets(entries, { now, reference, addressReference
     if (!fresh && recent.length < 2 && !recent.some(liquid)) return null
     if (covered && !recent.length && providers.length < 2) return null
   }
-  return contractMarketSplit(entries, exchanges, price, price, CONTRACT_REFERENCE_REASON, fresh ? at : null, addressReference)
+  // The newest read must advance, even if an older agreeing provider falls out of the window.
+  return contractMarketSplit(entries, exchanges, price, price, CONTRACT_REFERENCE_REASON, fresh ? latestAt : null, addressReference)
 }
 
 function contractMarketSplit(entries, exchanges, low, high, reason, contractAt, addressReference) {
@@ -307,7 +308,8 @@ export function describeSplit(split, fresh, keptPrice) {
       return { market: e.market.id, venue, label, key, price: e.price, ratio: keptPrice > 0 ? e.price / keptPrice : null,
         volume: e.volume, proven: e.proven, current: fresh.has(e),
         ...(isContractSplit(split.kept.reason) && {
-          at: e.market.at, confirmable: fresh.has(e) && e.fxFresh !== false,
+          at: e.market.at, confirmable: fresh.has(e) && e.fxFresh !== false &&
+            (!split.addressReference || e.exchangeFresh),
         }) }
     }),
   }
