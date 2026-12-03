@@ -71,9 +71,9 @@ test('a request gets the last finished Markets list at once while a slow fresh o
   const quick = performance.now(), again = await q.marketListAsync(options)
   assert.ok(performance.now() - quick < LIST_WAIT_MS, 'the cached generation answers directly')
   assert.deepEqual(again, first)
-  // A view never seen before waits for its own list, and a failed fresh build falls back to the last finished one.
+  // A list never built before waits for its own build, and a failed fresh build falls back to the last finished one.
   q.readMarketList = async () => { throw new Error('book went away') }
-  await assert.rejects(q.marketListAsync({ ...options, offset: 20 }), /went away/)
+  await assert.rejects(q.marketListAsync({ ...options, sort: 'symbol', order: 'asc' }), /went away/)
   assert.deepEqual(await q.marketListAsync(options), first)
 })
 
@@ -141,4 +141,27 @@ test('large nodes allow ~60 s old prices and space rebuilds up to 45 s; small no
   book.scheduleRebuild()
   assert.equal(book.rebuildTimer._idleTimeout, 8_000)
   clearTimeout(book.rebuildTimer); book.rebuildTimer = null
+})
+
+test('any page of a finished list answers at once while a new build runs, and warming builds the default tabs', async t => {
+  const { LIST_WAIT_MS, LIST_WARM_TABS } = await import('../src/aggregate/queries.js')
+  const { engine, book, update, close } = wideBook(300, { dex: true })
+  t.after(() => { engine.queries.stopWarming(); close() })
+  update()
+  book.rebuildNow(BOOK_TIME)
+  const q = engine.queries
+  q.warmLists({ intervalMs: 3_600_000 })
+  await q.warming
+  for (const tab of LIST_WARM_TABS) assert.ok(q.fullLists.has(q.listKey({ tab })), `warm ${tab}`)
+  const expected = q.marketList({ tab: 'gainers', limit: 20, offset: 20 })
+  const read = q.readMarketList.bind(q)
+  let release
+  q.readMarketList = async opts => { await new Promise(r => { release = r }); return read(opts) }
+  const started = performance.now()
+  const page = await q.marketListAsync({ tab: 'gainers', limit: 20, offset: 20 })
+  assert.ok(performance.now() - started < LIST_WAIT_MS + 200, 'an unseen page of a warm list does not wait')
+  assert.deepEqual(page.items.map(r => r.id), expected.items.map(r => r.id))
+  assert.equal(page.total, expected.total)
+  release(); await new Promise(r => setTimeout(r, 20))
+  q.readMarketList = read
 })

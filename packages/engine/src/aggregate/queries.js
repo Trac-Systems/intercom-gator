@@ -5,7 +5,13 @@ import { finishSteps, runSliced, sortSlices } from '../../../store/src/work-slic
 export const LIST_WAIT_MS = 300
 export const LIST_STALE_MS = 120_000
 // A list older than LIST_STALE_MS is still served after LIST_WAIT_MS while its new build runs, up to this age.
-export const LIST_SERVE_MAX_MS = 15 * 60_000
+export const LIST_SERVE_MAX_MS = 30 * 60_000
+// The dashboard gives up after 15 s and a cold list build on a large node takes 12-26 s (owner node 12-03, right after a
+// restart). The default Markets tabs are therefore built in the background after start and every LIST_WARM_MS, and any
+// page of a list (another offset, Movers) is served from the last finished build of the same list.
+export const LIST_WARM_MS = 10 * 60_000
+export const LIST_WARM_TABS = ['all', 'trending', 'gainers', 'losers']
+const LIST_FULL_KEEP = 32
 const LIST_KEEP = 64
 import { MARKET_POLICY } from '../../../store/src/markets.js'
 import { coverageTarget } from '../scheduler/index.js'
@@ -293,13 +299,43 @@ export class Queries {
       }).finally(() => this.pendingLists.delete(key))
       this.pendingLists.set(key, pending)
     }
-    const last = this.lastLists.get(key)
+    let last = this.lastLists.get(key)
     // 12-03: a list older than LIST_STALE_MS used to wait for the new build; on a large node that took up to a minute.
-    if (!last || Date.now() - last.at > LIST_SERVE_MAX_MS) return pending
+    if (!last || Date.now() - last.at > LIST_SERVE_MAX_MS) {
+      const full = params.tab !== 'watch' && this.fullLists?.get(this.listKey(params))
+      if (!full || Date.now() - full.at > LIST_SERVE_MAX_MS) return pending
+      last = { result: this.listPage(full.list, params), at: full.at }
+    }
     let timer
     const waited = new Promise(resolve => { timer = setTimeout(resolve, LIST_WAIT_MS, last.result) })
     return Promise.race([pending.catch(() => last.result), waited]).finally(() => clearTimeout(timer))
   }
+
+  /** The cache key of a list without its page: filters, sort and order (as marketListSteps computes it). */
+  listKey(options) {
+    const { sort, order } = listOrder(options)
+    const { offset, limit, now, ...filters } = options
+    return JSON.stringify({ ...filters, sort, order })
+  }
+  /** One page of a finished list: about 100 rows, cheap enough to answer at once. */
+  listPage(list, { offset = 0, limit = 100 } = {}) {
+    const items = list.rows.slice(offset, offset + limit).map(({ row, spark }) => ({ ...(typeof row === 'function' ? row() : row), spark7d: this.spark(spark) }))
+    return { items, total: list.rows.length, hidden: { ...list.hidden } }
+  }
+  /** Build the default Markets tabs now and every LIST_WARM_MS, one after another, in slices. */
+  warmLists({ intervalMs = LIST_WARM_MS } = {}) {
+    if (this.warmTimer) return
+    const run = async () => {
+      for (const tab of LIST_WARM_TABS) {
+        if (this.warmStopped) return
+        try { await this.marketListAsync({ tab, limit: 100, offset: 0 }) } catch {}
+      }
+    }
+    this.warming = run()
+    this.warmTimer = setInterval(() => { this.warming = run() }, intervalMs)
+    this.warmTimer.unref?.()
+  }
+  stopWarming() { this.warmStopped = true; clearInterval(this.warmTimer) }
 
   async readMarketList(options) {
     const { book } = this.engine
@@ -334,6 +370,10 @@ export class Queries {
       if (tab !== 'watch') {
         if (cache.size >= 16) cache.delete(cache.keys().next().value)
         cache.set(key, list)
+        this.fullLists ??= new Map()
+        this.fullLists.delete(key)
+        if (this.fullLists.size >= LIST_FULL_KEEP) this.fullLists.delete(this.fullLists.keys().next().value)
+        this.fullLists.set(key, { list, at: Date.now() })
       }
     }
     const items = []

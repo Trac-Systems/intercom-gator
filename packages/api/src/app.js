@@ -291,6 +291,11 @@ export async function createGator(options = {}) {
     cleanups.push(() => rmSync(join(dataDir, 'daemon.json'), { force: true }));
     clearStarting();
     ready = true;
+    // Build the default Markets tabs in the background so the dashboard's first visit does not wait for a cold list.
+    if (!process.env.NODE_TEST_CONTEXT) {
+      engine.queries.warmLists?.();
+      cleanups.push(() => engine.queries.stopWarming?.());
+    }
     return app;
   } catch (error) {
     try { clearStarting(); } catch (cleanup) { error.startingCleanup = cleanup; }
