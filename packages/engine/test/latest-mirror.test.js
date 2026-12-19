@@ -119,6 +119,8 @@ test('a read never waits for a rebuild, even an old one: it rebuilds in the back
   const rank = engine.registry.rankMarkets.bind(engine.registry)
   engine.registry.rankMarkets = (...args) => { rebuilds++; return rank(...args) }
   const before = { snapshots: book.snapshots, prices: book.marketPrices }
+  // Spacing uses the first rebuild's real cost against the test clock: a slow runner must not push the next one out.
+  book.rebuildMs = 0
   advance(5_000)
   engine.publish([row(btc, 101_000)])
   // Due (dirty, 5 s old): the read returns the last rebuild and leaves the new one to the background.
