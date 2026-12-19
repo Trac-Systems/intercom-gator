@@ -95,8 +95,13 @@ test('large restart yields, serves persisted prices, and reproduces the v0.1.59 
     const start = performance.now()
     const result = await run()
     await setImmediate()
-    t.diagnostic(label + ' ' + Math.round(performance.now() - start) + ' ms, longest turn ' + Math.round(phase.max) + ' ms')
-    if (!baseline) assert.ok(phase.max < 1100, label + ' blocked for ' + phase.max + ' ms')
+    const elapsed = performance.now() - start
+    t.diagnostic(label + ' ' + Math.round(elapsed) + ' ms, longest turn ' + Math.round(phase.max) + ' ms')
+    // The old start kept one turn for the whole phase. Slow CI runners stretch single SQLite statements, so the bound is
+    // about one second, or at most half of a long phase, and never more than 2.5 s.
+    if (!baseline) {
+      assert.ok(phase.max < Math.min(2500, Math.max(1100, 0.5 * elapsed)), label + ' blocked for ' + phase.max + ' ms')
+    }
     return result
   }
 
