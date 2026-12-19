@@ -128,8 +128,10 @@ test('a read never waits for a rebuild, even an old one: it rebuilds in the back
   assert.equal(rebuilds, 0)
   assert.ok(book.rebuildTimer)
   book.sliceMs = 0
-  await new Promise(r => setTimeout(r, 0))
-  assert.ok(book.rebuilding, 'the rebuild yields between slices')
+  // Wait for the timer itself, not a fixed delay: a busy runner may fire it late.
+  while (book.rebuildTimer) await new Promise(r => setImmediate(r))
+  assert.ok(book.rebuilding, 'the rebuild yields between slices' +
+    (book.rebuildError ? ': ' + book.rebuildError.message : ', rebuilds ' + rebuilds + ', refreshed ' + book.refreshed))
   // Between slices every reader sees the whole previous rebuild.
   assert.equal(book.snapshots, before.snapshots)
   assert.equal(book.marketPrices, before.prices)

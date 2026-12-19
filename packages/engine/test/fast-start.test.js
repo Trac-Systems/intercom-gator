@@ -116,6 +116,7 @@ test('large restart yields, serves persisted prices, and reproduces the v0.1.59 
   }
   // openTurn: the synchronous SQLite open (unchanged from v0.1.59) is one turn; every other turn stays bounded.
   // Windows runners can spend tens of seconds in that first statement.
+  let openMs = 0
   const timed = async (label, run, { openTurn = false } = {}) => {
     phase = { max: 0, second: 0 }
     await session.post('Profiler.start')
@@ -129,6 +130,7 @@ test('large restart yields, serves persisted prices, and reproduces the v0.1.59 
     }
     const elapsed = performance.now() - start
     const bounded = openTurn ? phase.second : phase.max
+    if (openTurn) openMs = phase.max
     t.diagnostic(label + ' ' + Math.round(elapsed) + ' ms, longest turn ' + Math.round(phase.max) + ' ms' +
       (openTurn ? ', longest after the open ' + Math.round(bounded) + ' ms' : ''))
     // The old start kept one turn for the whole phase. Slow CI runners stretch single SQLite statements, so the bound is
@@ -163,7 +165,9 @@ test('large restart yields, serves persisted prices, and reproduces the v0.1.59 
       engine.book.ingest(transport.publicKey, [['dex:ethereum:' + asset(0).slice(9), '125', null, null, null, null, now]], true)
       await timed('engine start', () => engine.start())
       if (!baseline) {
-        assert.ok(performance.now() - start < 25_000, 'start exceeded its wall-clock budget')
+        // The budget leaves out the synchronous open turn, which v0.1.59 had too.
+        const spent = performance.now() - start - openMs
+        assert.ok(spent < 25_000, 'start exceeded its wall-clock budget: ' + Math.round(spent) + ' ms after the open')
         assert.equal(engine.book.snapshots.size, 0)
         assert.equal(engine.book.refresh().get(asset(0)).price, 1)
         assert.equal(engine.asset(asset(0)).price, 1)
