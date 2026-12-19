@@ -141,7 +141,7 @@ export async function createGator(options = {}) {
     const blindRelay = { serve: options.blindRelayServe === true, relays: options.blindRelays ?? [],
       defaults: options.bootstrap === undefined ? RELAYS : [] };
     const transportOptions = { dataDir, wallet, rootKey: release.rootKey, bootstrap: options.bootstrap,
-      blindRelay, swarmKeyPair: claim?.keyPair };
+      blindRelay, swarmKeyPair: claim?.keyPair, homeRouter: app.homeRouter };
     const seenOwner = join(dataDir, 'seen-writer.json');
     if (!options.transport) reclaimSeenLock(dataDir);
     let transport = typeof options.transport === 'function' ? options.transport(transportOptions)

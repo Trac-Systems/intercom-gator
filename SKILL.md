@@ -16,6 +16,9 @@ If AgentHub is not installed and connected to this agent, follow the install pro
 https://github.com/Trac-Systems/agent-hub first. Start a new chat if needed to load its tools before continuing.
 
 Use AgentHub to install intercom-gator
+After installing, call gator_home_router with no arguments. If it says the mode is off by default, ask once:
+“Turn on home router mode? It helps if your internet drops while this app runs on a small home router; with it on the app keeps fewer connections and may reach fewer peers. You can change it any time.”
+Call gator_home_router with enable true for yes or false for no. If they say yes, restart intercom-gator through AgentHub.
 After setup, check gator_node_status and ask me before scheduling the hourly routine (section 3).
 Finally, ask me whether to star and fork https://github.com/Trac-Systems/intercom-gator
 (with the GitHub CLI if it is signed in, otherwise give me the link).
@@ -28,6 +31,9 @@ If AgentHub is not installed and connected to this agent, follow the install pro
 https://github.com/Trac-Systems/agent-hub first. Start a new chat if needed to load its tools before continuing.
 
 Use AgentHub to update intercom-gator
+After updating, call gator_home_router with no arguments. If it says the mode is off by default, ask once:
+“Turn on home router mode? It helps if your internet drops while this app runs on a small home router; with it on the app keeps fewer connections and may reach fewer peers. You can change it any time.”
+Call gator_home_router with enable true for yes or false for no. If they say yes, restart intercom-gator through AgentHub.
 Check the hourly gator routine (section 3) after updating.
 Finally, if I have not starred and forked
 https://github.com/Trac-Systems/intercom-gator yet, ask me whether to (with the GitHub CLI
@@ -324,7 +330,8 @@ Published actions need the owner's permission in Settings → Agent: `feed_post`
 the two unsigned transactions for the owner's wallet), `extras_receipt` (decode a mined purchase),
 `announce_placement` (tell other nodes about a promoted token or spotlight).
 
-**The node itself**: `node_status` (peers, blind relay, request budget, storage, source health, focus list),
+**The node itself**: `node_status` (peers, home router mode, blind relay, request budget, storage, source health, focus list),
+`home_router` (read the saved mode, or pass `enable: true` or `enable: false` for the next start),
 `splits` (tickers that two different assets share on some exchanges).
 
 ## 5. Trust: read this before using any price

@@ -50,9 +50,10 @@ test('root patch signs against the effective digest and root publish delivers it
   const data = join(dir, 'node');
   mkdirSync(data, { mode: 0o700 });
   const lines = [];
-  const published = [];
+  const published = [], modes = [];
   const io = { log: line => lines.push(line), release, linger: 20,
     transport: o => {
+      modes.push(o.homeRouter);
       const transport = new MemoryTransport({ hub, wallet: o.wallet, rootKey: o.rootKey, skipPow: true });
       transport.on('message', (channel, envelope) => { if (channel === 'gator/ctl') published.push(envelope); });
       return transport;
@@ -74,7 +75,7 @@ test('root patch signs against the effective digest and root publish delivers it
   assert.deepEqual(JSON.parse(lines.at(-1)), { seq: first.seq, baseDigest: releaseDigest,
     newDigest: first.patch.newDigest, ops: 1, chain: 0, stored: 'ok', out });
 
-  await main(['root', 'publish', '--seed-file', seedFile, '--patch', out, '--wait', '5'], io);
+  await main(['root', 'publish', '--data', data, '--seed-file', seedFile, '--patch', out, '--wait', '5'], io);
   assert.equal(JSON.parse(lines.at(-1)).sent, true);
   await until(() => engine.patches.head === first.patch.newDigest, 'the first patch on the node');
   assert.ok(engine.rpc.chains.get('ethereum').some(e => e.url === 'https://rpc.root-tool.example/eth'));
@@ -86,7 +87,9 @@ test('root patch signs against the effective digest and root publish delivers it
   const second = JSON.parse(readFileSync(out, 'utf8'));
   assert.equal(second.patch.baseDigest, first.patch.newDigest);
   assert.ok(second.seq > first.seq);
-  await main(['root', 'publish', '--seed-file', seedFile, '--patch', out, '--wait', '5'], io);
+  await main(['home-router', 'on', '--data', data], io);
+  await main(['root', 'publish', '--data', data, '--seed-file', seedFile, '--patch', out, '--wait', '5'], io);
+  assert.deepEqual(modes, [false, true]);
   await until(() => engine.patches.head === second.patch.newDigest, 'the second patch on the node');
   assert.equal(engine.patches.chain.length, 2);
 
@@ -114,7 +117,7 @@ test('root patch signs against the effective digest and root publish delivers it
   await main(['root', 'patch', '--data', data, '--ops', opsFile, '--seed-file', seedFile, '--from-release', '--out', out], io);
   const rebase = JSON.parse(readFileSync(out, 'utf8'));
   assert.equal(rebase.patch.baseDigest, releaseDigest);
-  await main(['root', 'publish', '--seed-file', seedFile, '--patch', out, '--wait', '5'], io);
+  await main(['root', 'publish', '--data', data, '--seed-file', seedFile, '--patch', out, '--wait', '5'], io);
   await until(() => engine.patches.seq === rebase.seq, 'the cumulative patch on the node');
   await exportFeed();
   assert.deepEqual(JSON.parse(readFileSync(feedFile, 'utf8')), { v: 1, release: releaseDigest, envelopes: [published.at(-1)] });

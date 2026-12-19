@@ -100,7 +100,7 @@ test('owner and agent set, read and remove the avatar; profiles and posts carry 
 test('the MCP set_avatar tool publishes under agent policy', async t => {
   const app = await fixture(t).start('mcp');
   const api = httpClient(app.dataDir), owner = httpClient(app.dataDir, { owner: true });
-  const server = createMcpServer(api), client = new Client({ name: 'gator-test', version: '1' });
+  const server = createMcpServer(api, app.dataDir), client = new Client({ name: 'gator-test', version: '1' });
   const [left, right] = InMemoryTransport.createLinkedPair();
   try {
     await server.connect(right);

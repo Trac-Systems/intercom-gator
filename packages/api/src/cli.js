@@ -11,11 +11,13 @@ import { processAlive } from '@gator/social/src/identity-lock.js';
 import { readKey, readKeyInfo } from '../../net/src/keys.js';
 import { verifyRelease } from './bundle.js';
 import { daemonPort, httpClient } from './client.js';
+import { homeRouterResult, homeRouterSetting } from './config.js';
 import { defaultDir, DEFAULT_PORT, lockDirectory, readJson } from './local.js';
 
 const usage = `gator start [--data DIR] [--port PORT] [--profile small|normal|large] [--blind-relay-serve] [--blind-relay KEY,...]
 gator relay [--data DIR]        run only a blind relay (no node, no market data) with this data directory's network key
 gator status | stop | open [--print] | key | doctor | bundle verify
+gator home-router [on|off] [--data DIR]   show or change the setting for the next start
 gator open --json --for agent-hub
 gator version [--latest]
 gator key info --data DIR --key signing|swarm [--file FILE] --json
@@ -156,7 +158,7 @@ async function root(sub, values, dir, io, print) {
     const temp = mkdtempSync(join(tmpdir(), 'gator-root-'));
     let transport;
     try {
-      const options = { dataDir: temp, wallet, rootKey: release.rootKey };
+      const options = { dataDir: temp, wallet, rootKey: release.rootKey, homeRouter: homeRouterSetting(dir) === true };
       transport = io.transport ? io.transport(options) : new SwarmTransport(options);
       const { peers } = await tool.publishRootPatch({ message, transport, rootKey: release.rootKey,
         wait: wait * 1000, linger: io.linger });
@@ -224,6 +226,11 @@ export async function main(argv, io = {}) {
       log('Gator listening on http://127.0.0.1:' + app.port + '. Run gator open to sign in.');
       return;
     }
+    case 'home-router': {
+      if (args.length > 1 || (args.length && !['on', 'off'].includes(args[0]))) break;
+      const enable = args.length ? args[0] === 'on' : undefined;
+      return print(homeRouterResult(homeRouterSetting(dir, enable)));
+    }
     // Relay-only: forwards encrypted connections for any Intercom app (Gator, Rocket); runs until SIGINT/SIGTERM.
     case 'relay': {
       if (args.length) break;
@@ -233,8 +240,9 @@ export async function main(argv, io = {}) {
       try {
         claim = claimSwarmKey(dir, { app: 'Gator' });
         if (claim.warning) console.warn(claim.warning);
-        const relay = await startRelayOnly({ dataDir: dir, swarmKeyPair: claim.keyPair });
-        log('Blind relay ' + relay.key + ' is serving.');
+        const homeRouter = homeRouterSetting(dir) === true;
+        const relay = await startRelayOnly({ dataDir: dir, swarmKeyPair: claim.keyPair, homeRouter });
+        log('Blind relay ' + relay.key + ' is serving. Home router mode is ' + (homeRouter ? 'on.' : 'off.'));
         const report = setInterval(() => {
           const s = relay.stats();
           log(`relay connections=${s.connections} sessions=${s.sessions} pairs=${s.active_pairs} relayed=${s.pairs_relayed} ` +
@@ -317,7 +325,7 @@ export async function main(argv, io = {}) {
     case 'mcp': {
       const { StdioServerTransport } = await import('@modelcontextprotocol/sdk/server/stdio.js');
       const { createMcpServer } = await import('./mcp.js');
-      await createMcpServer(request).connect(new StdioServerTransport());
+      await createMcpServer(request, dir).connect(new StdioServerTransport());
       return;
     }
   }

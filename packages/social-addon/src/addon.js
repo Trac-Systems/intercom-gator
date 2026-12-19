@@ -58,6 +58,7 @@ export async function startAddon({ dataDir, product = 'gator', transport, bridge
   try {
     if (lock) cleanup.push(acquireLock(dataDir, { app }));
     let mode = 'custom';
+    let homeRouter = false;
     if (!transport && bridge) {
       mode = 'bridge';
       const url = checkBridgeUrl(bridge.url);
@@ -73,13 +74,14 @@ export async function startAddon({ dataDir, product = 'gator', transport, bridge
       if (!await transport.ready) throw new Error('Bridge connection failed (host down, wrong URL or wrong token)');
     } else if (!transport) {
       mode = 'standalone';
+      homeRouter = readConfig(dataDir).homeRouter === true;
       const wallet = await loadOrCreateKey(dataDir);
       const claim = identityLock === false ? null : claimSwarmKey(dataDir, lockOptions);
       if (claim) cleanup.push(claim.release);
       if (claim?.warning) log('warn', claim.warning);
       // The Windows seen store checks the directory and lock identities before reclaiming a stale writer.
       if (lock && process.platform !== 'win32') rmSync(join(dataDir, 'seen', '.writer.lock'), { recursive: true, force: true });
-      transport = new SwarmTransport({ dataDir, wallet, bootstrap, rootKey, swarmKeyPair: claim?.keyPair });
+      transport = new SwarmTransport({ dataDir, wallet, bootstrap, rootKey, swarmKeyPair: claim?.keyPair, homeRouter });
       cleanup.push(() => transport.close());
     }
     if (mode === 'custom' && identityLock && transport.swarmPublicKey) {
@@ -153,6 +155,7 @@ export async function startAddon({ dataDir, product = 'gator', transport, bridge
       const { identity } = readConfig(dataDir);
       return {
         running: true, publicKey: social.publicKey, product, mode, agentPosting, peers: transport.peerCount?.() ?? 0,
+        ...(mode === 'standalone' && { homeRouter }),
         channels: transport.channels().length, agentFiles: join(dataDir, 'agent', 'social'), dataDir, pid: process.pid,
         ...(identity?.importedAt && { imported: { at: identity.importedAt, ...(identity.from && { from: identity.from }) } }),
         ...(elsewhere && {

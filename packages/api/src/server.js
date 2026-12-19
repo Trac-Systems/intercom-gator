@@ -243,7 +243,7 @@ export async function serve(app, { port = DEFAULT_PORT, token, login, stop, star
     const body = ['POST','PUT'].includes(req.method) ? await bodyOf(req, mcp) : {};
     if (mcp) {
       const { handleMcp } = await import('./mcp.js');
-      return handleMcp(req,res,body,request);
+      return handleMcp(req,res,body,request,app.dataDir);
     }
     check(path.startsWith('/api/v1/'), 'no route', 404);
     if (stopRoute) {

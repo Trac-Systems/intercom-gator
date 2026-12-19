@@ -54,8 +54,7 @@ export function ensureToken(dir, filename) {
   return readToken(dir, filename);
 }
 
-/** An OS-released SQLite lock prevents two daemons sharing keys, config and seen files. */
-export function lockDirectory(dir) {
+export function ensureDataDirectory(dir) {
   if (process.platform === 'win32') ensureWindowsDirectory(dir);
   else {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -63,6 +62,11 @@ export function lockDirectory(dir) {
     if (!stat.isDirectory()) throw new Error('Expected a data directory');
     if (stat.mode & 0o077) throw new Error('Data directory must be private (chmod 700)');
   }
+}
+
+/** An OS-released SQLite lock prevents two daemons sharing keys, config and seen files. */
+export function lockDirectory(dir) {
+  ensureDataDirectory(dir);
   const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
   const db = new DatabaseSync(join(dir, 'daemon.lock.db'));
   try { db.exec('BEGIN EXCLUSIVE'); }

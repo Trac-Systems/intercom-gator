@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import createTestnet from 'hyperdht/testnet.js';
 import { startAddon } from '../src/addon.js';
+import { readConfig, writeConfig } from '../src/files.js';
 import { call, ROOT, until } from './helpers.js';
 
 // Real Hyperswarm on a local HyperDHT testnet: own keys, real PoW, signatures and owner-only checks.
@@ -27,6 +28,7 @@ test('standalone mode: own key, posts reach a follower over Hyperswarm', { timeo
   const a = await start('a');
   const b = await start('b');
   assert.equal(a.mode, 'standalone');
+  assert.equal(a.status().homeRouter, false);
   for (const filename of ['peer.json', 'swarm.json']) {
     const keyFile = join(dir, 'a', 'keys', filename);
     assert.ok(existsSync(keyFile));
@@ -49,6 +51,9 @@ test('standalone mode: own key, posts reach a follower over Hyperswarm', { timeo
   const key = a.publicKey;
   await a.close();
   running.splice(running.indexOf(a), 1);
+  const aData = join(dir, 'a');
+  writeConfig(aData, { ...readConfig(aData), homeRouter: true });
   const again = await start('a');
   assert.equal(again.publicKey, key);
+  assert.equal(again.status().homeRouter, true);
 });

@@ -42,7 +42,7 @@ test('agent quotes use cached on-chain terms and exact unsigned calldata; receip
     } });
   await app.intel.settled();
   const api = httpClient(app.dataDir);
-  const server = createMcpServer(api), client = new Client({ name: 'wallet-fixture', version: '1' });
+  const server = createMcpServer(api, app.dataDir), client = new Client({ name: 'wallet-fixture', version: '1' });
   const [l, r] = InMemoryTransport.createLinkedPair();
   await server.connect(r); await client.connect(l);
   t.after(async () => { await client.close(); await server.close(); });

@@ -5,14 +5,46 @@ import { join } from 'node:path';
 import { cardProblem, editCard } from '@gator/social';
 import { detectProfile, PREVIOUS_STORE_DEFAULTS_MB, PROFILE_LIMITS } from '@gator/store';
 import { validHandle, validUrl } from '../../dashboard/public/js/lib/text.js';
-import { check, readJson, writePrivate } from './local.js';
+import { check, ensureDataDirectory, readJson, writePrivate } from './local.js';
 
 const order = Object.keys(PROFILE_LIMITS);
 export const profiles = Object.fromEntries(order.map(p => [p, {
   budgetPerMin: PROFILE_LIMITS[p].requestsPerMinute, storageCapMB: PROFILE_LIMITS[p].storeBudgetMB,
   follows: p === 'small' ? 100 : 200,
 }]));
-export const saveConfig = (dir, config) => writePrivate(join(dir, 'config.json'), JSON.stringify(config, null, 2) + '\n');
+const configFile = dir => join(dir, 'config.json');
+
+function editStoredConfig(dir, edit) {
+  // The CLI and MCP can write while the daemon starts or saves settings. Lock the read and replacement together.
+  const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
+  const db = new DatabaseSync(join(dir, 'config-lock.db'));
+  try {
+    db.exec('PRAGMA busy_timeout=2500; BEGIN EXCLUSIVE');
+    const file = configFile(dir);
+    const next = edit(readJson(file, {}));
+    writePrivate(file, JSON.stringify(next, null, 2) + '\n');
+  } finally { db.close(); }
+}
+
+export function saveConfig(dir, config) {
+  editStoredConfig(dir, stored => ({
+    ...config, ...(typeof stored.homeRouter === 'boolean' && { homeRouter: stored.homeRouter }),
+  }));
+}
+
+/** Keep an absent answer distinguishable from an explicit off. */
+export function homeRouterSetting(dir, enable) {
+  if (enable === undefined) {
+    const value = readJson(configFile(dir), {}).homeRouter;
+    return typeof value === 'boolean' ? value : undefined;
+  }
+  check(typeof enable === 'boolean', 'Expected a boolean home router setting');
+  ensureDataDirectory(dir);
+  editStoredConfig(dir, stored => ({ ...stored, homeRouter: enable }));
+  return enable;
+}
+
+export const homeRouterResult = setting => ({ homeRouter: setting === true, appliesAfterRestart: true });
 
 function endpoint(e) {
   check(e && typeof e.url === 'string' && e.url.length <= 2048 && validUrl(e.url), 'bad url');
@@ -80,7 +112,7 @@ export function loadConfig(dir, overrides = {}) {
   const { budgetPerMin, storageCapMB } = profiles[detected];
   const defaults = { profile: detected, budgetPerMin, storageCapMB, officialMutes: true, theme: 'system', endpoints: [],
     agent: { agentPosting: false, agentReplies: false, agentFollow: false } };
-  const stored = readJson(join(dir, 'config.json'), {});
+  const stored = readJson(configFile(dir), {});
   // A moved data directory or smaller disk can lower the available profile after a restart.
   if (order.indexOf(stored.profile) > order.indexOf(detected)) {
     stored.profile = detected;
@@ -95,7 +127,8 @@ export function loadConfig(dir, overrides = {}) {
   // while a cap the user picked themselves (any other value) stays.
   if (PREVIOUS_STORE_DEFAULTS_MB[savedProfile].includes(stored.storageCapMB)) stored.storageCapMB = ceiling.storageCapMB;
   for (const k of ['budgetPerMin', 'storageCapMB']) if (stored[k] != null) stored[k] = Math.min(stored[k], ceiling[k]);
-  return { detected, config: patchConfig(patchConfig(defaults, stored, detected), overrides, detected) };
+  return { detected, config: patchConfig(patchConfig(defaults, stored, detected), overrides, detected),
+    homeRouter: stored.homeRouter === true };
 }
 
 /** `bundle` is the effective bundle (release plus root patches) once the engine runs. */

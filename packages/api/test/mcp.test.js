@@ -15,12 +15,12 @@ import { setTimeout as delay } from 'node:timers/promises';
 const expected = ['price','token','search','markets','candles','new_tokens','trending','movers','risk_check',
   'fear_greed','portfolio','alerts','briefing','sentiment','why_trusted','feed_read','feed_post','reply','follow','set_avatar','announce_placement',
   'unfollow','like','repost','mute','directory','profile','profile_set','overview','categories','chains','exchanges','derivatives',
-  'focus','add_token','added_tokens','focus_list','coverage','token_markets','splits','extras','extras_quote','extras_receipt','watchlist','watch','alert_set','alert_remove','portfolio_watch','portfolio_holding','node_status'];
+  'focus','add_token','added_tokens','focus_list','coverage','token_markets','splits','extras','extras_quote','extras_receipt','watchlist','watch','alert_set','alert_remove','portfolio_watch','portfolio_holding','node_status','home_router'];
 
 test('SDK client negotiates all tools, validates schemas and receives structured observations', async t => {
   const app = await fixture(t).start('stdio');
   const api = httpClient(app.dataDir), owner = httpClient(app.dataDir,{ owner:true });
-  const server = createMcpServer(api), client = new Client({ name:'gator-test',version:'1' });
+  const server = createMcpServer(api, app.dataDir), client = new Client({ name:'gator-test',version:'1' });
   const [left,right] = InMemoryTransport.createLinkedPair();
   try {
     await server.connect(right);
@@ -81,7 +81,7 @@ test('SDK client negotiates all tools, validates schemas and receives structured
 
 test('every read and local-list tool answers through the MCP client', async t => {
   const app = await fixture(t).start('reads');
-  const server = createMcpServer(httpClient(app.dataDir)), client = new Client({ name:'gator-test',version:'1' });
+  const server = createMcpServer(httpClient(app.dataDir), app.dataDir), client = new Client({ name:'gator-test',version:'1' });
   const [left,right] = InMemoryTransport.createLinkedPair();
   try {
     await server.connect(right);
@@ -133,6 +133,9 @@ test('streamable HTTP accepts authenticated SDK clients and always applies agent
         headers:{ Authorization:'Bearer ' + readToken(app.dataDir,credential) } } }));
       const res = await client.callTool({ name:'price',arguments:{ asset:'BTC' } });
       assert.equal(res.structuredContent.id,'bitcoin:native');
+      const setting = await client.callTool({ name: 'home_router', arguments: { enable: true } });
+      assert.deepEqual(setting.structuredContent, { homeRouter: true, appliesAfterRestart: true });
+      assert.equal((await client.callTool({ name: 'node_status', arguments: {} })).structuredContent.homeRouter, false);
       const refused = await client.callTool({ name:'feed_post',arguments:{ text:'refused' } });
       assert.equal(refused.isError,true);
       assert.match(refused.content[0].text,/posting is disabled/);
@@ -166,7 +169,7 @@ test('agent announcement travels over gator/new and appears on the receiving nod
   };
   const buyerNode = await apps.start('buyer', options), late = await apps.start('receiver', options);
   await Promise.all([buyerNode.intel.settled(), late.intel.settled()]);
-  const api = httpClient(late.dataDir), server = createMcpServer(httpClient(buyerNode.dataDir));
+  const api = httpClient(late.dataDir), server = createMcpServer(httpClient(buyerNode.dataDir), buyerNode.dataDir);
   const client = new Client({ name: 'placement-agent', version: '1' });
   const [left, right] = InMemoryTransport.createLinkedPair();
   try {

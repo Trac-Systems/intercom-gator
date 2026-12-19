@@ -2,6 +2,7 @@ import { join, resolve } from 'node:path';
 import DHT from 'hyperdht';
 import Hyperswarm from 'hyperswarm';
 import { loadOrCreateSwarmKeyPair } from './keys.js';
+import { homeRouterOptions } from './home-router.js';
 import { SidechannelTransport } from './sidechannel-transport.js';
 
 export class SwarmTransport extends SidechannelTransport {
@@ -13,9 +14,10 @@ export class SwarmTransport extends SidechannelTransport {
    * @param {{wallet: import('trac-wallet').default, dataDir?: string, seenDir?: string,
    * swarmKeyPair?: {publicKey: Buffer, secretKey: Buffer},
    * bootstrap?: Array<string | {host: string, port: number}>, relayTtl?: number,
-   * maxChannels?: number, rootKey?: string, blindRelay?: object|null}} options */
+   * maxChannels?: number, rootKey?: string, blindRelay?: object|null, homeRouter?: boolean,
+   * createSwarm?: (options: object) => Hyperswarm}} options */
   constructor({ dataDir, wallet, bootstrap, seenDir = join(dataDir, 'seen'), relayTtl, maxChannels, rootKey,
-    swarmKeyPair, blindRelay = null }) {
+    swarmKeyPair, blindRelay = null, homeRouter = false, createSwarm = options => new Hyperswarm(options) }) {
     if (typeof seenDir !== 'string' || !seenDir.trim()) throw new TypeError('Expected a private seen directory');
     const keyPair = swarmKeyPair ?? (dataDir == null ? DHT.keyPair() : loadOrCreateSwarmKeyPair(dataDir));
     if (!Buffer.isBuffer(keyPair?.publicKey) || keyPair.publicKey.length !== 32 ||
@@ -27,16 +29,16 @@ export class SwarmTransport extends SidechannelTransport {
     }
     super({
       wallet, seenDir, relayTtl, maxChannels, rootKey, blindRelay,
-      createSwarm: () => new Hyperswarm({
+      createSwarm: () => createSwarm(homeRouterOptions({
         keyPair: { publicKey: keyPair.publicKey, secretKey: keyPair.secretKey }, bootstrap,
-      }),
+      }, homeRouter)),
     });
     /** The Noise/DHT public key peers see on connections (hex). Not the identity in `publicKey`. */
     this.swarmPublicKey = keyPair.publicKey.toString('hex');
     if (dataDir != null && swarmKeyPair == null) {
       this.swarmKeyDataDir = resolve(dataDir);
       this.withSwarmKeyPair = pair => new SwarmTransport({ dataDir, wallet, bootstrap, seenDir, relayTtl, maxChannels,
-        rootKey, blindRelay, swarmKeyPair: pair });
+        rootKey, blindRelay, homeRouter, createSwarm, swarmKeyPair: pair });
     }
   }
 }

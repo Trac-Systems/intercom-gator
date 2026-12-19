@@ -1,6 +1,8 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
+import packageInfo from '../package.json' with { type: 'json' };
+import { homeRouterResult, homeRouterSetting } from './config.js';
 import { HttpError } from './local.js';
 
 const asset = z.string().trim().min(1).max(256).describe('Canonical chain:address or an unambiguous ticker.');
@@ -37,6 +39,7 @@ function summary(name, value) {
   if (name === 'overview') return value.marketCap == null ? 'No market cap yet: the node is still collecting.'
     : 'Market cap ' + Math.round(value.marketCap / 1e9) + 'B USD' + (value.marketCapChange24h == null ? '' : ', ' + value.marketCapChange24h.toFixed(1) + '% in 24 h') + '.';
   if (name === 'node_status') return value.peers + ' peers · ' + (value.blindRelay?.serving ? 'serving as blind relay · ' : '') +
+    'home router mode ' + (value.homeRouter ? 'on' : 'off') + ' · ' +
     value.focus.items.length + ' focused assets · sources ' + JSON.stringify(value.sources?.counts ?? {}) + '. ' + FEEDBACK;
   if (name === 'profile_set') return 'Updated the signed profile for ' + value.handle + '.';
   if (name === 'watch' || name === 'watchlist') return (value.items?.length ?? 0) + ' assets on the watchlist.';
@@ -62,8 +65,8 @@ const paging = { limit, offset: z.number().int().nonnegative().optional(),
 const listQuery = ({ include_hidden, ...q }) => (include_hidden ? { ...q, include: 'hidden' } : q);
 
 /** request(method,path,query,body) always executes under agent permissions. */
-export function createMcpServer(request) {
-  const server = new McpServer({ name: 'intercom-gator', version: '0.1.46' }, { instructions: INSTRUCTIONS });
+export function createMcpServer(request, dataDir) {
+  const server = new McpServer({ name: 'intercom-gator', version: packageInfo.version }, { instructions: INSTRUCTIONS });
   function tool(name, description, schema, run, readOnly = true) {
     server.registerTool(name, { description, inputSchema: z.strictObject(schema),
       annotations: { readOnlyHint: readOnly } }, async args => {
@@ -187,6 +190,24 @@ export function createMcpServer(request) {
     async b => post('/portfolio', { op: Number(b.amount) === 0 ? 'remove-holding' : 'add-holding', asset: await resolved(b.asset), amount: String(b.amount) }), false);
 
   // The node itself.
+  server.registerTool('home_router', {
+    description: 'Read or change home router mode. Changes take effect after restart. A read says if the setting is still at its default.',
+    inputSchema: z.strictObject({ enable: z.boolean().optional() }),
+    annotations: { readOnlyHint: false },
+  }, async ({ enable }) => {
+    try {
+      const setting = homeRouterSetting(dataDir, enable);
+      const message = setting === undefined ? 'Home router mode is off by default.'
+        : 'Home router mode is set to ' + (setting ? 'on.' : 'off.');
+      return {
+        content: [{ type: 'text', text: message + ' Changes take effect after restart.' }],
+        structuredContent: homeRouterResult(setting),
+      };
+    } catch (e) {
+      const message = e instanceof HttpError ? e.message : 'Could not access the home router setting.';
+      return { isError: true, content: [{ type: 'text', text: message }] };
+    }
+  });
   tool('node_status','This node: peers, blind relay, request budget, storage, and the health of every source it uses.', {}, async () => {
     const [network, sources, focus] = await Promise.all([get('/network'), get('/sources'), get('/focus')]);
     const failing = (sources.groups ?? []).flatMap(g => (g.items ?? []).filter(i => ['failing','rate-limited'].includes(i.state))
@@ -197,9 +218,9 @@ export function createMcpServer(request) {
   return server;
 }
 
-export async function handleMcp(req, res, body, request) {
+export async function handleMcp(req, res, body, request, dataDir) {
   // Stateless requests have separate protocol objects. No client's initialization or credentials are reused.
-  const server = createMcpServer(request);
+  const server = createMcpServer(request, dataDir);
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
   try { await server.connect(transport); await transport.handleRequest(req, res, body); }
   finally { await server.close(); }
