@@ -29,3 +29,15 @@ test('market index lookups equal a full scan in map order after random changes',
   assert.deepEqual([...map.where('exchange', 'binance')], [])
   assert.equal(map.size, 0)
 })
+
+
+test('resolved base lookups include markets rebound before the index is first read', () => {
+  const map = new MarketMap({ lazyBases: true })
+  map.set('first', { base: 'btc', exchange: 'venue' })
+  map.set('second', { base: 'unresolved:venue:LABEL', exchange: 'venue' })
+  map.set('last', { base: 'btc', exchange: 'venue' })
+  assert.deepEqual([...map.where('base', 'unresolved:venue:LABEL')], [map.get('second')])
+  map.set('second', { base: 'btc', exchange: 'venue' })
+  assert.deepEqual([...map.where('base', 'btc')], [...map.values()])
+  assert.deepEqual([...map.where('base', 'unresolved:venue:LABEL')], [])
+})

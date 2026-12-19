@@ -43,6 +43,7 @@ import { migrations as coreMigrations } from './schema.js'
 import { BundlePatches, migrations as patchMigrations } from './patches/index.js'
 import { applyReleaseExtensions } from '../../bundle/src/extensions.js'
 import { settleWithin } from './grace.js'
+import { finishSteps, runSliced, WRITE_SLICE_MS } from '../../store/src/work-slices.js'
 import { registerLogos } from './logos/index.js'
 import { registerFocus } from './focus/index.js'
 import { registerAddTokens } from './intel/add-token.js'
@@ -76,9 +77,22 @@ export { RpcClient, Scheduler, seededRandom }
  * snapshot?: string|false}, extensions?: object|null, nfts?: boolean, readStaleMs?: number}} Options
  * `extensions` is the release extension (`@gator/bundle` loadReleaseExtensions): read on top of the effective signed
  * bundle, never digested. `patches.snapshot` is the release's shipped feed file, applied once at startup. */
+const SLICED_START = Symbol()
+
 export class Engine extends EventEmitter {
   /** @param {Options} options */
-  constructor({
+  constructor(options, mode) {
+    super()
+    if (mode !== SLICED_START) finishSteps(this.initialize(options))
+  }
+  /** Construct the daemon's engine without keeping a turn open during registry and job recovery. */
+  static async create(options, signal) {
+    const engine = new Engine(options, SLICED_START)
+    await runSliced(engine.initialize(options, true), WRITE_SLICE_MS, signal)
+    return engine
+  }
+  /** @param {Options} options */
+  *initialize({
     bundle,
     transport,
     store,
@@ -93,17 +107,17 @@ export class Engine extends EventEmitter {
     nfts = false,
     // How old a price-book rebuild a read may use while new observations arrive (the daemon passes a few seconds).
     readStaleMs = 0,
-  }) {
-    super()
+  }, backgroundRecovery = false) {
     if (typeof clock !== 'function') clock = clock.now.bind(clock)
     if (!keyPattern.test(transport.publicKey)) throw new TypeError('Expected transport public key')
     Object.assign(this, { bundle, transport, store, profile, clock, rpcConfig, nftsEnabled: nfts, extensions })
     this.patches = new BundlePatches(this, patches)
     this.bundle = this.extend(this.patches.restore())
     this.catalog = adaptBundle(this.bundle)
-    this.registry = new Registry(store, this.catalog, this.bundle.tokens.sources)
+    this.registry = yield* Registry.restore(store, this.catalog, this.bundle.tokens.sources)
     this.budget = new RequestBudget(profile, rpcConfig.requestsPerMinute, clock)
     this.localLimit = this.budget.limit
+    if (backgroundRecovery) yield* store.trackMarketActivitySteps(clock, store.onPrune)
     this.book = new MarketBook({
       store,
       registry: this.registry,
@@ -120,6 +134,8 @@ export class Engine extends EventEmitter {
       },
     })
     this.book.maxStaleMs = readStaleMs
+    this.book.deferInitial = backgroundRecovery
+    this.book.initializing = true
     this.scheduler = new Scheduler({
       clock,
       backgroundJobs,
@@ -167,7 +183,7 @@ export class Engine extends EventEmitter {
     // BTT's Ethereum ERC-20, read 20x that deployment's cap), so standalone tokens skip (d); (b) and (c) still apply.
     this.book.guardCap = id => {
       const group = this.queries.groupOf(id)
-      if (group) return this.queries.groupCap(group)
+      if (group) return this.queries.groupCap(group, this.book.snapshots)
       return id.endsWith(':native') ? this.book.snapshots.get(id)?.marketCap ?? null : null
     }
     this.dexCoverage = new DexCoverage(this)
@@ -183,12 +199,15 @@ export class Engine extends EventEmitter {
     this.inflight = new Set()
     this.active = false
     this.control(store.getSetting('engine-settings'))
-    this.installJobs()
+    yield* this.installJobs(backgroundRecovery)
     this.catchup = new PoolCatchup(this)
     this.dexCoverage.installBacklogJob()
     this.backfill = new FactoryBackfill(this)
+    // Recover the evidence cache before attaching market receivers or running sources.
+    if (backgroundRecovery || readStaleMs > 0) yield* this.book.loadLatestSteps(clock())
+    this.book.initializing = false
   }
-  installJobs() {
+  *installJobs(backgroundRecovery) {
     const { registry, store, clock, http } = this
     const publicHttp = { get: http.getPublic.bind(http) }
     const publish = (rows, localQuoteVolumes) => this.publish(rows, localQuoteVolumes)
@@ -381,7 +400,7 @@ export class Engine extends EventEmitter {
           })
       }
     }
-    this.names = registerNamesJob(this)
+    this.names = yield* registerNamesJob(this, backgroundRecovery)
     registerVenueContracts(this)
     this.supply = registerSupplyJobs(this)
     this.subnets = registerSubnets(this)
@@ -576,7 +595,12 @@ export class Engine extends EventEmitter {
         this.focus.resize(now)
         this.book.dirty = true
       })
-      this.book.refresh()
+      const { signal } = this.abort
+      this.book.start(signal)
+      this.names.start(signal)
+      this.nameRecovery = this.names.recover?.(signal).catch(() => {
+        if (!signal.aborted) this.emit('sourceError', { id: 'names', message: 'Name queue recovery failed' })
+      })
       this.schedule()
       this.nfts.start()
       this.patches.feed.start()
@@ -592,7 +616,7 @@ export class Engine extends EventEmitter {
     this.timer = setTimeout(
       () => {
         const slots = CONCURRENCY[this.profile] ?? CONCURRENCY.normal
-        if (this.active && this.inflight.size < slots) {
+        if (this.active && this.book.refreshed > -Infinity && this.inflight.size < slots) {
           const dispatches = this.budget.dispatches
           const run = this.scheduler
             .runOne({ allowIdle: this.inflight.size < slots - 1 })
@@ -681,7 +705,7 @@ export class Engine extends EventEmitter {
     this.nfts?.stop()
     this.abort?.abort()
     // Jobs see the abort signal through rpc/http; a read that ignores it gets a short grace, not the whole shutdown.
-    await settleWithin([this.catchup.leave(), this.patches.feed.stop(), this.dexCoverage.stop(), this.pending, ...this.inflight])
+    await settleWithin([this.catchup.leave(), this.patches.feed.stop(), this.dexCoverage.stop(), this.nameRecovery, this.pending, ...this.inflight])
     this.unregister?.()
     this.transport.off('message', this.onMessage)
     await this.obs?.stop()
@@ -769,7 +793,8 @@ export class Engine extends EventEmitter {
     }))
   }
   whyTrusted(id) {
-    return this.book.refresh().get(id)?.why ?? null
+    this.book.refresh()
+    return this.book.snapshots.get(id)?.why ?? null
   }
   /** Ticker-collision diagnostics: assets with venue labels split off as another project, and assets whose
    * remaining markets still disagree by more than 10× (no USD price published). See aggregate/collisions.js. */

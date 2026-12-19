@@ -531,19 +531,32 @@ function renderFoot() {
 }
 
 /* ---------------- boot ---------------- */
-/* Not signed in / node not answering: say so plainly and keep checking. Never show sample data instead. */
+/* Keep checking while the daemon starts or the connection is unavailable. */
 function showOffline() {
-  const signin = api.reason === 'signin';
-  $('#view').innerHTML = `<div class="empty-state offline" role="alert"><b>${signin ? 'This dashboard is not signed in to your gator node.' : 'Your gator node is not answering.'}</b>${signin
-    ? 'Ask your agent to <i>open the gator dashboard in my browser</i>, or run <code>node bin/gator.js open</code> in your gator folder. No market data is shown until you are signed in.'
-    : 'It may still be starting, or it is not running. Ask your agent to start gator (<code>node bin/gator.js start</code>). No market data is shown until it answers.'}<br><span class="offline-retry">Checking again every 5 seconds…</span></div>`;
-  $('#mode').textContent = signin ? 'Not signed in' : 'Node not reachable';
+  $('#view').innerHTML = '<div class="empty-state offline" role="status"><b class="offline-title"></b> ' +
+    '<span class="offline-help"></span><br><span class="offline-retry"></span></div>';
   $('#livedot').classList.add('off');
-  const lbl = $('#contrib .lbl'); if (lbl) lbl.textContent = signin ? 'Not signed in' : 'Offline';
   document.documentElement.dataset.ready = '1';
-  const again = async () => { if (await api.recheck() === 'live') location.reload(); else setTimeout(again, 5000); };
-  setTimeout(again, 5000);
+  const paint = () => {
+    const starting = api.startingStep, signin = api.reason === 'signin';
+    $('.offline-title').textContent = starting ? 'Gator is starting.' : signin
+      ? 'This dashboard is not signed in to your gator node.' : 'Your gator node is not answering.';
+    $('.offline-help').innerHTML = starting ? '' : signin
+      ? 'Ask your agent to <i>open the gator dashboard in my browser</i>, or run <code>node bin/gator.js open</code> in your gator folder.'
+      : 'Ask your agent to start gator (<code>node bin/gator.js start</code>).';
+    $('.offline-retry').textContent = starting ? starting + '…' : 'Checking again every 5 seconds…';
+    $('#mode').textContent = starting ? 'Starting' : signin ? 'Not signed in' : 'Node not reachable';
+    const lbl = $('#contrib .lbl'); if (lbl) lbl.textContent = starting ? 'Starting' : signin ? 'Not signed in' : 'Offline';
+  };
+  paint();
+  const again = async () => {
+    if (await api.recheck() === 'live') { location.reload(); return; }
+    paint();
+    setTimeout(again, api.startingStep ? 1000 : 5000);
+  };
+  setTimeout(again, api.startingStep ? 1000 : 5000);
 }
+
 function showDemoBanner() {
   const bar = document.createElement('div');
   bar.className = 'demo-banner'; bar.setAttribute('role', 'status');

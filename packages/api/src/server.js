@@ -73,12 +73,12 @@ function logoFile(app, req, res, path) {
 
 /** Bind only IPv4 loopback. Host and origin are validated before credentials or request bodies.
  * Credentials: `token` (agent bearer), `login` (owner bearer; mints one-time sign-in tickets), `stop` (POST /stop only). */
-export async function serve(app, { port = DEFAULT_PORT, token, login, stop, hubOrigin = process.env.AGENT_HUB_ORIGIN }) {
+export async function serve(app, { port = DEFAULT_PORT, token, login, stop, startup, requestStop, hubOrigin = process.env.AGENT_HUB_ORIGIN }) {
   const hubPort = /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})$(?![\s\S])/.exec(hubOrigin)?.[1];
   const frameable = hubPort !== undefined && Number(hubPort) <= 65535;
   const policy = frameable ? csp.replace("frame-ancestors 'none'", "frame-ancestors 'self' " + hubOrigin) : csp;
   check(Number.isInteger(port) && port >= 0 && port <= 65535, 'invalid port');
-  const request = createRouter(app);
+  let request = startup ? null : createRouter(app);
   const credentials = { agent: token, owner: login, stop };
   // Session cookies derive from the long-lived credentials, so a daemon restart keeps the browser signed in;
   // rotating a credential file ends its sessions. The cookie value never reveals the credential itself.
@@ -222,6 +222,11 @@ export async function serve(app, { port = DEFAULT_PORT, token, login, stop, hubO
       check(!site || site === 'same-origin', 'cross-site request', 403);
       check(req.headers['x-gator'] === '1' || (path === '/api/v1/stream' && req.method === 'GET'), 'X-Gator header required', 403);
     }
+    const ticketRoute = path === '/api/v1/login-ticket' && req.method === 'POST';
+    if (!request && !stopRoute && !ticketRoute) {
+      res.setHeader('Retry-After', '1');
+      return json(res,503,{ error: 'Gator is starting', starting: true, step: startup() });
+    }
     if (path === '/api/v1/stream' && req.method === 'GET') {
       check(streams.size < 64, 'too many streams', 429);
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'X-Accel-Buffering': 'no' });
@@ -244,10 +249,10 @@ export async function serve(app, { port = DEFAULT_PORT, token, login, stop, hubO
     if (stopRoute) {
       check(owner || stopper, 'stop credential required', 403);
       json(res,200,{ stopping: true });
-      setImmediate(() => app.close().catch(() => { process.exitCode = 1; }));
+      setImmediate(requestStop ?? (() => app.close().catch(() => { process.exitCode = 1; })));
       return;
     }
-    if (path === '/api/v1/login-ticket' && req.method === 'POST') {
+    if (ticketRoute) {
       check(owner, 'owner session required', 403);
       return json(res,200,{ ticket: issueTicket(), expiresInSec: TICKET_MS / 1000 });
     }
@@ -276,7 +281,7 @@ export async function serve(app, { port = DEFAULT_PORT, token, login, stop, hubO
   try {
     await new Promise((ok,fail) => { server.once('error', fail); server.listen(port,'127.0.0.1', () => { server.off('error',fail); ok(); }); });
   } catch (e) { cleanup(); throw e; }
-  return { port: server.address().port, async close() {
+  return { port: server.address().port, ready() { request ??= createRouter(app); }, async close() {
     stopped = true;
     cleanup();
     for (const res of streams) res.end();

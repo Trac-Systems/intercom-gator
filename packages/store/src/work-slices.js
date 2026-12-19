@@ -21,11 +21,11 @@ export function* writeSlices(rows, transaction, write, maxRows = WRITE_SLICE_ROW
   }
 }
 
-export async function runSliced(steps, sliceMs = WRITE_SLICE_MS) {
+export async function runSliced(steps, sliceMs = WRITE_SLICE_MS, signal) {
   for (;;) {
     const deadline = performance.now() + sliceMs;
     do {
-      const step = steps.next();
+      const step = signal?.aborted ? steps.throw(signal.reason) : steps.next();
       if (step.done) return step.value;
     } while (performance.now() < deadline);
     await setImmediate();

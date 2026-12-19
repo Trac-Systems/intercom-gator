@@ -45,6 +45,18 @@ test('401 means "not signed in": offline with reason signin, and recheck goes li
   assert.equal(api.reason, null);
 });
 
+test('a starting node exposes its current step and rechecks until ready', async () => {
+  let starting = true;
+  const api = createApi({ fetch: jsonFetch(() => starting
+    ? { status: 503, body: { starting: true, step: 'opening the database' } }
+    : { body: { key: 'local' } }) });
+  assert.equal(await api.probe(), 'offline');
+  assert.equal(api.startingStep, 'opening the database');
+  starting = false;
+  assert.equal(await api.recheck(), 'live');
+  assert.equal(api.startingStep, null);
+});
+
 test('a hanging API times out into offline, not demo', async () => {
   const api = createApi({ fetch: () => new Promise(() => {}), timeoutMs: 30 });
   await api.probe();

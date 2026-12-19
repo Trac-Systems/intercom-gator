@@ -262,6 +262,7 @@ test('the first published book after restart keeps reference prices within the m
   try {
     const { engine, store } = restarted
     await engine.start()
+    assert.equal(await engine.book.firstPublication.promise, true)
     assert.deepEqual([asset, dependent].map(id => published(engine.book.snapshots.get(id))), expected)
     assert.deepEqual([asset, dependent].map(id => store.getAsset(id).visibility), ['live', 'live'])
     assert.equal(engine.book.snapshots.get(bare).visibility, 'stale')

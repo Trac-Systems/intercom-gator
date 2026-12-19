@@ -231,6 +231,12 @@ export function engineData(engine) {
     return { liquidityUsd: best?.liquidity, trades: count, createdEstimate: blockTime(best),
       poolSeen: firstSeen === Infinity ? undefined : firstSeen };
   }
+  function sampleGlobal(at) {
+    const { volume24h, btcDominance } = engine.global();
+    const volume = Number.isFinite(volume24h) && volume24h >= 0 ? volume24h : null;
+    const dominance = Number.isFinite(btcDominance) && btcDominance > 0 && btcDominance <= 100 ? btcDominance : null;
+    if (volume !== null || dominance !== null) globalWrite.run(Math.floor(at / DAY) * DAY, at, volume, dominance);
+  }
   return {
     rpc: engine.rpc, bundle, store, transport: engine.transport, now: engine.clock,
     isMuted: key => engine.book.muted(key),
@@ -273,10 +279,11 @@ export function engineData(engine) {
       return poolSeenAt.get(chain, market.slice(5 + chain.length))?.firstSeen;
     },
     sampleGlobal(at) {
-      const { volume24h, btcDominance } = engine.global();
-      const volume = Number.isFinite(volume24h) && volume24h >= 0 ? volume24h : null;
-      const dominance = Number.isFinite(btcDominance) && btcDominance > 0 && btcDominance <= 100 ? btcDominance : null;
-      if (volume !== null || dominance !== null) globalWrite.run(Math.floor(at / DAY) * DAY, at, volume, dominance);
+      const book = engine.book;
+      if (book?.coldRead) {
+        return book.firstPublication.promise.then(ready => { if (ready) sampleGlobal(at); });
+      }
+      sampleGlobal(at);
     },
     async dailyMarket({ from, to }, { backfillFrom = from } = {}) {
       const days = new Map(dailyGlobals.all(from, to).map(r => [r.at, r]));

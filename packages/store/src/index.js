@@ -6,12 +6,22 @@ import { pruneAccessors } from './prune.js';
 import { recordAccessors } from './records.js';
 import { migrations } from './schema.js';
 import { deferredWrites, sourceTransactions } from './deferred-writes.js';
-import { segmentObservations } from './segment-observations.js';
+import { segmentObservationSteps } from './segment-observations.js';
+import { finishSteps, runSliced, WRITE_SLICE_MS } from './work-slices.js';
 export { detectProfile, PREVIOUS_STORE_DEFAULTS_MB, PROFILE_LIMITS } from './profile.js';
 
 /** @param {{file: string, profile?: string, migrations?: import('./database.js').Migration[],
  * segmented?: boolean, clock?: () => number}} options */
 export function openStore(options) {
+  return finishSteps(openStoreSteps(options));
+}
+
+/** Open the daemon's store while yielding between recovery batches. */
+export function openStoreAsync(options) {
+  return runSliced(openStoreSteps(options), WRITE_SLICE_MS, options.signal);
+}
+
+function* openStoreSteps(options) {
   const db = openDatabase(options, migrations);
   let deferred;
   try {
@@ -30,12 +40,12 @@ export function openStore(options) {
           try { db.evidence?.close(); } finally { close(); }
         }
       };
-      db.evidence = segmentObservations(db, observations, options.clock ?? Date.now,
+      db.evidence = yield* segmentObservationSteps(db, observations, options.clock ?? Date.now,
         { maxLatestPairs: options.maxLatestPairs });
     }
     const { receiptRows, latestObservation, recordReportActivity, ...legacy } = observations;
-    const markets = marketAccessors(db);
-    const { stopCandleRepair, ...candles } = candleAccessors(db, options.clock ?? Date.now);
+    const markets = yield* marketAccessors(db);
+    const { stopCandleRepair, ...candles } = yield* candleAccessors(db, options.clock ?? Date.now);
     const close = db.close;
     db.close = () => { stopCandleRepair(); close(); };
     const store = {
@@ -43,7 +53,7 @@ export function openStore(options) {
     };
     if (db.evidence) {
       const evidence = db.evidence;
-      evidence.recoverActivity(store.recordMarketActivity);
+      yield* evidence.recoverActivity(store.recordMarketActivity);
       store.insertObservations = evidence.insertObservations;
       store.nearestObservation = evidence.nearestObservation;
       store.reportsSince = evidence.reportsSince;

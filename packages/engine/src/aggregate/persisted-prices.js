@@ -25,6 +25,22 @@ export class PersistedBookPrices {
     this.slot = 0
     this.scan = 0
     this.publication = { at: 0 }
+    const snapshot = row => row && { ...row, priceText: row.price, price: Number(row.price),
+      why: { pools: 0, stale: row.visibility === 'stale' } }
+    // A cold read can page the durable snapshot without building another full in-memory book.
+    this.startup = {
+      get: asset => snapshot(this.one.get(asset)),
+      has: asset => this.one.get(asset) !== undefined,
+      values: function* () {
+        let rows = this.first.all()
+        for (;;) {
+          for (const row of rows) yield snapshot(row)
+          if (rows.length < PAGE) return
+          rows = this.page.all(rows.at(-1).asset)
+        }
+      }.bind(this),
+      *keys() { for (const row of this.values()) yield row.asset },
+    }
   }
 
   save(asset, row) {

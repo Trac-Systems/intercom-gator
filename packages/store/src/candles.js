@@ -148,7 +148,7 @@ function candleOverlay(reader, packs) {
   };
 }
 
-function stagedCandles({ transaction, inTransaction, writer, reader, deferred, onRollback }, packs, saveBar) {
+function* stagedCandles({ transaction, inTransaction, writer, reader, deferred, onRollback }, packs, saveBar) {
   // Keep active bars in the journal. Sealed bars only reach the B-tree once
   // unless a genuinely late sample changes them.
   writer.exec(`CREATE TABLE IF NOT EXISTS store_candle_batches (
@@ -195,8 +195,12 @@ function stagedCandles({ transaction, inTransaction, writer, reader, deferred, o
   const overlay = candleOverlay(reader, packs);
   const views = new Map();
   let deltas = new Map(), deltaBase = new Map(), draining, frozen, work;
-  const folded = new Map(writer.prepare('SELECT asset,tf,ts,throughId FROM store_candle_folded').all()
-    .map(row => [barKey(row), row.throughId]));
+  const folded = new Map();
+  const loadFolded = writer.prepare('SELECT asset,tf,ts,throughId FROM store_candle_folded');
+  for (const row of loadFolded.iterate()) {
+    folded.set(barKey(row), row.throughId);
+    if (folded.size % 512 === 0) yield;
+  }
   const initial = writer.prepare('SELECT generation,throughId FROM store_candle_checkpoint').get();
   let checkpoint = initial, checkpointing = !!initial || folded.size > 0;
   let lastFrame = Math.max(initial?.throughId ?? 0, journalTail.get().id ?? 0);
@@ -220,8 +224,8 @@ function stagedCandles({ transaction, inTransaction, writer, reader, deferred, o
     overlay.hide(row);
   }
 
-  function project(row, tentative) {
-    const key = barKey(row), old = views.get(key);
+  function project(row, tentative, key = barKey(row)) {
+    const old = views.get(key);
     remember(key, old);
     if (!old && views.size >= MAX_BARS) throw new RangeError('Candle projection limit reached');
     const priorNewest = newest;
@@ -248,20 +252,24 @@ function stagedCandles({ transaction, inTransaction, writer, reader, deferred, o
 
   const loadBatches = reader.prepare(`SELECT id,clearAsset,data FROM store_candle_batches
     WHERE generation=? AND id>? ORDER BY id`);
-  function load(rows) {
+  function* load(rows) {
     for (const { id, clearAsset, data } of rows) {
       if (clearAsset !== null) remove(clearAsset, false);
       else {
+        let n = 0;
         for (const delta of JSON.parse(gunzipSync(data, { maxOutputLength: 32 * 1024 ** 2 }))) {
-          if (id > (folded.get(barKey(delta)) ?? 0)) project(delta, false);
+          const key = barKey(delta);
+          if (id > (folded.get(key) ?? 0)) project(delta, false, key);
+          if (++n % 512 === 0) yield;
         }
         batches++;
       }
+      yield;
     }
   }
-  if (checkpoint) load(loadBatches.iterate(checkpoint.generation, 0));
+  if (checkpoint) yield* load(loadBatches.iterate(checkpoint.generation, 0));
   batches = 0;
-  load(loadBatches.iterate(0, checkpoint?.throughId ?? 0));
+  yield* load(loadBatches.iterate(0, checkpoint?.throughId ?? 0));
 
   function appendBars(rows) {
     for (let i = 0; i < rows.length; i += CANDLE_FRAME_ROWS) {
@@ -576,7 +584,7 @@ function stagedCandles({ transaction, inTransaction, writer, reader, deferred, o
 }
 
 /** @param {import('./database.js').StoreDatabase} db */
-export function candleAccessors(db, clock) {
+export function* candleAccessors(db, clock) {
   const { transaction, writer, reader, deferred } = db;
   const packs = deferred && candlePacks(db);
   const current = writer.prepare('SELECT * FROM candles WHERE asset=? AND tf=? AND ts=?');
@@ -592,7 +600,7 @@ export function candleAccessors(db, clock) {
     save.run(asset, tf, ts, bar.open, bar.high, bar.low, bar.close, bar.samples,
       bar.firstTs, bar.firstId, bar.lastTs, bar.lastId);
   }
-  const staged = deferred && stagedCandles(db, packs, saveBar);
+  const staged = deferred && (yield* stagedCandles(db, packs, saveBar));
   const legacyQuery = `SELECT asset,tf,ts,open,high,low,close,samples FROM main.candles
     WHERE asset=:asset AND tf=:tf AND ts>=:from AND ts<:to`;
   const candles = !staged && reader.prepare(legacyQuery + ' ORDER BY ts LIMIT :limit OFFSET :offset');

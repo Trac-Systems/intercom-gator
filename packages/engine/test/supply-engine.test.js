@@ -38,6 +38,7 @@ async function fixture(t, jobs, fetch, options = {}) {
     engines.push(engine)
     await engine.start()
     clearTimeout(engine.timer)
+    assert.equal(await engine.book.firstPublication.promise, true)
     return engine
   }
   t.after(async () => { for (const e of engines) await e.stop(); store.close() })

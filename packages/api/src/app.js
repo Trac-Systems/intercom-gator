@@ -6,7 +6,7 @@ import { windowsDirectory } from '@gator/net/src/private-file.js';
 import { RELAYS } from '@gator/bundle/src/relays.js';
 import { claimCustomSwarmKey, claimSwarmKey, defaultHandle, identityLockDir, migrations as socialMigrations,
   openSendLedger, Social, withHarness } from '@gator/social';
-import { openStore } from '@gator/store';
+import { openStoreAsync } from '@gator/store';
 import { Engine, migrations as engineMigrations } from '@gator/engine';
 import { createIntel, migrations as intelMigrations } from '../../engine/src/intel/index.js';
 import { configureMirrors } from './sources.js';
@@ -61,7 +61,8 @@ export async function createGator(options = {}) {
   const unlock = lockDirectory(dataDir);
   const app = { dataDir, clock, events: new EventEmitter() };
   const startingFile = join(dataDir, 'starting.json');
-  let ready = false, interrupted = false;
+  let ready = false, interrupted = false, starting;
+  const startupAbort = new AbortController();
   const clearStarting = () => {
     rmSync(startingFile, { force: true });
     process.off('exit', clearStarting);
@@ -69,13 +70,15 @@ export async function createGator(options = {}) {
   const checkStartup = () => { if (interrupted) throw new Error('Gator startup was interrupted'); };
   const step = name => {
     checkStartup();
-    writePrivate(startingFile, JSON.stringify({ pid: process.pid, step: name, since: Date.now() }));
+    starting = { pid: process.pid, step: name, since: Date.now(), port: app.port };
+    writePrivate(startingFile, JSON.stringify(starting));
   };
   const cleanups = [unlock, clearStarting];
   const signals = ['SIGINT', 'SIGTERM'];
   const onStopSignal = () => {
     if (ready) return app.close().catch(() => { process.exitCode = 1; });
     interrupted = true;
+    startupAbort.abort(new Error('Gator startup was interrupted'));
     clearStarting();
     app.engine?.abort?.abort();
     app.transport?.close().catch(() => {});
@@ -109,12 +112,21 @@ export async function createGator(options = {}) {
       for (const signal of signals) process.on(signal, onStopSignal);
       cleanups.push(() => { for (const signal of signals) process.off(signal, onStopSignal); });
     }
+    step('opening the API');
+    const token = ensureToken(dataDir, CREDENTIALS.agent), login = ensureToken(dataDir, CREDENTIALS.owner);
+    const stop = ensureToken(dataDir, CREDENTIALS.stop);
+    const { serve } = await import('./server.js');
+    const http = await serve(app, { port: options.port, token, login, stop,
+      startup: () => starting.step, requestStop: onStopSignal });
+    app.port = http.port;
+    const closeHttp = named('http', http.close);
+    cleanups.push(closeHttp);
     step('verifying the release');
     const release = app.release = await verifyRelease(options.release);
     step('opening the database');
     Object.assign(app, loadConfig(dataDir, options.config));
     const { config } = app;
-    const store = app.store = openStore({ file: join(dataDir, 'gator.db'), profile: config.profile, segmented: true, clock,
+    const store = app.store = await openStoreAsync({ signal: startupAbort.signal, file: join(dataDir, 'gator.db'), profile: config.profile, segmented: true, clock,
       pageLog: options.log ?? (line => console.error('gator: ' + line)),
       migrations: [...socialMigrations, ...engineMigrations, ...intelMigrations, ...accountMigrations] });
     cleanups.push(named('store', () => store.close()));
@@ -179,12 +191,12 @@ export async function createGator(options = {}) {
     const posts = store.reader.prepare(`SELECT key,id,t,ts,text,json_extract(envelope,'$.message.tickers') AS tickers
       FROM social_visible_posts WHERE ts>=? AND ts<? AND t IN ('post','reply') ORDER BY ts DESC`);
     // options.nfts: NFT sale collection, off until the NFTs tab ships (tests and harness builds may turn it on).
-    const engine = app.engine = new Engine({ bundle: release.bundle, transport, store, clock, profile: config.profile, nfts: options.nfts === true,
+    const engine = app.engine = await Engine.create({ bundle: release.bundle, transport, store, clock, profile: config.profile, nfts: options.nfts === true,
       readStaleMs: options.readStaleMs ?? 4000,
       extensions: release.extensions,
       patches: { snapshot: release.snapshot, ...(typeof config.patchFeed === 'boolean' && { patchFeed: config.patchFeed }) },
       rpcConfig: { endpoints: rpcEndpoints(release, config), requestsPerMinute: config.budgetPerMin, fetch: options.fetch,
-        bundleDigest: release.digest, isFollowed } });
+        bundleDigest: release.digest, isFollowed } }, startupAbort.signal);
     configureMirrors(app);
     engine.on('sourceError', ({ id, message }) => {
       if (id) (options.log ?? console.warn)('Gator ' + id + ': ' + message);
@@ -280,21 +292,21 @@ export async function createGator(options = {}) {
     cleanups.push(() => store.stopPruning());
     step('starting the API');
     saveConfig(dataDir, config);
-    const token = ensureToken(dataDir, CREDENTIALS.agent), login = ensureToken(dataDir, CREDENTIALS.owner);
-    const stop = ensureToken(dataDir, CREDENTIALS.stop);
-    const { serve } = await import('./server.js');
-    const http = await serve(app, { port: options.port, token, login, stop });
-    app.port = http.port;
-    cleanups.push(named('http', http.close));
     checkStartup();
+    http.ready();
+    // Stop taking API requests before closing any services they use.
+    cleanups.splice(cleanups.indexOf(closeHttp), 1);
+    cleanups.push(closeHttp);
     writePrivate(join(dataDir, 'daemon.json'), JSON.stringify({ port: app.port, publicKey: transport.publicKey }));
     cleanups.push(() => rmSync(join(dataDir, 'daemon.json'), { force: true }));
     clearStarting();
     ready = true;
     // Build the default Markets tabs in the background so the dashboard's first visit does not wait for a cold list.
     if (!process.env.NODE_TEST_CONTEXT) {
-      engine.queries.warmLists?.();
-      cleanups.push(() => engine.queries.stopWarming?.());
+      void engine.book.firstPublication.promise.then(published => {
+        if (published && !engine.abort.signal.aborted) engine.queries.warmLists();
+      });
+      cleanups.push(() => engine.queries.stopWarming());
     }
     return app;
   } catch (error) {

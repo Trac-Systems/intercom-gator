@@ -4,7 +4,7 @@ import { decimal, integer, page } from './values.js';
 import { assetRanks } from './asset-ranks.js';
 import { marketProjection } from './market-projection.js';
 import { priceProjection } from './price-projection.js';
-import { writeSlices } from './work-slices.js';
+import { finishSteps, writeSlices } from './work-slices.js';
 
 /** Shared limits for market lists, retention and book admission. All ages are milliseconds. */
 export const MARKET_POLICY = Object.freeze({
@@ -27,9 +27,9 @@ export const joinBookPrices = (asset, alias = 'b') =>
   `LEFT JOIN price_buffer.book_prices ${alias} ON segment_book_prices() AND ${alias}.asset=${asset}`;
 
 /** @param {import('./database.js').StoreDatabase} db */
-export function marketAccessors(db) {
+export function* marketAccessors(db) {
   const { writer, reader, transaction, inTransaction, evidence, deferred } = db;
-  const ranks = assetRanks(db);
+  const ranks = yield* assetRanks(db);
   // Join the indexed inputs directly. A LEFT JOIN on the union view would
   // materialize every price even for a single-asset lookup.
   const priceColumn = name => deferred ? projectedPrice(name) : 'p.' + name;
@@ -76,7 +76,7 @@ export function marketAccessors(db) {
       IS NOT (excluded.price,excluded.at,excluded.change1h,excluded.change24h,excluded.change7d,excluded.volume24h,
         excluded.marketCap,excluded.fdv,excluded.trust,excluded.agents,excluded.exchanges,excluded.trending,
         excluded.floor,excluded.floorCurrency)`);
-  if (deferred) snapshots = priceProjection(db, savePrice, removePrice);
+  if (deferred) snapshots = yield* priceProjection(db, savePrice, removePrice);
   const activity = writer.prepare(`INSERT INTO store_market_list(asset,firstSeen,lastObserved) VALUES (:asset,:at,:at)
     ON CONFLICT(asset) DO UPDATE SET lastObserved=excluded.lastObserved,forgotten=0
     WHERE lastObserved IS NULL OR excluded.lastObserved>lastObserved`);
@@ -88,7 +88,7 @@ export function marketAccessors(db) {
     visibility=excluded.visibility,staleSince=excluded.staleSince
     WHERE lastObserved IS NULL OR excluded.lastObserved>lastObserved
       OR (visibility,staleSince) IS NOT (excluded.visibility,excluded.staleSince)`);
-  const projected = marketProjection(db, activity, saveVisibility);
+  const projected = yield* marketProjection(db, activity, saveVisibility);
   const priceListeners = new Set();
   let watchingPrices = false, priceRevision = 0;
   function priceChanged(asset) {
@@ -412,34 +412,54 @@ export function marketAccessors(db) {
     };
   }
 
-  return {
-    /** Install the engine clock and extend the store's existing prune transaction once per open store. */
-    trackMarketActivity(now, onPrune) {
-      clock = now;
-      if (tracking) return;
-      // A legacy asset may have raw observations without a convertible USD snapshot. Seed its
-      // activity once, before raw history rolls off. A registry refresh never renews this timestamp.
-      if (writer.prepare('SELECT 1 FROM assets a LEFT JOIN store_market_list s ON s.asset=a.id WHERE s.asset IS NULL LIMIT 1').get()) {
-        writer.prepare(`WITH missing AS MATERIALIZED (
-          SELECT a.id FROM assets a LEFT JOIN store_market_list s ON s.asset=a.id WHERE s.asset IS NULL
-        ), observations AS MATERIALIZED (
-          SELECT m.base,m.quote,(SELECT max(coalesce(lastTs,srcTs)) FROM obs WHERE market=m.id) AS at
-          FROM markets m WHERE m.base IN missing OR m.quote IN missing
-        ), evidence AS (
-          SELECT asset,at FROM prices WHERE asset IN missing UNION ALL
-          SELECT base,at FROM observations WHERE base IN missing AND at IS NOT NULL UNION ALL
-          SELECT quote,at FROM observations WHERE quote IN missing AND at IS NOT NULL
-        ), latest AS (SELECT asset,max(at) AS at FROM evidence GROUP BY asset)
-        INSERT OR IGNORE INTO store_market_list(asset,firstSeen,lastObserved)
-        SELECT a.id,?,l.at FROM missing a LEFT JOIN latest l ON l.asset=a.id`).run(clock());
+  /** Install the engine clock and extend the store's existing prune transaction once per open store. */
+  function* trackMarketActivitySteps(now, onPrune, sliced = true) {
+    clock = now;
+    if (tracking) return;
+    // A legacy asset may have raw observations without a convertible USD snapshot. Seed its
+    // activity once, before raw history rolls off. A registry refresh never renews this timestamp.
+    const missing = scope => `SELECT a.id FROM assets a WHERE ${scope}
+      NOT EXISTS (SELECT 1 FROM store_market_list s WHERE s.asset=a.id)`;
+    const backfill = scope => writer.prepare(`WITH missing AS MATERIALIZED (${missing(scope)}),
+      observations AS MATERIALIZED (
+        SELECT m.base,m.quote,(SELECT max(coalesce(lastTs,srcTs)) FROM obs WHERE market=m.id) AS at
+        FROM markets m WHERE m.base IN missing OR m.quote IN missing
+      ), evidence AS (
+        SELECT asset,at FROM prices WHERE asset IN missing UNION ALL
+        SELECT base,at FROM observations WHERE base IN missing AND at IS NOT NULL UNION ALL
+        SELECT quote,at FROM observations WHERE quote IN missing AND at IS NOT NULL
+      ), latest AS (SELECT asset,max(at) AS at FROM evidence GROUP BY asset)
+      INSERT OR IGNORE INTO store_market_list(asset,firstSeen,lastObserved)
+      SELECT a.id,?,l.at FROM missing a LEFT JOIN latest l ON l.asset=a.id`);
+    // The engine schema indexes both sides, so each page queries just its missing assets' markets.
+    const indexed = sliced && writer.prepare(`SELECT count(*) AS n FROM sqlite_schema WHERE type='index'
+      AND name IN ('engine_base_markets','engine_quote_markets')`).get().n === 2;
+    if (indexed) {
+      const pageEnd = writer.prepare(`SELECT max(rowid) AS last FROM (
+        SELECT rowid FROM assets WHERE rowid>? ORDER BY rowid LIMIT 512)`);
+      const scope = 'a.rowid>? AND a.rowid<=? AND ';
+      const hasMissing = writer.prepare(missing(scope) + ' LIMIT 1');
+      const fill = backfill(scope);
+      let at;
+      for (let after = -Infinity; ;) {
+        const { last } = pageEnd.get(after);
+        if (last == null) break;
+        if (hasMissing.get(after, last)) fill.run(after, last, at ??= clock());
+        after = last;
+        yield;
       }
-      tracking = true;
-      onPrune((db, { now }) => {
-        const cutoff = now - MARKET_POLICY.forgetAfter;
-        forget.run(cutoff);
-        saveCutoff.run(String(cutoff));
-      });
-    },
+    } else if (writer.prepare(missing('') + ' LIMIT 1').get()) backfill('').run(clock());
+    tracking = true;
+    onPrune((db, { now }) => {
+      const cutoff = now - MARKET_POLICY.forgetAfter;
+      forget.run(cutoff);
+      saveCutoff.run(String(cutoff));
+    });
+  }
+
+  return {
+    trackMarketActivity(now, onPrune) { finishSteps(trackMarketActivitySteps(now, onPrune, false)); },
+    trackMarketActivitySteps,
     recordMarketActivity(asset, at) {
       if (!projected) { activity.run({ asset, at }); return; }
       const pending = projected.get(asset);

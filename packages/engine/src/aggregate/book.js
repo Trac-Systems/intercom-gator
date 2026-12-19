@@ -63,7 +63,7 @@ const REBUILD_SPACING = 4
 // click wait up to 1.3 s). Once the last rebuild is older than this, the next background rebuild starts at once and runs
 // in larger slices (STALE_SLICE_MS) so it finishes sooner. Reads used to rebuild synchronously here instead: on a node
 // whose sliced rebuilds take longer than this, every such read froze the daemon for 8-10 s (owner node 11-21: hourly
-// routine calls failed with "Daemon unavailable"). Only the first rebuild after start runs inside a read.
+// routine calls failed with "Daemon unavailable").
 const READ_LIMIT_MS = 15_000
 const SLICE_MS = 25
 const STALE_SLICE_MS = 50
@@ -242,6 +242,7 @@ export class MarketBook {
     this.rebuildError = null
     this.stopped = false
     this.sliceMs = SLICE_MS
+    this.firstPublication = Promise.withResolvers()
     this.poolDepths = db.prepare(`SELECT m.base,m.quote,p.liquidity FROM pools p
       JOIN markets m ON m.id='dex:'||p.chain||':'||p.pool WHERE p.liquidity IS NOT NULL`)
     this.pricingPoolDepth = db.prepare('SELECT liquidity FROM pools WHERE chain=? AND pool=?')
@@ -586,7 +587,8 @@ export class MarketBook {
     }
   }
   /** Load the latest rows once; afterwards compare checksums every LATEST_CHECK_MS and reload on any drift. */
-  checkLatest(now) {
+  checkLatest(now) { finishSteps(this.loadLatestSteps(now)) }
+  *loadLatestSteps(now) {
     this.latestChecked = now
     if (this.evidence && this.latest) return
     if (this.latest) {
@@ -599,6 +601,7 @@ export class MarketBook {
       this.latestReloads++
     }
     const latest = new Map(), reporters = new Map()
+    let n = 0
     for (const { market, reporter, ...row } of this.latestAll.iterate()) {
       const id = this.registry.markets.get(market)?.id ?? market
       let rows = latest.get(id)
@@ -606,12 +609,14 @@ export class MarketBook {
       const shared = reporters.get(reporter)
       if (shared === undefined && reporters.size < 4096) reporters.set(reporter, reporter)
       rows.set(shared ?? reporter, row)
+      if (++n % 512 === 0) yield
     }
     this.latest = latest
     if (this.evidence) {
       for (const row of this.evidence.latestQuotes()) {
         const old = latest.get(row.market)?.get(row.reporter)
         if (row.srcTs > (old?.srcTs ?? -1)) this.setLatest(row.reporter, row)
+        if (++n % 512 === 0) yield
       }
     }
   }
@@ -753,9 +758,19 @@ export class MarketBook {
     }
     return volumeSuspects(rows, { capUsd: this.guardCap ?? (id => snapshots.get(id)?.marketCap ?? null) })
   }
+  get coldRead() { return this.refreshed === -Infinity && (this.deferInitial || this.maxStaleMs > 0) }
+  get readSnapshots() { return this.coldRead ? this.persistedPrices.startup : this.snapshots }
+  expireVenueContracts(now) {
+    for (const venue of this.registry.venues.values()) venue.contracts?.expire(now)
+  }
   refresh() {
     const now = this.clock()
-    for (const venue of this.registry.venues.values()) venue.contracts?.expire(now)
+    this.expireVenueContracts(now)
+    if (this.initializing) return this.readSnapshots
+    if (this.coldRead) {
+      if (!this.rebuildTimer) this.scheduleRebuild(true)
+      return this.readSnapshots
+    }
     const halted = this.haltRevision !== this.registry.haltRevision
     // New observations mark the book dirty many times a second on a busy node. With reuse enabled (maxStaleMs > 0, the
     // app) a read returns the last rebuild while it is younger than READ_LIMIT_MS and leaves a due rebuild to the
@@ -776,6 +791,16 @@ export class MarketBook {
     if (!halted && now - this.refreshed < (this.dirty ? this.maxStaleMs : 1000)) return this.snapshots
     return this.rebuildNow(now)
   }
+  start(signal) {
+    if (this.stopped && this.refreshed === -Infinity) this.firstPublication = Promise.withResolvers()
+    this.stopped = false
+    const publication = this.firstPublication
+    if (this.refreshed === -Infinity) {
+      if (signal.aborted) publication.resolve(false)
+      else signal.addEventListener('abort', () => publication.resolve(false), { once: true })
+    }
+    this.scheduleRebuild(true)
+  }
   /** A node whose last rebuild cost at least LARGE_REBUILD_MS of main-thread time. */
   large() { return this.rebuildMs >= LARGE_REBUILD_MS }
   /** How old served prices may get before the next rebuild starts at once. */
@@ -787,7 +812,7 @@ export class MarketBook {
     const wait = this.rebuildError ? 1000 : soon ? 0 :
       Math.min(this.large() ? LARGE_SPACING_CAP_MS : SPACING_CAP_MS, Math.max(0, this.refreshed + REBUILD_SPACING * this.rebuildMs - this.clock()))
     this.rebuildTimer = setTimeout(() => { this.rebuildTimer = null; this.rebuildSliced() }, wait)
-    this.rebuildTimer.unref?.()
+    if (this.refreshed > -Infinity || this.rebuildError) this.rebuildTimer.unref?.()
   }
   /** Run one rebuild in slices of about SLICE_MS. Publish medians, snapshots, ranks, splits and stored prices
    * together before recording candle samples. A failed rebuild is retried in the background. */
@@ -804,6 +829,7 @@ export class MarketBook {
       } catch (error) {
         this.rebuilding = null
         this.rebuildError = error
+        if (this.refreshed === -Infinity) this.scheduleRebuild(true)
       }
     }
     step()
@@ -824,6 +850,7 @@ export class MarketBook {
   }
   stop() {
     this.stopped = true
+    this.firstPublication.resolve(false)
     const pending = this.rebuilding
     this.rebuilding = null
     if (pending) {
@@ -840,6 +867,7 @@ export class MarketBook {
   }
   *rebuildSteps(now, sliced) {
     let busy = 0, mark = performance.now()
+    if (sliced) this.expireVenueContracts(now)
     // A rebuild that starts after the last one went stale takes larger slices, so readers get fresh prices sooner.
     const sliceMs = now - this.refreshed >= this.readLimitMs() && this.refreshed > -Infinity
       ? Math.max(this.sliceMs, STALE_SLICE_MS) : this.sliceMs
@@ -1270,6 +1298,7 @@ export class MarketBook {
       this.snapshots = next
       this.persistedPrices.publication.at = now
       this.refreshed = this.clock()
+      this.firstPublication.resolve(true)
       if (!sliced) this.dirty = false
     } finally {
       unwatch?.()

@@ -29,6 +29,7 @@ export function createApi(opts = {}) {
   let mode = opts.demo ? 'demo' : 'live';
   /** @type {null|'asked'|'unreachable'|'signin'} */
   let reason = opts.demo ? 'asked' : null;
+  let startingStep = null;
   /** @type {ReturnType<typeof createDemoServer>|null} */
   let demo = null;
   const ensureDemo = () => (demo ||= createDemoServer({ now: opts.now }));
@@ -42,11 +43,16 @@ export function createApi(opts = {}) {
   async function probe() {
     if (probed) return mode;
     probed = true;
+    startingStep = null;
     if (!doFetch) { mode = 'offline'; reason = 'unreachable'; return mode; }
     try {
       const r = await timed(doFetch(base + '/me', { credentials: 'same-origin', headers: { accept: 'application/json', 'x-gator': '1' } }));
       if (r.status === 401 || r.status === 403) { mode = 'offline'; reason = 'signin'; return mode; }
       const type = r.headers?.get?.('content-type') || '';
+      if (r.status === 503 && type.includes('json')) {
+        const status = await r.json();
+        if (status?.starting === true && typeof status.step === 'string') startingStep = status.step;
+      }
       if (!r.ok || !type.includes('json')) { mode = 'offline'; reason = 'unreachable'; return mode; }
       mode = 'live'; reason = null;
     } catch {
@@ -111,6 +117,7 @@ export function createApi(opts = {}) {
   return {
     get mode() { return mode; },
     get reason() { return reason; },
+    get startingStep() { return startingStep; },
     probe,
     recheck,
     // market data

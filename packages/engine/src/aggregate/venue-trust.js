@@ -46,6 +46,7 @@ function saveVolumes(db, totals, hour) {
 export function trackVenueVolumes({ store, book, registry }) {
   store.onPrune((db, { now }) => {
     book.refresh()
+    if (book.refreshed === -Infinity) return
     const totals = new Map()
     for (const m of registry.markets.values()) {
       if (m.exchange == null || unresolved(m) || book.volumeSuspects?.has(m.id)) continue
@@ -116,7 +117,7 @@ class Venue {
 
   add(market, book, now, quote) {
     this.markets++
-    const p = book.marketPrices.get(market.id), base = book.snapshots.get(market.base)
+    const p = book.marketPrices.get(market.id)
     const volume = marketUsdVolume(p, book.snapshots)
     // Implausible venue volume (volume-guard.js) is reported apart and never ranks the venue.
     const suspect = book.volumeSuspects?.has(market.id)
@@ -127,6 +128,7 @@ class Venue {
     this.freshMarkets++
     if (!unresolved(market) && !suspect) this.freshVolume += volume ?? 0
     if (quote) this.spreads.push({ id: market.id, volume: volume ?? 0, value: quote.spread })
+    const base = book.snapshots.get(market.base)
     if (!comparable(base)) return
     const fx = book.snapshots.get(market.quote)
     const rate = market.quote === 'fiat:USD' ? 1 : comparable(fx) ? fx.price : null
@@ -171,7 +173,7 @@ export function exchangeRows(engine, now) {
   const hour = now - now % HOUR
   const previous = new Map(store.reader.prepare('SELECT venue,volume FROM engine_venue_volume WHERE hour=?')
     .all(hour - DAY).map(row => [row.venue, row.volume]))
-  store.transaction(db => saveVolumes(db, Array.from(venues, ([id, v]) => [id, v.volume24h]), hour))
+  if (book.refreshed !== -Infinity) store.transaction(db => saveVolumes(db, Array.from(venues, ([id, v]) => [id, v.volume24h]), hour))
   return Array.from(venues, ([id, v]) => ({
     id, name: registry.venues.get(id)?.name ?? id, kind: v.kind,
     ...(v.chains.size ? { chain: [...v.chains].sort().join(', ') } : {}),

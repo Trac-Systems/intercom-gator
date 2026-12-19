@@ -195,7 +195,7 @@ export function createRouter(app) {
     switch (route) {
       case 'me': return { ...people.profile(own), watchlist: watchlist(), profile: app.config.profile,
         avatarRoom: social.avatarRoom(social.card(own)) };
-      case 'global': return engine.global();
+      case 'global': return engine.book?.coldRead ? engine.queries.globalAsync() : engine.global();
       case 'network': return { ...engine.network(), peers: app.transport.peerCount(), storageCapMB: app.config.storageCapMB,
         ...app.storageStatus(),
         agents24h: agents24h(), blindRelay: app.transport.relayStats?.() ?? null, patches: engine.patches.status() };

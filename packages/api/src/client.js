@@ -3,9 +3,16 @@ import { join } from 'node:path';
 import { CREDENTIALS, DEFAULT_PORT, HttpError, readJson, readToken, serverProof } from './local.js';
 
 export function daemonPort(dataDir, override) {
-  const port = override ?? readJson(join(dataDir, 'daemon.json'), {}).port ?? DEFAULT_PORT;
+  const port = override ?? startupPort(dataDir) ?? readJson(join(dataDir, 'daemon.json'), {}).port ?? DEFAULT_PORT;
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid daemon port');
   return port;
+}
+
+function startupPort(dataDir) {
+  try {
+    const port = readJson(join(dataDir, 'starting.json'), {})?.port;
+    if (Number.isInteger(port) && port > 0 && port <= 65535) return port;
+  } catch { /* An incomplete marker does not provide a port. */ }
 }
 
 const unavailable = () => new HttpError(503, 'Daemon unavailable. Run gator start with the same data directory.');

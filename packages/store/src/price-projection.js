@@ -13,8 +13,8 @@ function encode(row) {
   return row.map(value => typeof value === 'number' && !Number.isFinite(value) ? String(value) : value);
 }
 
-function decode(row) {
-  return row.map((value, i) => TYPES[i] === 'REAL' && typeof value === 'string' ? Number(value) : value);
+function decodeValue(value, i) {
+  return TYPES[i] === 'REAL' && typeof value === 'string' ? Number(value) : value;
 }
 
 function bucketOf(asset, at) {
@@ -29,7 +29,7 @@ function pack(rows) {
   return gzipSync(JSON.stringify(rows), { level: 1 });
 }
 
-export function priceProjection({ writer, reader, deferred, onRollback, transaction, inTransaction }, save, erase) {
+export function* priceProjection({ writer, reader, deferred, onRollback, transaction, inTransaction }, save, erase) {
   writer.exec(`CREATE TABLE IF NOT EXISTS store_price_batches (
     id INTEGER PRIMARY KEY, data BLOB NOT NULL
   ) STRICT;
@@ -98,11 +98,33 @@ export function priceProjection({ writer, reader, deferred, onRollback, transact
   let count = 0, journalRows = 0, started = performance.now(), discarded;
 
   const unpack = data => JSON.parse(gunzipSync(data, { maxOutputLength: 16 * 1024 ** 2 }));
-  const loadPacks = writer.prepare('SELECT data FROM store_price_packs ORDER BY bucket,part');
-  for (const { data } of loadPacks.iterate()) {
-    for (const row of unpack(data)) {
-      show(decode(row));
-      count++;
+  // Bind the unpacked doubles in bulk. SQLite JSON number conversion can
+  // round some values differently from the JavaScript decoder used to write
+  // and replay earlier packs.
+  const packInserts = new Map();
+  const packRow = '(' + placeholders + ',?)';
+  const loadPacks = writer.prepare('SELECT bucket,data FROM store_price_packs ORDER BY bucket,part');
+  for (const { bucket, data } of loadPacks.iterate()) {
+    const rows = unpack(data);
+    let offset = 0;
+    for (let size = FRAME_ROWS; offset < rows.length; size /= 2) {
+      while (rows.length - offset >= size) {
+        let insert = packInserts.get(size);
+        if (!insert) {
+          insert = reader.prepare(`INSERT OR REPLACE INTO price_deltas (${PRICE_FIELDS},bucket)
+            VALUES ${Array(size).fill(packRow).join(',')}`);
+          packInserts.set(size, insert);
+        }
+        const values = new Array(size * (PRICE_FIELDS.length + 1));
+        let next = 0;
+        for (const end = offset + size; offset < end; offset++) {
+          const row = rows[offset];
+          for (let i = 0; i < PRICE_FIELDS.length; i++) values[next++] = decodeValue(row[i], i);
+          values[next++] = bucket;
+        }
+        count += insert.run(...values).changes;
+        yield;
+      }
     }
   }
 
@@ -112,15 +134,18 @@ export function priceProjection({ writer, reader, deferred, onRollback, transact
   }
   const loadBatches = writer.prepare('SELECT id,data FROM store_price_batches ORDER BY id');
   for (const { id, data } of loadBatches.iterate()) {
+    let n = 0;
     for (const row of unpack(data)) {
+      if (++n % FRAME_ROWS === 0) yield;
       const bucket = bucketOf(row[0], row[2]);
       if (id <= (cursors.get(bucket % BUCKETS) ?? 0)) continue;
       const previous = get.get(row[0]);
       if (!previous) count++;
-      show(decode(row), bucket);
+      show(row.map(decodeValue), bucket);
       touch(journalBuckets, previous?.bucket, bucket);
       journalRows++;
     }
+    yield;
   }
   if (count) adjustment = undefined;
 

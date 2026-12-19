@@ -193,6 +193,7 @@ test('the first book after restart keeps a verified venue contract live until it
   const store = open()
   const f = await setup(t, store, now)
   try {
+    assert.equal(await f.engine.book.firstPublication.promise, true)
     assert.deepEqual(fields(f.engine.book.snapshots.get(ID)), expected)
     assert.equal(f.base('LOCALX'), ID)
     assert.equal(f.http.calls.length, 0)

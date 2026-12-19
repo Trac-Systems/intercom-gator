@@ -5,7 +5,7 @@ const MAX_RANKS = 32_768;
 const COMPACT_MS = 3 * MINUTE;
 
 /** Journal live ranks without rewriting the asset indexes on every compaction. */
-export function assetRanks({ writer, reader, transaction, inTransaction, onRollback, deferred }) {
+export function* assetRanks({ writer, reader, transaction, inTransaction, onRollback, deferred }) {
   const save = writer.prepare('UPDATE assets SET rank=:rank WHERE id=:asset AND rank IS NOT :rank');
   if (!deferred) return { get: (_asset, saved) => saved, set: (asset, rank) => save.run({ asset, rank }), materialize() {} };
 
@@ -24,6 +24,7 @@ export function assetRanks({ writer, reader, transaction, inTransaction, onRollb
   for (const { data } of loadBatches.iterate()) {
     for (const [asset, rank] of JSON.parse(gunzipSync(data, { maxOutputLength: 12 * 1024 ** 2 }))) current.set(asset, rank);
     batches++;
+    yield;
   }
 
   const rank = (asset, saved) => {

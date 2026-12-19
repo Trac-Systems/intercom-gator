@@ -156,7 +156,7 @@ export function createIntel(options) {
   function refreshMarket() {
     if (!refresh) {
       const job = async () => {
-        options.sampleGlobal?.(now());
+        await options.sampleGlobal?.(now());
         newTokens.reconcile();
         if (dataDir) return writeBriefing(dataDir, await briefing());
         if (dailyMarket) return fearGreed.snapshot();

@@ -6,7 +6,7 @@ const MAX_ASSETS = 32_768;
 
 /** Asset visibility and activity share one durable stream. Keep recent values
  * immediately visible and coalesce updates across price rebuilds. */
-export function marketProjection({ writer, reader, transaction, inTransaction, onRollback, deferred }, activity, visibility) {
+export function* marketProjection({ writer, reader, transaction, inTransaction, onRollback, deferred }, activity, visibility) {
   if (!deferred) return;
   writer.exec(`CREATE TABLE IF NOT EXISTS store_market_batches (
     id INTEGER PRIMARY KEY, data BLOB NOT NULL
@@ -23,6 +23,7 @@ export function marketProjection({ writer, reader, transaction, inTransaction, o
   for (const { data } of loadBatches.iterate()) {
     for (const row of JSON.parse(gunzipSync(data, { maxOutputLength: 16 * 1024 ** 2 }))) current.set(row.asset, row);
     batches++;
+    yield;
   }
 
   function apply(row) {

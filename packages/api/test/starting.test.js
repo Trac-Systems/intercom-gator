@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { MemoryTransport } from '@gator/net';
-import { writePrivate } from '../src/local.js';
+import { CREDENTIALS, readToken, writePrivate } from '../src/local.js';
 import { fixture } from './fixtures.js';
 
 const binary = fileURLToPath(new URL('../../../bin/gator.js', import.meta.url));
@@ -16,6 +16,7 @@ const status = promisify(execFile);
 test('the startup marker is private, yields a successful CLI status, and disappears at readiness', async t => {
   const f = fixture(t), dataDir = join(f.dir, 'starting'), file = join(dataDir, 'starting.json');
   const joinBegun = Promise.withResolvers(), resume = Promise.withResolvers();
+  const engineJoin = Promise.withResolvers(), resumeEngine = Promise.withResolvers();
   const startup = f.start('starting', {
     transport: options => {
       const transport = new MemoryTransport(options);
@@ -23,6 +24,10 @@ test('the startup marker is private, yields a successful CLI status, and disappe
       transport.join = async (...args) => {
         joinBegun.resolve();
         await resume.promise;
+        if (args[0] === 'gator/ctl') {
+          engineJoin.resolve();
+          await resumeEngine.promise;
+        }
         return joinChannel(...args);
       };
       return transport;
@@ -39,8 +44,24 @@ test('the startup marker is private, yields a successful CLI status, and disappe
     assert.ok(Number.isSafeInteger(marker.since) && marker.since <= Date.now());
     if (process.platform !== 'win32') assert.equal(statSync(file).mode & 0o777, 0o600);
     assert.equal(existsSync(join(dataDir, 'daemon.json')), false);
+    const origin = 'http://127.0.0.1:' + marker.port;
+    const pending = async step => {
+      const response = await fetch(origin + '/api/v1/me', {
+        headers: { Authorization: 'Bearer ' + readToken(dataDir, CREDENTIALS.agent) },
+      });
+      assert.equal(response.status, 503);
+      assert.deepEqual(await response.json(), { error: 'Gator is starting', starting: true, step });
+    };
+    await pending(marker.step);
+    assert.equal((await fetch(origin)).status, 200);
     assert.deepEqual(await runStatus(), { running: false, starting: true, step: 'joining the network' });
-  } finally { resume.resolve(); }
+    resume.resolve();
+    await Promise.race([engineJoin.promise, startup]);
+    await pending('starting the engine');
+  } finally {
+    resume.resolve();
+    resumeEngine.resolve();
+  }
 
   const app = await startup;
   assert.equal(existsSync(join(dataDir, 'daemon.json')), true);
@@ -80,7 +101,7 @@ test('exiting during startup removes the marker', { timeout: 10_000 }, async t =
       process.send('waiting');
       return transport;
     }});`;
-  const child = spawn(process.execPath, ['--input-type=module', '-e', code, JSON.stringify({ dataDir, release: f.release })],
+  const child = spawn(process.execPath, ['--input-type=module', '-e', code, JSON.stringify({ dataDir, release: f.release, port: 0 })],
     { cwd: fileURLToPath(new URL('../../../', import.meta.url)), stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
   const exited = once(child, 'exit');
   t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill(); });

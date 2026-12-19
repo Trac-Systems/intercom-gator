@@ -39,6 +39,7 @@ export function fixture(t, { paidExtras = {}, exchanges = ['bitstamp'] } = {}) {
     // the fixture job would consume its rate bucket on slower machines.
     clearTimeout(app.engine.timer);
     apps.push(app);
+    if (app.engine.book.maxStaleMs === 0) await app.engine.book.firstPublication.promise;
     return app;
   }
   return { dir, release, root, start };

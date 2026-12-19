@@ -1,4 +1,4 @@
-import { finishSteps, sortSlices } from '../../../store/src/work-slices.js'
+import { finishSteps, sortSlices, writeSlices } from '../../../store/src/work-slices.js'
 import { assetAddress, moveChain, moveQuoteRank, objectId, validToken as validMoveToken } from '../sources/move/identity.js'
 import { tronHex } from '../sources/tron/address.js'
 import { QUOTES, WTRX } from '../sources/tron/deployments.js'
@@ -47,31 +47,48 @@ export function assetId(chain, address) {
 /** The market map, also indexed by exchange and by base, in the map's own order, so a venue's or an asset's jobs do not
  * scan every market (owner node 11-21: one scan of all markets took 1-1.2 s, for every venue job on scheduler turns,
  * and froze the daemon). Markets are replaced through set(), never edited in place. */
+const MARKET_INDEX_FIELDS = ['exchange', 'base']
+
 export class MarketMap extends Map {
   #by = { exchange: new Map(), base: new Map() }
   #seq = new Map()
   #next = 0
   #unordered = new Set()
+  #lazyBases
+  constructor({ lazyBases = false } = {}) {
+    super()
+    this.#lazyBases = lazyBases
+  }
   #add(field, market, id, appended) {
     const key = market[field]
-    if (key == null) return
-    let ids = this.#by[field].get(key)
-    if (!ids) this.#by[field].set(key, ids = new Set())
-    else if (!appended) this.#unordered.add(field + '\0' + key)
-    ids.add(id)
+    if (key == null || (field === 'base' && this.#lazyBases && !key.startsWith('unresolved:'))) return
+    const index = this.#by[field]
+    const ids = index.get(key)
+    if (ids === undefined) { index.set(key, id); return }
+    if (!appended) this.#unordered.add(field + '\0' + key)
+    if (typeof ids === 'string') index.set(key, new Set([ids, id]))
+    else ids.add(id)
   }
   #remove(field, market, id) {
-    const ids = this.#by[field].get(market[field])
-    if (!ids) return
+    const index = this.#by[field], key = market[field]
+    const ids = index.get(key)
+    if (ids === undefined) return
+    if (typeof ids === 'string') {
+      index.delete(key)
+      return
+    }
     ids.delete(id)
-    if (!ids.size) this.#by[field].delete(market[field])
+    if (ids.size === 1) {
+      index.set(key, ids.values().next().value)
+      this.#unordered.delete(field + '\0' + key)
+    }
   }
   set(id, market) {
     const old = super.get(id)
-    const appended = !super.has(id)
+    const appended = old === undefined
     if (appended) this.#seq.set(id, this.#next++)
     super.set(id, market)
-    for (const field of ['exchange', 'base']) {
+    for (const field of MARKET_INDEX_FIELDS) {
       if (old && old[field] === market[field]) continue
       if (old) this.#remove(field, old, id)
       this.#add(field, market, id, appended)
@@ -80,7 +97,7 @@ export class MarketMap extends Map {
   }
   delete(id) {
     const old = super.get(id)
-    if (old) for (const field of ['exchange', 'base']) this.#remove(field, old, id)
+    if (old) for (const field of MARKET_INDEX_FIELDS) this.#remove(field, old, id)
     this.#seq.delete(id)
     return super.delete(id)
   }
@@ -93,8 +110,17 @@ export class MarketMap extends Map {
   }
   /** The markets whose `field` ('exchange' or 'base') equals key, in map order. */
   *where(field, key) {
+    if (field === 'base' && this.#lazyBases && typeof key === 'string' && !key.startsWith('unresolved:')) {
+      // Only the optional per-asset source jobs need resolved bases. Collision
+      // review uses unresolved bases, whose index is maintained from startup.
+      this.#lazyBases = false
+      for (const [id, market] of this) {
+        if (!market.base?.startsWith('unresolved:')) this.#add(field, market, id, true)
+      }
+    }
     const ids = this.#by[field].get(key)
-    if (!ids) return
+    if (ids === undefined) return
+    if (typeof ids === 'string') { yield super.get(ids); return }
     const tag = field + '\0' + key
     if (this.#unordered.has(tag)) {
       // A market moved here from another key: restore map order once.
@@ -108,12 +134,22 @@ export class MarketMap extends Map {
 }
 
 /** Resolve symbols only inside a venue. An ambiguous label cannot create a price relationship. */
+const SLICED_RESTORE = Symbol()
+
 export class Registry {
-  constructor(store, catalog, categorySources = []) {
+  constructor(store, catalog, categorySources, mode) {
+    if (mode !== SLICED_RESTORE) finishSteps(this.load(store, catalog, categorySources))
+  }
+  static *restore(store, catalog, categorySources) {
+    const registry = new Registry(store, catalog, categorySources, SLICED_RESTORE)
+    yield* registry.load(store, catalog, categorySources)
+    return registry
+  }
+  *load(store, catalog, categorySources = []) {
     this.store = store
     this.catalog = catalog
     this.assets = new Map()
-    this.markets = new MarketMap()
+    this.markets = new MarketMap({ lazyBases: true })
     /** Called with a market id whose engine_latest rows were deleted (the book keeps those rows in memory). */
     this.latestCleared = new Set()
     this.symbols = new Map()
@@ -166,22 +202,34 @@ export class Registry {
       }
     })
     this.marketOrigin = this.db.prepare('UPDATE engine_market_data SET fromHint=? WHERE market=? AND fromHint<>?')
-    const savedAssets = this.db.prepare(`SELECT a.*,d.decimals,d.supply,d.totalSupply,d.stable
-      FROM assets a LEFT JOIN engine_asset_data d ON d.asset=a.id`)
-    // SQLite yields null-prototype dictionaries. Keep a regular object shape
-    // for the rows retained in the registry for the life of the daemon.
-    for (const asset of savedAssets.iterate()) {
-      this.indexAsset({ ...asset, rank: store.effectiveAssetRank(asset.id, asset.rank) })
+    const savedAssets = this.db.prepare(`SELECT a.id,a.chain,a.address,a.symbol,a.name,a.category,a.rank,a.views,
+      a.kind,d.decimals,d.supply,d.totalSupply,d.stable FROM assets a LEFT JOIN engine_asset_data d ON d.asset=a.id`)
+    // Older supported Node releases return dictionaries. The array read avoids creating one for every saved row.
+    savedAssets.setReturnArrays?.(true)
+    let n = 0
+    for (const row of savedAssets.iterate()) {
+      const [id, chain, address, symbol, name, category, rank, views, kind, decimals, supply, totalSupply, stable] =
+        Array.isArray(row) ? row : Object.values(row)
+      this.indexAsset({ id, chain, address, symbol, name, category, rank: store.effectiveAssetRank(id, rank),
+        views, kind, decimals, supply, totalSupply, stable })
+      if (++n % 128 === 0) yield
     }
     const catalogueAliases = readCatalogAliases(this.db)
-    const savedMarkets = this.db.prepare(`SELECT m.*,d.symbol,d.inverse,d.fromHint
+    const savedMarkets = this.db.prepare(`SELECT m.id,m.kind,m.exchange,m.chain,m.base,m.quote,m.instrument,m.volume24h,
+      m.funding,m.openInterest,m.oiChange24h,d.symbol,d.inverse,d.fromHint
       FROM markets m LEFT JOIN engine_market_data d ON d.market=m.id ORDER BY m.id`)
+    savedMarkets.setReturnArrays?.(true)
+    const rebind = []
     for (const row of savedMarkets.iterate()) {
-      const alias = catalogueAliases.get(row.id)
-      const market = { ...row, base: this.assets.get(row.base)?.id ?? row.base,
-        quote: this.assets.get(row.quote)?.id ?? row.quote,
-        ...(alias && { symbol: row.symbol ?? alias, inverse: row.inverse ?? 0, fromHint: row.fromHint ?? 0 }) }
-      this.markets.set(market.id, market)
+      const [id, kind, exchange, chain, base, quote, instrument, volume24h, funding, openInterest, oiChange24h,
+        symbol, inverse, fromHint] = Array.isArray(row) ? row : Object.values(row)
+      const alias = catalogueAliases.get(id)
+      const market = { id, kind, exchange, chain, base: this.assets.get(base)?.id ?? base,
+        quote: this.assets.get(quote)?.id ?? quote, instrument, volume24h, funding, openInterest, oiChange24h,
+        symbol: alias ? symbol ?? alias : symbol, inverse: alias ? inverse ?? 0 : inverse, fromHint: alias ? fromHint ?? 0 : fromHint }
+      this.markets.set(id, market)
+      if (kind === 'cex' && this.nativeSymbols.size && this.venues.has(exchange)) rebind.push(market)
+      if (++n % 128 === 0) yield
     }
     /** venue:label → { venue, label, asset, price, keptPrice, ratio, at, checkedAt } (see aggregate/collisions.js) */
     this.splits = new Map()
@@ -194,22 +242,20 @@ export class Registry {
     }
     // Restore durable pairs against newly signed identities before replaying their observations.
     // The venue and traded pair are unchanged, so their own price history still belongs to this market.
-    this.store.transaction(() => {
-      for (const market of this.markets.values()) {
-        if (market.kind !== 'cex') continue
-        const venue = this.venues.get(market.exchange), pair = market.id.split(':')[2]?.split('-')
-        if (!venue || pair?.length !== 2 || !pair.some(s => this.nativeSymbols.has(s))) continue
-        const [base, quote] = pair.map((s, i) => this.nativeSymbols.has(s) ? this.resolve(venue, s) :
-          i === 0 ? market.base : market.quote)
-        if (!base || !quote || (base === market.base && quote === market.quote)) continue
-        this.db.prepare('DELETE FROM asset_markets WHERE asset=? AND market=?').run(market.base, market.id)
-        const updated = { ...market, base, quote }
-        this.store.upsertMarket(updated)
-        if (this.assets.has(base)) this.store.linkAssetMarket(base, market.id)
-        this.markets.set(market.id, updated)
-      }
+    yield* writeSlices(rebind, store.transaction, market => {
+      const venue = this.venues.get(market.exchange), pair = market.id.split(':')[2]?.split('-')
+      if (pair?.length !== 2 || !pair.some(s => this.nativeSymbols.has(s))) return
+      const [base, quote] = pair.map((s, i) => this.nativeSymbols.has(s) ? this.resolve(venue, s) :
+        i === 0 ? market.base : market.quote)
+      if (!base || !quote || (base === market.base && quote === market.quote)) return
+      this.db.prepare('DELETE FROM asset_markets WHERE asset=? AND market=?').run(market.base, market.id)
+      const updated = { ...market, base, quote }
+      this.store.upsertMarket(updated)
+      if (this.assets.has(base)) this.store.linkAssetMarket(base, market.id)
+      this.markets.set(market.id, updated)
     })
   }
+
   saveAsset(asset) {
     this.store.upsertAsset(asset)
     this.writeAsset.run(

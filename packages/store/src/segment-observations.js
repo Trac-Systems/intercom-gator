@@ -28,7 +28,7 @@ function pairFilter() {
   };
 }
 
-export function segmentObservations(db, legacy, clock, { maxLatestPairs = MAX_LATEST_PAIRS } = {}) {
+export function* segmentObservationSteps(db, legacy, clock, { maxLatestPairs = MAX_LATEST_PAIRS } = {}) {
   const { writer, reader, transaction, inTransaction, onRollback, deferred } = db;
   const files = openEvidenceSegments(db.file + '.evidence');
   writer.exec(`CREATE TABLE IF NOT EXISTS store_evidence_retired (
@@ -127,7 +127,11 @@ export function segmentObservations(db, legacy, clock, { maxLatestPairs = MAX_LA
     noteMarket(row, false);
     remember(row, false);
   }
-  for (const { row } of allRetired.iterate(loadedFrom)) restore(JSON.parse(row));
+  let restored = 0;
+  for (const { row } of allRetired.iterate(loadedFrom)) {
+    restore(JSON.parse(row));
+    if (++restored % 512 === 0) yield;
+  }
   for (const row of files.rows({ from: loadedFrom })) {
     restore(row);
     if (row.seq > initialState.seq) {
@@ -139,6 +143,7 @@ export function segmentObservations(db, legacy, clock, { maxLatestPairs = MAX_LA
       }
       recovered.set(row.market, Math.max(recovered.get(row.market) ?? 0, row.srcTs));
     }
+    if (++restored % 512 === 0) yield;
   }
   if (seq > initialState.seq) seqWrite.set(1, seq);
   reader.function('segment_market_recent', (market, from) => Number(hasRecent(market, from)));
@@ -469,11 +474,13 @@ export function segmentObservations(db, legacy, clock, { maxLatestPairs = MAX_LA
     close: () => files.close(),
     latestByMarket,
     reserveSequence: seq => reserve.run(seq),
-    recoverActivity(record) {
+    *recoverActivity(record) {
       if (!recovered.size) return;
       const assets = writer.prepare('SELECT base,quote FROM markets WHERE id=?');
       const known = writer.prepare('SELECT 1 FROM assets WHERE id=?');
+      let n = 0;
       for (const [market, at] of recovered) {
+        if (++n % 512 === 0) yield;
         const row = assets.get(market);
         if (!row) continue;
         for (const asset of [row.base, row.quote]) if (known.get(asset)) record(asset, at);

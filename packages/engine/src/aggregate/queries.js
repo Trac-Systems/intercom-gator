@@ -144,6 +144,10 @@ export class Queries {
   groupOf(id) {
     return this.coinByAsset.get(id) ?? this.linkByAsset.get(id)
   }
+  get snapshots() {
+    const { book } = this.engine
+    return book.readSnapshots ?? book.snapshots
+  }
   /** The group an asset lists under as one row. */
   listGroup(id) {
     const group = this.groupOf(id)
@@ -153,12 +157,11 @@ export class Queries {
    * A group's cap: the signed coin's counted-once cap, else its largest member cap (bridged supply is escrowed).
    * An escrow-backed deployment holds only the bridged share, so its own cap never stands in for the coin's.
    */
-  groupCap(group) {
+  groupCap(group, snapshots = this.snapshots) {
     if (group.kind === 'coin') {
-      const cap = this.coinValue(group).cap
+      const cap = this.coinValue(group, snapshots).cap
       if (cap != null) return cap
     }
-    const { snapshots } = this.engine.book
     // A member priced far from its group is a broken read, not the coin's value: a Base FLUX row at 1e10 times the
     // price gave the linked group a $2e17 cap and rank 1 (11-28). Only members within MEMBER_PRICE_FACTOR of the group's
     // reference price count: the median member price, or with two members the one with more 24 h volume.
@@ -183,7 +186,7 @@ export class Queries {
   derived() { return finishSteps(this.derivedSteps()) }
   *derivedSteps() {
     const { book, registry, clock } = this.engine
-    const snapshots = book.snapshots
+    const snapshots = this.snapshots
     if (this.cache?.snapshots === snapshots) return this.cache
     const cutoff = clock() - MARKET_POLICY.maxPriceAge
     const live = new Map()
@@ -240,7 +243,7 @@ export class Queries {
    * exchange counts summed over live members, change and trending from the representative.
    */
   coinRow(group, matched, showAll = true) {
-    const { store, registry, book } = this.engine
+    const { store, registry } = this.engine
     const { order } = this.derived()
     const byId = new Map(matched.map(r => [r.id, r]))
     const all = group.members.filter(t => registry.assets.has(t.id))
@@ -271,7 +274,7 @@ export class Queries {
       rank: this.displayRank(rep.id, rep.rank ?? null),
       chains: [...new Set(pool.slice().sort((a, b) => order(a.id, b.id)).map(r => r.chain))],
       sources: { agents: Math.max(0, ...pool.map(r => r.agents ?? 0)), exchanges: sum(pool, r => r.exchanges) ?? 0,
-        pools: sum(pool, r => book.snapshots.get(r.id)?.why.pools) ?? 0 },
+        pools: sum(pool, r => this.snapshots.get(r.id)?.why.pools) ?? 0 },
       representative: rep.id,
       group: group.kind,
       members: all.length,
@@ -364,7 +367,6 @@ export class Queries {
   }
 
   *marketListSteps(options = {}, sliced = true, snapshots = this.engine.book.refresh(), strict = true) {
-    const { book } = this.engine
     const tab = options.tab ?? 'all'
     const { sort, order } = listOrder(options)
     const { offset = 0, limit = 100, now, ...filters } = options
@@ -379,7 +381,7 @@ export class Queries {
         if (step.done) { list = step.value; break }
         if (sliced) yield
         // The paged scan must use one complete book generation.
-        if (strict && book.snapshots !== snapshots) return
+        if (strict && this.snapshots !== snapshots) return
       }
       if (tab !== 'watch') {
         if (cache.size >= 16) cache.delete(cache.keys().next().value)
@@ -394,7 +396,7 @@ export class Queries {
     for (const { row, spark } of list.rows.slice(offset, offset + limit)) {
       items.push({ ...(typeof row === 'function' ? row() : row), spark7d: this.spark(spark) })
       if (sliced) yield
-      if (strict && book.snapshots !== snapshots) return
+      if (strict && this.snapshots !== snapshots) return
     }
     return { items, total: list.rows.length, hidden: { ...list.hidden } }
   }
@@ -475,12 +477,12 @@ export class Queries {
     for (const reason of Object.keys(hidden)) hidden[reason] = Math.max(0, hidden[reason])
   }
   /** Use independently priced, live members. Token supply is locally verified and expires independently of price. */
-  coinValue(group) {
-    const { book, registry, clock } = this.engine
+  coinValue(group, snapshots = this.snapshots) {
+    const { registry, clock } = this.engine
     let price = null, supply = null
     const cutoff = clock() - MARKET_POLICY.maxPriceAge
     for (const t of group.members) {
-      const p = book.snapshots.get(t.id)
+      const p = snapshots.get(t.id)
       if (p?.visibility === 'live' && !p.why?.stale && p.at >= cutoff &&
           (p.trust === 'green' || p.trust === 'yellow') && p.price > 0 &&
           (!price || p.at > price.at || (p.at === price.at && (p.trust < price.trust ||
@@ -512,7 +514,7 @@ export class Queries {
       trustNote:
         row.trust === 'green'
           ? 'Confirmed'
-          : current?.why.stale
+          : current?.why.stale || (book.coldRead && row.visibility === 'stale')
             ? 'Stale'
             : row.trust === 'red'
               ? 'Sources disagree'
@@ -521,14 +523,28 @@ export class Queries {
                 : null,
     }
   }
-  listedPrices(options) {
-    const { book, store } = this.engine
-    book.refresh()
-    const ids = store.rankedAssetIds(options)
-    return [...book.snapshots.values()].filter(p => ids.has(p.asset))
+  listedPrices(options) { return finishSteps(this.listedPriceSteps(options)) }
+  *listedPriceSteps(options, snapshots = this.engine.book.refresh()) {
+    const ids = this.engine.store.rankedAssetIds(options)
+    const listed = []
+    if (!ids.size) return listed
+    let n = 0
+    for (const p of snapshots.values()) {
+      if (ids.has(p.asset)) listed.push(p)
+      if (++n % 256 === 0) yield
+    }
+    return listed
   }
-  global() {
-    const { registry } = this.engine, all = this.listedPrices()
+  global() { return finishSteps(this.globalSteps()) }
+  async globalAsync() {
+    const snapshots = this.engine.book.refresh()
+    const result = await runSliced(this.globalSteps(snapshots))
+    // The durable overlay may have published while the cold read was paging.
+    return snapshots === this.snapshots ? result : runSliced(this.globalSteps())
+  }
+  *globalSteps(snapshots = this.engine.book.refresh()) {
+    const { registry } = this.engine
+    const all = yield* this.listedPriceSteps(undefined, snapshots)
     let marketCap = 0,
       volume24h = 0,
       stablecoins = 0,
@@ -554,13 +570,14 @@ export class Queries {
       return (p.why?.independentSources ?? 0) >= 2 || a?.address === 'native' || !!a?.stable
     }
     const coinCaps = new Map(), liquidCoins = new Map()
-    let hasStableCap = false
+    let hasStableCap = false, n = 0
     for (const p of all) {
+      if (++n % 256 === 0) yield
       const group = this.coinByAsset.get(p.asset)
       let cap = p.marketCap
       if (group) {
         if (!coinCaps.has(group)) {
-          const result = this.coinValue(group)
+          const result = this.coinValue(group, snapshots)
           coinCaps.set(group, result.cap)
           if (result.cap != null) {
             include(result.cap, result.price.change24h)
@@ -593,9 +610,7 @@ export class Queries {
       return cap != null && marketCap ? (100 * cap) / marketCap : null
     }
     // Completeness of the total: the share of the 100 highest-volume priced assets that have a cap.
-    const liquid = [...liquidCoins.values()]
-      .sort((a, b) => b.volume - a.volume)
-      .slice(0, 100)
+    const liquid = (yield* sortSlices([...liquidCoins.values()], (a, b) => b.volume - a.volume)).slice(0, 100)
     return {
       marketCap: marketCapAssets ? marketCap : null,
       marketCapChange24h: previous ? 100 * (comparable / previous - 1) : null,
@@ -774,7 +789,7 @@ export class Queries {
       if (!groups.has(name)) groups.set(name, { name, marketCap: 0, top: [], items: [] })
       const g = groups.get(name)
       g.marketCap += cap
-      g.items.push({ symbol: registry.assets.get(rep)?.symbol ?? a.symbol, cap, change: book.snapshots.get(rep)?.change24h ?? p.change24h })
+      g.items.push({ symbol: registry.assets.get(rep)?.symbol ?? a.symbol, cap, change: this.snapshots.get(rep)?.change24h ?? p.change24h })
     }
     return [...groups.values()]
       .map(({ name, marketCap, items }) => {
@@ -803,7 +818,7 @@ export class Queries {
         volumes.set(p.chain, (volumes.get(p.chain) ?? 0) + usd)
       }
     for (const a of registry.assets.values())
-      if (a.chain && ids.has(a.id) && book.snapshots.has(a.id)) tokens.set(a.chain, (tokens.get(a.chain) ?? 0) + 1)
+      if (a.chain && ids.has(a.id) && this.snapshots.has(a.id)) tokens.set(a.chain, (tokens.get(a.chain) ?? 0) + 1)
     const pools = new Map()
     const savedPools = store.reader.prepare('SELECT chain,pool,firstSeen FROM pools');
     for (const p of savedPools.iterate()) {
@@ -823,7 +838,7 @@ export class Queries {
     )
     return [...registry.chains.values()]
       .map((c) => {
-        const native = book.snapshots.get(c.id + ':native')
+        const native = this.snapshots.get(c.id + ':native')
         return {
           chain: c.id,
           name: c.name ?? c.id,

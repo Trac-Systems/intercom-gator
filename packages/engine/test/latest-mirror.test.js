@@ -111,9 +111,10 @@ test('a read never waits for a rebuild, even an old one: it rebuilds in the back
   book.maxStaleMs = 4000
   book.dirty = true
   book.refreshed = -Infinity
-  // Before any rebuild there is nothing to answer from: the first read rebuilds at once.
-  book.refresh()
-  assert.ok(book.refreshed > -Infinity, 'the first read after start rebuilds inside the read')
+  assert.equal(book.refresh(), book.persistedPrices.startup)
+  assert.equal(book.refreshed, -Infinity, 'the first read leaves the rebuild to the background')
+  await settle(book)
+  assert.ok(book.refreshed > -Infinity)
   let rebuilds = 0
   const rank = engine.registry.rankMarkets.bind(engine.registry)
   engine.registry.rankMarkets = (...args) => { rebuilds++; return rank(...args) }

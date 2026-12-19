@@ -1,3 +1,4 @@
+import { runSliced, WRITE_SLICE_MS, writeSlices } from '../../../store/src/work-slices.js'
 import { NameClaims } from '../intel/claims.js'
 import { RateLimited } from '../scheduler/index.js'
 import { evmNames } from './names/evm.js'
@@ -20,7 +21,7 @@ const HISTORY_PRIORITY = 2, FACTORY_PRIORITY = 3
  * stay usable while the public projection can say precisely which labels the node has established.
  * @param {import('../index.js').Engine} engine
  */
-export function registerNamesJob(engine) {
+export function* registerNamesJob(engine, backgroundRecovery) {
   const { registry, store, book, clock, rpc } = engine, db = store.writer
   const seeds = new Map(engine.catalog.assets.map(asset => [asset.id, asset]))
   const flags = flagReader(engine, seeds), claims = new NameClaims(engine)
@@ -62,34 +63,65 @@ export function registerNamesJob(engine) {
     routeFor(a.chain, Number(fromHint), priority)
   }
 
-  // Old discoveries have no names row. Only an independent market or the signed bundle authorizes
-  // configured RPCs on recovery; an unclassified legacy asset takes the public-only route.
-  const independent = new Set(registry.seedIds)
-  for (const m of registry.markets.values()) if (m.kind === 'dex' && !m.fromHint) {
-    independent.add(m.base)
-    independent.add(m.quote)
+  // Legacy discoveries may have no names row. Classify them only from a signed seed
+  // or an independent market. Existing private rows already have the required route.
+  const pageSize = 512
+  const limit = db.prepare('SELECT max(rowid) AS last FROM assets').get().last
+  const market = side => `EXISTS (SELECT 1 FROM markets m INDEXED BY engine_${side}_markets
+    LEFT JOIN engine_market_data d ON d.market=m.id WHERE m.${side}=a.id AND m.kind='dex' AND coalesce(d.fromHint,0)=0)`
+  const recoveryPage = db.prepare(`WITH page AS MATERIALIZED (
+    SELECT rowid AS cursor,id,chain,address,kind FROM assets WHERE rowid>? AND rowid<=? ORDER BY rowid LIMIT ${pageSize}
+  ) SELECT a.cursor,a.id,a.chain,a.address,a.kind,n.publicOnly,
+    CASE WHEN a.address<>'native' AND a.kind<>'nft' AND n.publicOnly IS NOT 0
+      THEN ${market('base')} OR ${market('quote')} ELSE 0 END AS independent
+    FROM page a LEFT JOIN engine_names n ON n.asset=a.id ORDER BY a.cursor`)
+  function* recover() {
+    let cursor = -Infinity
+    for (;;) {
+      const rows = recoveryPage.all(cursor, limit)
+      if (!rows.length) return
+      store.transaction(() => {
+        for (const r of rows) {
+          const fromHint = !r.independent && !registry.seedIds.has(r.id)
+          if (r.publicOnly == null || (r.publicOnly && !fromHint)) enqueue(r.id, fromHint)
+        }
+      })
+      cursor = rows.at(-1).cursor
+      yield
+    }
   }
-  const savedRoutes = db.prepare('SELECT DISTINCT chain,publicOnly,priority FROM engine_names')
-  // Node 23 iterators do not keep the prepared statement alive through GC.
-  const savedNames = db.prepare('SELECT * FROM engine_names WHERE name IS NOT NULL OR decimals IS NOT NULL')
-  store.transaction(() => {
-    for (const a of registry.assets.values()) enqueue(a.id, !independent.has(a.id))
-    for (const r of savedRoutes.all()) routeFor(r.chain, r.publicOnly, r.priority)
-    // Registry seeds are reapplied at construction. Restore locally measured labels/units over that seed.
-    for (const r of savedNames.iterate()) {
+  // Restore durable routes and any measured fields overwritten when the
+  // registry reapplied the signed seed. Page by the names table primary key.
+  if (!backgroundRecovery) yield* recover()
+  const savedNames = db.prepare(`SELECT asset,chain,publicOnly,priority,nextRetry,name,symbol,decimals
+    FROM engine_names WHERE asset>? ORDER BY asset LIMIT ${pageSize}`)
+  let after = ''
+  for (;;) {
+    const rows = savedNames.all(after)
+    if (!rows.length) break
+    const restore = []
+    for (const r of rows) {
+      if (r.nextRetry != null) routeFor(r.chain, r.publicOnly, r.priority)
       const a = registry.assets.get(r.asset)
       if (!a) continue
-      if (r.name && r.symbol && (r.name !== a.name || r.symbol !== a.symbol)) {
+      const labelled = r.name && r.symbol && (r.name !== a.name || r.symbol !== a.symbol)
+      const places = r.decimals != null && r.decimals <= 77 ? r.decimals : null
+      const units = r.decimals != null && a.decimals !== places
+      if (labelled || units) restore.push({ a, r, labelled, units, places })
+    }
+    if (restore.length) yield* writeSlices(restore, store.transaction, ({ a, r, labelled, units, places }) => {
+      if (labelled) {
         setLabels.run(r.name, r.symbol, a.id, r.name, r.symbol)
         Object.assign(a, { name: r.name, symbol: r.symbol })
       }
-      const places = r.decimals <= 77 ? r.decimals : null
-      if (r.decimals != null && a.decimals !== places) {
+      if (units) {
         setUnits.run(a.id, places, null)
         a.decimals = places
       }
-    }
-  })
+    })
+    after = rows.at(-1).asset
+    yield
+  }
 
   function display(id) {
     const a = registry.assets.get(id)
@@ -236,14 +268,18 @@ export function registerNamesJob(engine) {
   // About a hundred background jobs share the scheduler's oldest-first turn, which left the names job minutes apart
   // and >1,400 EVM tokens never tried. It also paces itself: a batch every few seconds while names are due, idle when
   // more than half the request budget is used. Off when a test restricts the background jobs.
-  if (!engine.scheduler.backgroundJobs) {
-    const arm = () => setTimeout(tick, NAMES_TICK_MS).unref?.()
+  function start(signal) {
+    if (engine.scheduler.backgroundJobs) return
+    let timer
+    const arm = () => { timer = setTimeout(tick, NAMES_TICK_MS); timer.unref() }
     const tick = async () => {
       try {
-        if (engine.active && engine.budget.used < engine.budget.limit / 2 && nextRoute()) await runNames()
+        if (engine.active && book.refreshed > -Infinity && engine.budget.used < engine.budget.limit / 2 && nextRoute()) await runNames()
       } catch {}
-      if (engine.active || !engine.abort?.signal.aborted) arm()
+      if (!signal.aborted) arm()
     }
+    if (signal.aborted) return
+    signal.addEventListener('abort', () => clearTimeout(timer), { once: true })
     arm()
   }
   async function runOnce() {
@@ -276,7 +312,8 @@ export function registerNamesJob(engine) {
     changed = true
   }
   // Both historical jobs reuse the durable name reader through their own idle public budget.
-  return { enqueue, display,
+  return { enqueue, display, start,
+    recover: backgroundRecovery ? signal => runSliced(recover(), WRITE_SLICE_MS, signal) : null,
     // Reuse an independent on-chain read without issuing a second names batch or enqueuing a venue-derived announcement.
     recordVerified(asset, row) {
       enqueue(asset.id, true, true)

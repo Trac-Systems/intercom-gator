@@ -126,3 +126,30 @@ test('a wide price book checkpoints packed snapshots without rewriting legacy pr
   assert.equal(s.getPrice(retired), undefined);
   assert.equal(s.reader.prepare('SELECT count(*) AS n FROM prices').get().n, 35999);
 });
+
+
+test('bulk pack replay preserves decimal text, non-finite REAL fields, and legacy masks', t => {
+  const open = storeOpener(t), legacy = open();
+  const asset = 'gw:scale', removed = 'gw:removed';
+  for (const id of [asset, removed]) {
+    legacy.upsertAsset({ id, name: id, symbol: 'GW' });
+    legacy.upsertPrice({ asset: id, price: '1', at: 100 });
+  }
+  legacy.close();
+  let store = open({ segmented: true });
+  const price = '0.000000000000000001234567890123456789';
+  const marketCap = 4.4753157826760915e+157;
+  store.upsertPrice({ asset, at: 101, price, change24h: 1 / 37, marketCap, volume24h: Infinity, trending: -Infinity });
+  store.removePrice(removed);
+  const expected = store.getPrice(asset);
+  store.flushPriceProjection();
+  store.close();
+
+  store = open({ segmented: true });
+  assert.deepEqual(store.getPrice(asset), expected);
+  assert.equal(store.getPrice(asset).price, price);
+  assert.equal(store.getPrice(asset).marketCap, marketCap);
+  assert.equal(store.getPrice(asset).volume24h, Infinity);
+  assert.equal(store.getPrice(asset).trending, -Infinity);
+  assert.equal(store.getPrice(removed), undefined);
+});
