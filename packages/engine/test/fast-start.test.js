@@ -9,6 +9,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { setImmediate } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 import { gzipSync } from 'node:zlib'
+import { Session } from 'node:inspector/promises'
 
 const count = 200_000
 const now = 1_790_000_040_000
@@ -90,17 +91,44 @@ test('large restart yields, serves persisted prices, and reproduces the v0.1.59 
       phase.max = Math.max(phase.max, performance.now() - began)
     }
   }
+  // A failed bound names the functions that held the thread, so a slow platform's cause shows in the CI log.
+  const session = new Session()
+  session.connect()
+  await session.post('Profiler.enable')
+  const heaviest = profile => {
+    const self = new Map(), interval = (profile.endTime - profile.startTime) / Math.max(1, profile.samples.length)
+    const parent = new Map(), byId = new Map(profile.nodes.map(node => [node.id, node]))
+    for (const node of profile.nodes) for (const child of node.children ?? []) parent.set(child, node.id)
+    const frame = ({ functionName, url, lineNumber }) =>
+      (functionName || '(anonymous)') + ' ' + url.split('/').slice(-2).join('/') + ':' + (lineNumber + 1)
+    for (const node of profile.nodes) {
+      const { functionName, url } = node.callFrame
+      if (!node.hitCount || functionName === '(idle)' || functionName === '(program)') continue
+      // Native calls (SQLite statements, file writes) are named by their JavaScript caller.
+      let key = frame(node.callFrame), caller = node
+      while (!url && (caller = byId.get(parent.get(caller.id))) && !caller.callFrame.url) {}
+      if (!url && caller) key += ' <- ' + frame(caller.callFrame)
+      self.set(key, (self.get(key) ?? 0) + node.hitCount * interval / 1000)
+    }
+    return [...self].sort((a, b) => b[1] - a[1]).slice(0, 8).map(([key, ms]) => Math.round(ms) + ' ms ' + key).join('; ')
+  }
   const timed = async (label, run) => {
     phase = { max: 0 }
+    await session.post('Profiler.start')
     const start = performance.now()
-    const result = await run()
-    await setImmediate()
+    let result
+    try {
+      result = await run()
+      await setImmediate()
+    } finally {
+      var { profile } = await session.post('Profiler.stop')
+    }
     const elapsed = performance.now() - start
     t.diagnostic(label + ' ' + Math.round(elapsed) + ' ms, longest turn ' + Math.round(phase.max) + ' ms')
     // The old start kept one turn for the whole phase. Slow CI runners stretch single SQLite statements, so the bound is
     // about one second, or at most half of a long phase, and never more than 2.5 s.
-    if (!baseline) {
-      assert.ok(phase.max < Math.min(2500, Math.max(1100, 0.5 * elapsed)), label + ' blocked for ' + phase.max + ' ms')
+    if (!baseline && phase.max >= Math.min(2500, Math.max(1100, 0.5 * elapsed))) {
+      assert.fail(label + ' blocked for ' + Math.round(phase.max) + ' ms; heaviest: ' + heaviest(profile))
     }
     return result
   }
@@ -165,6 +193,6 @@ test('large restart yields, serves persisted prices, and reproduces the v0.1.59 
     assert.equal(store.candles({ asset: asset(79_999), tf: '1h', from: at - 3_600_000, to: now })[0].close, price(79_999))
   } finally {
     try { await engine?.stop(); store?.close() }
-    finally { rmSync(dir, { recursive: true, force: true }) }
+    finally { session.disconnect(); rmSync(dir, { recursive: true, force: true }) }
   }
 })
