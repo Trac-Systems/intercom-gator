@@ -2,6 +2,7 @@
 
 import { createApi, urlOptions } from './api.js';
 import { parse, href, navKey } from './lib/router.js';
+import { handleSkipClick } from './lib/skip.js';
 import { esc, cnt, priceH, priceParts, pct, dir, money, ago, fgLabel } from './lib/format.js';
 import { kp, brandSVG, tokSeed, keySeed } from './lib/keyprint.js';
 import { face, watchAvatars } from './lib/face.js';
@@ -426,6 +427,7 @@ railMq.addEventListener('change', () => { setNav(); requestAnimationFrame(() => 
 document.addEventListener('click', async (e) => {
   const t = /** @type {HTMLElement} */ (e.target);
   let el;
+  if (handleSkipClick(e, document)) return;
   if (popFor && !popEl.contains(t) && !popFor.contains(t)) closePop();
   if (!t.closest('.search')) closeSR();
   if ((el = t.closest('#navtog'))) {
